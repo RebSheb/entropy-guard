@@ -1,7 +1,8 @@
-// SPDX-License-Identifier: Dual BSD/GPL
 /*
  * Userspace reader for the log-only entropy-guard probe.
- * Loads the embedded CO-RE object, attaches fentry/vfs_write, logs events.
+ * Loads the embedded CO-RE object, attaches fentry/vfs_write, logs windows.
+ *
+ * Copyright (c) 2026. All rights reserved. Personal project; not open source.
  */
 
 #include <errno.h>
@@ -14,12 +15,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
+#include <systemd/sd-journal.h>
 
 #include "entropy.h"
+
+#define DEFAULT_LOG_DIR "/var/log/entropy-guard"
+#define MAX_BPF_LINKS 8
 
 extern const unsigned char entropy_bpf_o[];
 extern const unsigned int entropy_bpf_o_len;
@@ -27,7 +33,9 @@ extern const unsigned int entropy_bpf_o_len;
 static volatile sig_atomic_t exiting;
 
 static FILE *jsonl_fp;
+static FILE *text_fp;
 static bool text_out = true;
+static bool journal_out = true;
 static __u32 self_tgid;
 static unsigned long max_events;
 static unsigned long event_count;
@@ -43,16 +51,6 @@ static int libbpf_print(enum libbpf_print_level level, const char *fmt, va_list 
 	if (level > LIBBPF_WARN)
 		return 0;
 	return vfprintf(stderr, fmt, args);
-}
-
-static unsigned dev_major(uint32_t dev)
-{
-	return (dev & 0xfff00) >> 8;
-}
-
-static unsigned dev_minor(uint32_t dev)
-{
-	return (dev & 0xff) | ((dev >> 12) & 0xfff00);
 }
 
 static void json_escape(const char *in, char *out, size_t out_sz)
@@ -74,11 +72,28 @@ static void json_escape(const char *in, char *out, size_t out_sz)
 	out[o] = '\0';
 }
 
+static int ensure_log_dir(const char *dir)
+{
+	struct stat st;
+
+	if (stat(dir, &st) == 0) {
+		if (S_ISDIR(st.st_mode))
+			return 0;
+		errno = ENOTDIR;
+		return -1;
+	}
+	if (mkdir(dir, 0750) && errno != EEXIST)
+		return -1;
+	return 0;
+}
+
 static int handle_event(void *ctx, void *data, size_t data_sz)
 {
 	const struct entropy_event *e = data;
 	char comm[ENTROPY_COMM_LEN * 2];
-	unsigned maj, min;
+	char text[512];
+	char json[640];
+	const char *comm_out;
 
 	(void)ctx;
 	if (data_sz < sizeof(*e))
@@ -96,27 +111,52 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 	}
 	event_count++;
 
-	maj = dev_major(e->dev);
-	min = dev_minor(e->dev);
 	json_escape(e->comm, comm, sizeof(comm));
+	comm_out = comm[0] ? comm : e->comm;
+
+	snprintf(text, sizeof(text),
+		 "ktime_ns=%llu window_ns=%llu pid=%u tgid=%u uid=%u comm=%s bytes=%llu writes=%u unique_inodes=%u unique_capped=%u entropy_max=%u.%03u entropy_mean=%u.%03u",
+		 (unsigned long long)e->ktime_ns,
+		 (unsigned long long)e->window_ns, e->pid, e->tgid, e->uid,
+		 comm_out, (unsigned long long)e->bytes, e->writes,
+		 e->unique_inodes, e->unique_capped,
+		 e->entropy_max_mbit / 1000, e->entropy_max_mbit % 1000,
+		 e->entropy_mean_mbit / 1000, e->entropy_mean_mbit % 1000);
+
+	snprintf(json, sizeof(json),
+		 "{\"ktime_ns\":%llu,\"window_ns\":%llu,\"pid\":%u,\"tgid\":%u,\"uid\":%u,\"comm\":\"%s\",\"bytes\":%llu,\"writes\":%u,\"unique_inodes\":%u,\"unique_capped\":%s,\"entropy_max\":%u.%03u,\"entropy_mean\":%u.%03u}",
+		 (unsigned long long)e->ktime_ns,
+		 (unsigned long long)e->window_ns, e->pid, e->tgid, e->uid,
+		 comm, (unsigned long long)e->bytes, e->writes, e->unique_inodes,
+		 e->unique_capped ? "true" : "false",
+		 e->entropy_max_mbit / 1000, e->entropy_max_mbit % 1000,
+		 e->entropy_mean_mbit / 1000, e->entropy_mean_mbit % 1000);
 
 	if (text_out) {
-		printf("ktime_ns=%llu pid=%u tgid=%u uid=%u comm=%s write_len=%u sample_len=%u entropy=%u.%03u inode=%llu dev=%u:%u\n",
-		       (unsigned long long)e->ktime_ns, e->pid, e->tgid, e->uid,
-		       comm[0] ? comm : e->comm, e->write_len, e->sample_len,
-		       e->entropy_mbit / 1000, e->entropy_mbit % 1000,
-		       (unsigned long long)e->inode, maj, min);
+		fputs(text, stdout);
+		fputc('\n', stdout);
 		fflush(stdout);
 	}
-
+	if (text_fp) {
+		fputs(text, text_fp);
+		fputc('\n', text_fp);
+		fflush(text_fp);
+	}
 	if (jsonl_fp) {
-		fprintf(jsonl_fp,
-			"{\"ktime_ns\":%llu,\"pid\":%u,\"tgid\":%u,\"uid\":%u,\"comm\":\"%s\",\"write_len\":%u,\"sample_len\":%u,\"entropy\":%u.%03u,\"inode\":%llu,\"dev\":\"%u:%u\"}\n",
-			(unsigned long long)e->ktime_ns, e->pid, e->tgid, e->uid,
-			comm, e->write_len, e->sample_len, e->entropy_mbit / 1000,
-			e->entropy_mbit % 1000, (unsigned long long)e->inode, maj,
-			min);
+		fputs(json, jsonl_fp);
+		fputc('\n', jsonl_fp);
 		fflush(jsonl_fp);
+	}
+	if (journal_out) {
+		sd_journal_send("MESSAGE=%s", text, "PRIORITY=6",
+				"SYSLOG_IDENTIFIER=entropy-guard",
+				"EG_TGID=%u", e->tgid, "EG_PID=%u", e->pid,
+				"EG_UID=%u", e->uid, "EG_COMM=%s", comm_out,
+				"EG_BYTES=%llu", (unsigned long long)e->bytes,
+				"EG_WRITES=%u", e->writes, "EG_UNIQUE_INODES=%u",
+				e->unique_inodes, "EG_ENTROPY_MAX_MBIT=%u",
+				e->entropy_max_mbit, "EG_ENTROPY_MEAN_MBIT=%u",
+				e->entropy_mean_mbit, NULL);
 	}
 
 	return 0;
@@ -127,17 +167,25 @@ static void usage(const char *argv0)
 	fprintf(stderr,
 		"Usage: %s [options]\n"
 		"  Log-only write-entropy probe. No blocking, freeze, or snapshots.\n\n"
-		"  -j, --jsonl PATH   Write JSONL events to PATH ('-' = JSONL on stdout)\n"
-		"  -n, --max-events N Stop after N logged events (0 = unlimited)\n"
-		"  -q, --quiet        Do not print text lines to stdout\n"
-		"  -h, --help         Show this help\n",
-		argv0);
+		"  -j, --jsonl PATH     JSONL path ('-' = JSONL on stdout). Default: <log-dir>/events.jsonl\n"
+		"  -d, --log-dir PATH   File logs directory (default %s)\n"
+		"  -F, --no-file        Do not write under --log-dir\n"
+		"      --no-journal     Do not send to journald\n"
+		"  -w, --window-ms N    Per-tgid window length in milliseconds (default 1000)\n"
+		"  -n, --max-events N   Stop after N logged windows (0 = unlimited)\n"
+		"  -q, --quiet          Do not print text lines to stdout\n"
+		"  -h, --help           Show this help\n",
+		argv0, DEFAULT_LOG_DIR);
 }
 
 int main(int argc, char **argv)
 {
 	static const struct option long_opts[] = {
 		{ "jsonl", required_argument, NULL, 'j' },
+		{ "log-dir", required_argument, NULL, 'd' },
+		{ "no-file", no_argument, NULL, 'F' },
+		{ "no-journal", no_argument, NULL, 1 },
+		{ "window-ms", required_argument, NULL, 'w' },
 		{ "max-events", required_argument, NULL, 'n' },
 		{ "quiet", no_argument, NULL, 'q' },
 		{ "help", no_argument, NULL, 'h' },
@@ -145,23 +193,47 @@ int main(int argc, char **argv)
 	};
 	struct bpf_object *obj = NULL;
 	struct bpf_program *prog;
-	struct bpf_link *link = NULL;
-	struct bpf_map *events_map, *skip_map;
+	struct bpf_link *links[MAX_BPF_LINKS];
+	int nlinks = 0;
+	struct bpf_map *events_map, *skip_map, *window_map;
 	struct ring_buffer *rb = NULL;
 	struct rlimit rlim = {
 		.rlim_cur = RLIM_INFINITY,
 		.rlim_max = RLIM_INFINITY,
 	};
 	const char *jsonl_path = NULL;
+	const char *log_dir = DEFAULT_LOG_DIR;
+	bool file_out = true;
+	unsigned long window_ms = 1000;
 	__u32 key = 0;
-	__u32 self_tgid;
+	__u64 window_ns;
+	char path[512];
 	int err = 0;
 	int opt;
+	int i;
 
-	while ((opt = getopt_long(argc, argv, "j:n:qh", long_opts, NULL)) != -1) {
+	memset(links, 0, sizeof(links));
+
+	while ((opt = getopt_long(argc, argv, "j:d:Fw:n:qh", long_opts, NULL)) != -1) {
 		switch (opt) {
 		case 'j':
 			jsonl_path = optarg;
+			break;
+		case 'd':
+			log_dir = optarg;
+			break;
+		case 'F':
+			file_out = false;
+			break;
+		case 1:
+			journal_out = false;
+			break;
+		case 'w':
+			window_ms = strtoul(optarg, NULL, 10);
+			if (window_ms == 0) {
+				fprintf(stderr, "window-ms must be > 0\n");
+				return 1;
+			}
 			break;
 		case 'n':
 			max_events = strtoul(optarg, NULL, 10);
@@ -189,6 +261,28 @@ int main(int argc, char **argv)
 					strerror(errno));
 				return 1;
 			}
+		}
+	}
+
+	if (file_out) {
+		if (ensure_log_dir(log_dir) != 0) {
+			fprintf(stderr,
+				"warning: cannot use log dir %s (%s); continuing without default files\n",
+				log_dir, strerror(errno));
+		} else {
+			if (!jsonl_fp) {
+				snprintf(path, sizeof(path), "%s/events.jsonl",
+					 log_dir);
+				jsonl_fp = fopen(path, "a");
+				if (!jsonl_fp)
+					fprintf(stderr, "warning: fopen %s: %s\n",
+						path, strerror(errno));
+			}
+			snprintf(path, sizeof(path), "%s/events.log", log_dir);
+			text_fp = fopen(path, "a");
+			if (!text_fp)
+				fprintf(stderr, "warning: fopen %s: %s\n", path,
+					strerror(errno));
 		}
 	}
 
@@ -239,21 +333,46 @@ int main(int argc, char **argv)
 		}
 	}
 
-	prog = bpf_object__find_program_by_name(obj, "entropy_vfs_write");
-	if (!prog) {
-		fprintf(stderr, "program entropy_vfs_write missing\n");
+	window_map = bpf_object__find_map_by_name(obj, "window_ns_map");
+	if (!window_map) {
+		fprintf(stderr, "window_ns_map missing\n");
 		err = -ENOENT;
 		goto out;
 	}
-
-	link = bpf_program__attach(prog);
-	if (!link) {
-		err = -errno;
-		fprintf(stderr,
-			"failed to attach fentry/vfs_write: %s\n"
-			"vfs_write must be a BTF-exported kernel function (typical on 5.8+ with BTF).\n",
-			strerror(-err));
+	window_ns = window_ms * 1000000ULL;
+	err = bpf_map__update_elem(window_map, &key, sizeof(key), &window_ns,
+				   sizeof(window_ns), BPF_ANY);
+	if (err) {
+		fprintf(stderr, "failed to set window_ns: %s\n", strerror(-err));
 		goto out;
+	}
+
+	bpf_object__for_each_program(prog, obj) {
+		const char *name = bpf_program__name(prog);
+		struct bpf_link *link;
+
+		if (nlinks >= MAX_BPF_LINKS) {
+			fprintf(stderr, "too many BPF programs to attach\n");
+			err = -E2BIG;
+			goto out;
+		}
+		link = bpf_program__attach(prog);
+		if (!link) {
+			err = -errno;
+			if (name && strcmp(name, "entropy_task_exit") == 0) {
+				fprintf(stderr,
+					"warning: process-exit flush not attached (%s); windows still flush on the %lums timer\n",
+					strerror(-err), window_ms);
+				err = 0;
+				continue;
+			}
+			fprintf(stderr,
+				"failed to attach %s: %s\n"
+				"vfs_write must be a BTF-exported kernel function (typical on 5.8+ with BTF).\n",
+				name ? name : "(unknown)", strerror(-err));
+			goto out;
+		}
+		links[nlinks++] = link;
 	}
 
 	events_map = bpf_object__find_map_by_name(obj, "events");
@@ -275,8 +394,8 @@ int main(int argc, char **argv)
 	signal(SIGTERM, on_signal);
 
 	fprintf(stderr,
-		"entropy-guard: log-only, sampling %d bytes of each vfs_write (skip tgid=%u). Ctrl-C to stop.\n",
-		ENTROPY_SAMPLE_SIZE, self_tgid);
+		"entropy-guard: log-only, 256-byte vfs_write samples, %lums per-tgid windows (skip tgid=%u). Ctrl-C to stop.\n",
+		window_ms, self_tgid);
 
 	while (!exiting) {
 		err = ring_buffer__poll(rb, 100);
@@ -293,9 +412,12 @@ int main(int argc, char **argv)
 
 out:
 	ring_buffer__free(rb);
-	bpf_link__destroy(link);
+	for (i = 0; i < nlinks; i++)
+		bpf_link__destroy(links[i]);
 	bpf_object__close(obj);
 	if (jsonl_fp && jsonl_fp != stdout)
 		fclose(jsonl_fp);
+	if (text_fp)
+		fclose(text_fp);
 	return err ? 1 : 0;
 }

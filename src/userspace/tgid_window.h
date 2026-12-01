@@ -1,14 +1,21 @@
 /* SPDX-License-Identifier: Dual BSD/GPL
  *
  * Per-tgid window math: write count, byte total, mean and max sample entropy.
- * Userspace reference used by tests (and later by the daemon). Kernel maps
- * may dump the same fields; keep the arithmetic identical.
+ * Userspace reference used by tests. The probe aggregates the same fields in
+ * eBPF and exports a window summary on the ring buffer (entropy_event).
  */
 
 #ifndef ENTROPY_GUARD_TGID_WINDOW_H
 #define ENTROPY_GUARD_TGID_WINDOW_H
 
 #include "entropy.h"
+
+/* One vfs_write sample. Distinct from entropy_event, which is a window. */
+struct entropy_sample {
+	__u32 tgid;
+	__u32 write_len;
+	__u16 entropy_mbit;
+};
 
 struct tgid_window {
 	__u32 tgid;
@@ -35,7 +42,7 @@ static inline void tgid_window_init(struct tgid_window *w, __u32 tgid)
 }
 
 static inline int tgid_window_add(struct tgid_window *w,
-				  const struct entropy_event *e)
+				  const struct entropy_sample *e)
 {
 	if (!w || !e)
 		return -1;
@@ -77,7 +84,7 @@ static inline struct tgid_window *tgid_window_lookup(struct tgid_window_set *set
 }
 
 static inline int tgid_window_observe(struct tgid_window_set *set,
-				      const struct entropy_event *e)
+				      const struct entropy_sample *e)
 {
 	struct tgid_window *w;
 

@@ -8,6 +8,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${ROOT}/entropy-guard"
 JSONL="$(mktemp /tmp/entropy-guard-smoke.XXXXXX.jsonl)"
 ERR="$(mktemp /tmp/entropy-guard-smoke.XXXXXX.err)"
+LOGDIR="$(mktemp -d /tmp/entropy-guard-smoke.XXXXXX.d)"
 HIGH="$(mktemp /tmp/entropy-guard-high.XXXXXX)"
 LOW="$(mktemp /tmp/entropy-guard-low.XXXXXX)"
 SUDO=()
@@ -18,6 +19,7 @@ cleanup() {
 		wait "${PID}" 2>/dev/null || true
 	fi
 	rm -f "${JSONL}" "${ERR}" "${HIGH}" "${LOW}"
+	rm -rf "${LOGDIR}"
 }
 trap cleanup EXIT
 
@@ -42,7 +44,7 @@ else
 	exit 0
 fi
 
-"${SUDO[@]}" "${BIN}" --quiet --jsonl - --max-events 40 >"${JSONL}" 2>"${ERR}" &
+"${SUDO[@]}" "${BIN}" --quiet --no-journal --jsonl - --log-dir "${LOGDIR}" --window-ms 200 >"${JSONL}" 2>"${ERR}" &
 PID=$!
 sleep 1
 if ! kill -0 "${PID}" 2>/dev/null; then
@@ -57,11 +59,11 @@ sync
 sleep 1
 
 if ! grep -q '"comm":"dd"' "${JSONL}"; then
-	echo "no dd events captured; attach/load likely failed:" >&2
+	echo "no dd windows captured; attach/load likely failed:" >&2
 	cat "${ERR}" >&2
 	exit 1
 fi
 
-echo "captured events (dd only):"
+echo "captured windows (dd only):"
 grep '"comm":"dd"' "${JSONL}" || true
 echo "smoke: ok (urandom sample is high, typically ~7.0–8.0 bits/byte; /dev/zero is 0.0)"

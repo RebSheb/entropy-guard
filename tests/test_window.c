@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Dual BSD/GPL
  *
- * Per-tgid window aggregation from fake entropy_event records.
+ * Per-tgid window aggregation from fake per-write samples.
  * Does not attach a probe; this is the userspace arithmetic contract.
  */
 
@@ -9,17 +9,14 @@
 #include "tgid_window.h"
 #include "check.h"
 
-static struct entropy_event fake_event(__u32 tgid, __u32 write_len,
-				       __u16 entropy_mbit)
+static struct entropy_sample fake_sample(__u32 tgid, __u32 write_len,
+					 __u16 entropy_mbit)
 {
-	struct entropy_event e;
+	struct entropy_sample e;
 
 	memset(&e, 0, sizeof(e));
 	e.tgid = tgid;
-	e.pid = tgid;
 	e.write_len = write_len;
-	e.sample_len = write_len > ENTROPY_SAMPLE_SIZE ? ENTROPY_SAMPLE_SIZE
-						       : (__u16)write_len;
 	e.entropy_mbit = entropy_mbit;
 	return e;
 }
@@ -27,9 +24,9 @@ static struct entropy_event fake_event(__u32 tgid, __u32 write_len,
 static void test_single_window(void)
 {
 	struct tgid_window w;
-	struct entropy_event a = fake_event(1001, 4096, 7200);
-	struct entropy_event b = fake_event(1001, 1024, 0);
-	struct entropy_event other = fake_event(2002, 512, 8000);
+	struct entropy_sample a = fake_sample(1001, 4096, 7200);
+	struct entropy_sample b = fake_sample(1001, 1024, 0);
+	struct entropy_sample other = fake_sample(2002, 512, 8000);
 
 	tgid_window_init(&w, 1001);
 	CHECK_EQ_U(w.writes, 0);
@@ -53,10 +50,10 @@ static void test_per_tgid_set(void)
 {
 	struct tgid_window_set set;
 	struct tgid_window *low, *high;
-	struct entropy_event e0 = fake_event(10, 256, 0);
-	struct entropy_event e1 = fake_event(20, 4096, 7984);
-	struct entropy_event e2 = fake_event(10, 256, 1000);
-	struct entropy_event e3 = fake_event(20, 4096, 7500);
+	struct entropy_sample e0 = fake_sample(10, 256, 0);
+	struct entropy_sample e1 = fake_sample(20, 4096, 7984);
+	struct entropy_sample e2 = fake_sample(10, 256, 1000);
+	struct entropy_sample e3 = fake_sample(20, 4096, 7500);
 
 	memset(&set, 0, sizeof(set));
 
