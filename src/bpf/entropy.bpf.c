@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Dual BSD/GPL
 /*
- * Log-only CO-RE probe: sample 256 bytes of each vfs_write, score Shannon
- * entropy in-kernel, and emit one ring-buffer event per tgid window.
+ * Log-only CO-RE probe: count every vfs_write, Shannon-sample a
+ * configurable subset (default: first 2 writes, new inodes, every 16th),
+ * escalate that tgid after a hot sample, emit one ring-buffer event per
+ * tgid window (and immediately on first escalate).
  *
  * No deny path. LSM hooks are reserved for a later optional -EPERM.
  */
@@ -16,6 +18,7 @@
 #include <bpf/bpf_core_read.h>
 
 #include "shannon.h"
+#include "sample.h"
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
@@ -58,12 +61,16 @@ struct tgid_window {
 	__u64 entropy_sum_mbit;
 	__u32 writes;
 	__u32 unique_inodes;
+	__u32 samples;
 	__u32 pid;
 	__u32 uid;
 	__u32 tgid;
 	__u32 gen;
 	__u16 entropy_max_mbit;
 	__u8 unique_capped;
+	__u8 escalated;
+	__u8 emitted_hot;
+	__u8 escalate_windows_left;
 	char comm[ENTROPY_COMM_LEN];
 };
 
@@ -100,6 +107,13 @@ struct {
 } window_ns_map SEC(".maps");
 
 struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct entropy_sample_cfg);
+} sample_cfg SEC(".maps");
+
+struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 4096);
 	__type(key, __u32);
@@ -123,6 +137,13 @@ static __always_inline __u64 get_window_ns(void)
 	return *p;
 }
 
+static __always_inline const struct entropy_sample_cfg *get_sample_cfg(void)
+{
+	__u32 key = 0;
+
+	return bpf_map_lookup_elem(&sample_cfg, &key);
+}
+
 static __always_inline void emit_window(struct tgid_window *w)
 {
 	struct entropy_event *e;
@@ -144,15 +165,14 @@ static __always_inline void emit_window(struct tgid_window *w)
 	e->tgid = w->tgid;
 	e->uid = w->uid;
 	e->entropy_max_mbit = w->entropy_max_mbit;
-	e->entropy_mean_mbit = (__u16)(w->entropy_sum_mbit / w->writes);
+	if (w->samples)
+		e->entropy_mean_mbit = (__u16)(w->entropy_sum_mbit / w->samples);
+	else
+		e->entropy_mean_mbit = 0;
 	e->unique_capped = w->unique_capped;
-	e->_pad[0] = 0;
-	e->_pad[1] = 0;
-	e->_pad[2] = 0;
-	e->_pad[3] = 0;
-	e->_pad[4] = 0;
-	e->_pad[5] = 0;
-	e->_pad[6] = 0;
+	e->escalated = w->escalated;
+	e->_pad = 0;
+	e->samples = w->samples;
 	bpf_for(i, 0, ENTROPY_COMM_LEN)
 		e->comm[i] = w->comm[i];
 
@@ -161,22 +181,37 @@ static __always_inline void emit_window(struct tgid_window *w)
 
 static __always_inline void window_reset(struct tgid_window *w, __u64 now)
 {
+	__u8 left = w->escalate_windows_left;
+
+	if (left > 0)
+		left--;
 	w->start_ns = now;
 	w->bytes = 0;
 	w->entropy_sum_mbit = 0;
 	w->writes = 0;
 	w->unique_inodes = 0;
+	w->samples = 0;
 	w->entropy_max_mbit = 0;
 	w->unique_capped = 0;
+	w->emitted_hot = 0;
+	w->escalate_windows_left = left;
+	w->escalated = left > 0;
 	w->gen++;
 	if (w->gen == 0)
 		w->gen = 1;
 }
 
+static __always_inline void arm_timer(struct tgid_window *w);
+
 static int on_window_timer(void *map, int *key, struct tgid_window *w)
 {
 	if (w)
 		emit_window(w);
+	if (w && w->escalate_windows_left > 1) {
+		window_reset(w, bpf_ktime_get_ns());
+		arm_timer(w);
+		return 0;
+	}
 	if (map && key)
 		bpf_map_delete_elem(map, key);
 	return 0;
@@ -211,7 +246,7 @@ static __always_inline struct tgid_window *window_get(__u32 tgid, __u64 now)
 	return w;
 }
 
-static __always_inline void note_inode(struct tgid_window *w, __u64 ino)
+static __always_inline int note_inode(struct tgid_window *w, __u64 ino)
 {
 	struct seen_key k = {};
 	__u8 one = 1;
@@ -222,26 +257,31 @@ static __always_inline void note_inode(struct tgid_window *w, __u64 ino)
 	k.ino = ino;
 	found = bpf_map_lookup_elem(&seen_inodes, &k);
 	if (found)
-		return;
-	if (bpf_map_update_elem(&seen_inodes, &k, &one, BPF_NOEXIST) == 0)
+		return 0;
+	if (bpf_map_update_elem(&seen_inodes, &k, &one, BPF_NOEXIST) == 0) {
 		w->unique_inodes++;
-	else
-		w->unique_capped = 1;
+		return 1;
+	}
+	w->unique_capped = 1;
+	return 0;
 }
 
 static __always_inline void accumulate(struct tgid_window *w, __u32 pid,
-				       __u32 uid, __u32 write_len, __u16 mbit,
-				       __u64 ino)
+				       __u32 uid, __u32 write_len, int sampled,
+				       __u16 mbit)
 {
 	w->pid = pid;
 	w->uid = uid;
 	w->bytes += write_len;
 	w->writes++;
-	w->entropy_sum_mbit += mbit;
-	if (mbit > w->entropy_max_mbit)
-		w->entropy_max_mbit = mbit;
-	note_inode(w, ino);
-	bpf_get_current_comm(&w->comm, sizeof(w->comm));
+	if (sampled) {
+		w->samples++;
+		w->entropy_sum_mbit += mbit;
+		if (mbit > w->entropy_max_mbit)
+			w->entropy_max_mbit = mbit;
+	}
+	if (w->writes == 1)
+		bpf_get_current_comm(&w->comm, sizeof(w->comm));
 }
 
 SEC("fentry/vfs_write")
@@ -252,6 +292,7 @@ int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
 	struct inode___eg *inode;
 	struct scratch *s;
 	struct tgid_window *w;
+	const struct entropy_sample_cfg *cfg;
 	__u32 key = 0;
 	__u32 *skip;
 	__u64 pid_tgid;
@@ -261,7 +302,10 @@ int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
 	__u32 tgid;
 	__u32 n;
 	__u32 write_len;
-	__u16 mbit;
+	__u16 mbit = 0;
+	__u16 escalate_mbit;
+	int new_inode;
+	int sampled;
 	umode_t mode;
 
 	(void)pos;
@@ -289,20 +333,6 @@ int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
 	if ((mode & S_IFMT) != S_IFREG)
 		return 0;
 
-	s = bpf_map_lookup_elem(&scratch_map, &key);
-	if (!s)
-		return 0;
-
-	n = count > ENTROPY_SAMPLE_SIZE ? ENTROPY_SAMPLE_SIZE : (__u32)count;
-	if (n == 0 || n > ENTROPY_SAMPLE_SIZE)
-		return 0;
-
-	shannon_hist_clear(s->count);
-	if (bpf_probe_read_user(s->sample, n, buf))
-		return 0;
-	shannon_hist_add(s->count, s->sample, n);
-
-	mbit = shannon_mbit(s->count, n);
 	write_len = count > 0xffffffffUL ? 0xffffffffU : (__u32)count;
 	ino = BPF_CORE_READ(inode, i_ino);
 	now = bpf_ktime_get_ns();
@@ -318,8 +348,42 @@ int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
 		arm_timer(w);
 	}
 
+	new_inode = note_inode(w, ino);
+	cfg = get_sample_cfg();
+	sampled = entropy_should_sample(cfg, w->writes, new_inode,
+					w->unique_inodes, w->escalated);
+
+	if (sampled) {
+		s = bpf_map_lookup_elem(&scratch_map, &key);
+		n = count > ENTROPY_SAMPLE_SIZE ? ENTROPY_SAMPLE_SIZE :
+						  (__u32)count;
+		if (!s || n == 0 || n > ENTROPY_SAMPLE_SIZE) {
+			sampled = 0;
+		} else {
+			shannon_hist_clear(s->count);
+			if (bpf_probe_read_user(s->sample, n, buf))
+				sampled = 0;
+			else {
+				shannon_hist_add(s->count, s->sample, n);
+				mbit = shannon_mbit(s->count, n);
+			}
+		}
+	}
+
 	accumulate(w, (__u32)pid_tgid, (__u32)bpf_get_current_uid_gid(),
-		   write_len, mbit, ino);
+		   write_len, sampled, mbit);
+
+	escalate_mbit = cfg ? cfg->escalate_mbit : ENTROPY_DEFAULT_ESCALATE_MBIT;
+	if (sampled && escalate_mbit && mbit >= escalate_mbit) {
+		if (!w->escalated) {
+			w->escalated = 1;
+			w->escalate_windows_left = 2;
+		}
+		if (!w->emitted_hot) {
+			emit_window(w);
+			w->emitted_hot = 1;
+		}
+	}
 	return 0;
 }
 

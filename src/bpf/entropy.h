@@ -3,8 +3,8 @@
  * Shared ring-buffer event layout (eBPF + userspace).
  * Keep this header free of kernel-only types so both sides can include it.
  *
- * One ring-buffer record per tgid window (not per write). Sampling still
- * happens on each vfs_write; only the window summary is exported.
+ * One ring-buffer record per tgid window (not per write). Bytes/writes
+ * count every vfs_write; Shannon runs on a configurable subset.
  */
 
 #ifndef ENTROPY_GUARD_ENTROPY_H
@@ -22,6 +22,21 @@ typedef unsigned long long __u64;
 #define ENTROPY_MAX_MBIT 8000 /* 8.000 bits/byte */
 #define ENTROPY_DEFAULT_WINDOW_NS 1000000000ULL /* 1s */
 
+#define ENTROPY_DEFAULT_FIRST_K 2
+#define ENTROPY_DEFAULT_INODE_CAP 32
+#define ENTROPY_DEFAULT_EVERY_N 16
+#define ENTROPY_DEFAULT_ESCALATE_MBIT 6000 /* 6.000 bits/byte */
+
+/* Tunable Shannon policy. Userspace writes this into sample_cfg. */
+struct entropy_sample_cfg {
+	__u32 first_k; /* Shannon first K writes in the window; 0 = off */
+	__u32 inode_cap; /* Shannon first write to a new inode, up to this many; 0 = off */
+	__u32 every_n; /* Shannon every Nth write; 0 = off, 1 = every write */
+	__u16 escalate_mbit; /* every-write Shannon after a sample >= this; 0 = never */
+	__u8 sample_all; /* 1 = Shannon every write (detect profile) */
+	__u8 _pad;
+};
+
 struct entropy_event {
 	__u64 ktime_ns; /* window start (bpf_ktime_get_ns) */
 	__u64 window_ns; /* configured window length */
@@ -32,9 +47,11 @@ struct entropy_event {
 	__u32 tgid;
 	__u32 uid;
 	__u16 entropy_max_mbit;
-	__u16 entropy_mean_mbit; /* mean of per-write sample millibits */
+	__u16 entropy_mean_mbit; /* mean of Shannon-scored samples only */
 	__u8 unique_capped; /* 1 if unique-inode map was full */
-	__u8 _pad[7];
+	__u8 escalated; /* 1 if this tgid crossed escalate_mbit */
+	__u16 _pad;
+	__u32 samples; /* Shannon-scored writes in the window */
 	char comm[ENTROPY_COMM_LEN];
 };
 
