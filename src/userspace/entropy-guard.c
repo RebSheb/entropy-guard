@@ -1,6 +1,7 @@
 /*
  * Userspace reader for the log-only entropy-guard probe.
  * Loads the embedded CO-RE object, attaches fentry/vfs_write, logs windows.
+ * BPF LSM is a separate object: observe-only unless --lsm-deny.
  *
  * Copyright (c) 2026. All rights reserved. Personal project; not open source.
  */
@@ -23,6 +24,7 @@
 #include <systemd/sd-journal.h>
 
 #include "entropy.h"
+#include "lsm-attach.h"
 
 #define DEFAULT_LOG_DIR "/var/log/entropy-guard"
 #define MAX_BPF_LINKS 8
@@ -39,6 +41,14 @@ static bool journal_out = true;
 static __u32 self_tgid;
 static unsigned long max_events;
 static unsigned long event_count;
+
+enum {
+	OPT_NO_JOURNAL = 1,
+	OPT_NO_LSM = 1000,
+	OPT_LSM_DENY,
+	OPT_LSM_DENY_TGID,
+	OPT_LSM_EVERY,
+};
 
 static void on_signal(int sig)
 {
@@ -166,15 +176,19 @@ static void usage(const char *argv0)
 {
 	fprintf(stderr,
 		"Usage: %s [options]\n"
-		"  Log-only write-entropy probe. No blocking, freeze, or snapshots.\n\n"
-		"  -j, --jsonl PATH     JSONL path ('-' = JSONL on stdout). Default: <log-dir>/events.jsonl\n"
-		"  -d, --log-dir PATH   File logs directory (default %s)\n"
-		"  -F, --no-file        Do not write under --log-dir\n"
-		"      --no-journal     Do not send to journald\n"
-		"  -w, --window-ms N    Per-tgid window length in milliseconds (default 1000)\n"
-		"  -n, --max-events N   Stop after N logged windows (0 = unlimited)\n"
-		"  -q, --quiet          Do not print text lines to stdout\n"
-		"  -h, --help           Show this help\n",
+		"  Log-only write-entropy probe. LSM is observe-only unless --lsm-deny.\n\n"
+		"  -j, --jsonl PATH         JSONL path ('-' = JSONL on stdout). Default: <log-dir>/events.jsonl\n"
+		"  -d, --log-dir PATH       File logs directory (default %s)\n"
+		"  -F, --no-file            Do not write under --log-dir\n"
+		"      --no-journal         Do not send to journald\n"
+		"  -w, --window-ms N        Per-tgid window length in milliseconds (default 1000)\n"
+		"  -n, --max-events N       Stop after N logged windows (0 = unlimited; LSM not counted)\n"
+		"  -q, --quiet              Do not print text lines to stdout\n"
+		"      --no-lsm             Do not attach BPF LSM (vfs_write entropy only)\n"
+		"      --lsm-every          Log every file_permission MAY_WRITE (default: 1s/tgid)\n"
+		"      --lsm-deny           Return -EPERM (off by default; requires --lsm-deny-tgid)\n"
+		"      --lsm-deny-tgid PID  Kernel tgid to deny (from logs; blanket deny refused)\n"
+		"  -h, --help               Show this help\n",
 		argv0, DEFAULT_LOG_DIR);
 }
 
@@ -184,10 +198,14 @@ int main(int argc, char **argv)
 		{ "jsonl", required_argument, NULL, 'j' },
 		{ "log-dir", required_argument, NULL, 'd' },
 		{ "no-file", no_argument, NULL, 'F' },
-		{ "no-journal", no_argument, NULL, 1 },
+		{ "no-journal", no_argument, NULL, OPT_NO_JOURNAL },
 		{ "window-ms", required_argument, NULL, 'w' },
 		{ "max-events", required_argument, NULL, 'n' },
 		{ "quiet", no_argument, NULL, 'q' },
+		{ "no-lsm", no_argument, NULL, OPT_NO_LSM },
+		{ "lsm-deny", no_argument, NULL, OPT_LSM_DENY },
+		{ "lsm-deny-tgid", required_argument, NULL, OPT_LSM_DENY_TGID },
+		{ "lsm-every", no_argument, NULL, OPT_LSM_EVERY },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
@@ -197,6 +215,10 @@ int main(int argc, char **argv)
 	int nlinks = 0;
 	struct bpf_map *events_map, *skip_map, *window_map;
 	struct ring_buffer *rb = NULL;
+	struct lsm_state lsm;
+	struct lsm_opts lsm_opts = {
+		.enable = true,
+	};
 	struct rlimit rlim = {
 		.rlim_cur = RLIM_INFINITY,
 		.rlim_max = RLIM_INFINITY,
@@ -213,6 +235,7 @@ int main(int argc, char **argv)
 	int i;
 
 	memset(links, 0, sizeof(links));
+	memset(&lsm, 0, sizeof(lsm));
 
 	while ((opt = getopt_long(argc, argv, "j:d:Fw:n:qh", long_opts, NULL)) != -1) {
 		switch (opt) {
@@ -225,7 +248,7 @@ int main(int argc, char **argv)
 		case 'F':
 			file_out = false;
 			break;
-		case 1:
+		case OPT_NO_JOURNAL:
 			journal_out = false;
 			break;
 		case 'w':
@@ -241,6 +264,18 @@ int main(int argc, char **argv)
 		case 'q':
 			text_out = false;
 			break;
+		case OPT_NO_LSM:
+			lsm_opts.enable = false;
+			break;
+		case OPT_LSM_DENY:
+			lsm_opts.deny = true;
+			break;
+		case OPT_LSM_DENY_TGID:
+			lsm_opts.deny_tgid = (__u32)strtoul(optarg, NULL, 10);
+			break;
+		case OPT_LSM_EVERY:
+			lsm_opts.log_every = true;
+			break;
 		case 'h':
 			usage(argv[0]);
 			return 0;
@@ -248,6 +283,21 @@ int main(int argc, char **argv)
 			usage(argv[0]);
 			return 1;
 		}
+	}
+
+	if (lsm_opts.deny && lsm_opts.deny_tgid == 0) {
+		fprintf(stderr,
+			"--lsm-deny requires --lsm-deny-tgid PID (blanket -EPERM is refused)\n");
+		return 1;
+	}
+	if (lsm_opts.deny_tgid && !lsm_opts.deny) {
+		fprintf(stderr,
+			"--lsm-deny-tgid requires --lsm-deny (deny is off by default)\n");
+		return 1;
+	}
+	if (lsm_opts.deny && !lsm_opts.enable) {
+		fprintf(stderr, "--lsm-deny cannot be combined with --no-lsm\n");
+		return 1;
 	}
 
 	if (jsonl_path) {
@@ -390,6 +440,13 @@ int main(int argc, char **argv)
 		goto out;
 	}
 
+	lsm_opts.skip_tgid = self_tgid;
+	lsm_opts.text_out = text_out;
+	lsm_opts.jsonl_fp = jsonl_fp;
+	err = lsm_setup(&lsm, &lsm_opts);
+	if (err)
+		goto out;
+
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 
@@ -398,7 +455,7 @@ int main(int argc, char **argv)
 		window_ms, self_tgid);
 
 	while (!exiting) {
-		err = ring_buffer__poll(rb, 100);
+		err = ring_buffer__poll(rb, 50);
 		if (err == -EINTR) {
 			err = 0;
 			break;
@@ -407,10 +464,21 @@ int main(int argc, char **argv)
 			fprintf(stderr, "ring_buffer__poll: %s\n", strerror(-err));
 			break;
 		}
+		err = lsm_poll(&lsm, 50);
+		if (err == -EINTR) {
+			err = 0;
+			break;
+		}
+		if (err < 0) {
+			fprintf(stderr, "lsm ring_buffer__poll: %s\n",
+				strerror(-err));
+			break;
+		}
 		err = 0;
 	}
 
 out:
+	lsm_teardown(&lsm);
 	ring_buffer__free(rb);
 	for (i = 0; i < nlinks; i++)
 		bpf_link__destroy(links[i]);

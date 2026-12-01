@@ -35,7 +35,10 @@ BPF_CFLAGS ?= -O2 -g -target bpf -D__TARGET_ARCH_$(BPF_ARCH) \
 BPF_SRC := src/bpf/entropy.bpf.c
 BPF_OBJ := src/bpf/entropy.bpf.o
 EMBED_C := src/userspace/entropy.bpf.embed.c
-USER_SRC := src/userspace/entropy-guard.c
+LSM_BPF_SRC := src/bpf/lsm.bpf.c
+LSM_BPF_OBJ := src/bpf/lsm.bpf.o
+LSM_EMBED_C := src/userspace/lsm.bpf.embed.c
+USER_SRC := src/userspace/entropy-guard.c src/userspace/lsm-attach.c
 BIN := entropy-guard
 
 TEST_SHANNON := tests/test_shannon
@@ -51,11 +54,20 @@ $(BPF_OBJ): $(BPF_SRC) src/bpf/entropy.h src/bpf/log2_q16.h src/bpf/shannon.h
 	$(CLANG) $(BPF_CFLAGS) -c $(BPF_SRC) -o $@
 	-@$(LLVM_STRIP) -g $@ 2>/dev/null || true
 
+$(LSM_BPF_OBJ): $(LSM_BPF_SRC) src/bpf/lsm.h
+	$(CLANG) $(BPF_CFLAGS) -c $(LSM_BPF_SRC) -o $@
+	-@$(LLVM_STRIP) -g $@ 2>/dev/null || true
+
 $(EMBED_C): $(BPF_OBJ) scripts/embed.py
 	$(PYTHON) scripts/embed.py $(BPF_OBJ) $@ entropy_bpf_o
 
-$(BIN): $(USER_SRC) $(EMBED_C) src/bpf/entropy.h
-	$(CC) $(CFLAGS) $(SYSTEMD_CFLAGS) -I src/bpf -o $@ $(USER_SRC) $(EMBED_C) $(LDFLAGS)
+$(LSM_EMBED_C): $(LSM_BPF_OBJ) scripts/embed.py
+	$(PYTHON) scripts/embed.py $(LSM_BPF_OBJ) $@ lsm_bpf_o
+
+$(BIN): $(USER_SRC) $(EMBED_C) $(LSM_EMBED_C) src/bpf/entropy.h src/bpf/lsm.h \
+		src/userspace/lsm-attach.h
+	$(CC) $(CFLAGS) $(SYSTEMD_CFLAGS) -I src/bpf -I src/userspace -o $@ \
+		$(USER_SRC) $(EMBED_C) $(LSM_EMBED_C) $(LDFLAGS)
 
 $(TEST_SHANNON): tests/test_shannon.c tests/check.h src/bpf/shannon.h \
 		src/bpf/log2_q16.h src/bpf/entropy.h
@@ -83,7 +95,7 @@ smoke: $(BIN)
 	./scripts/smoke.sh
 
 clean:
-	rm -f $(BIN) $(BPF_OBJ) $(EMBED_C) $(TEST_BINS)
+	rm -f $(BIN) $(BPF_OBJ) $(LSM_BPF_OBJ) $(EMBED_C) $(LSM_EMBED_C) $(TEST_BINS)
 
 help:
 	@echo "make          build ./entropy-guard"
@@ -92,3 +104,4 @@ help:
 	@echo "make clean    remove build outputs"
 	@echo "sudo ./entropy-guard                 # journald + /var/log/entropy-guard + stdout"
 	@echo "sudo ./entropy-guard --jsonl out.jsonl --window-ms 1000"
+	@echo "sudo ./entropy-guard --no-lsm        # vfs_write entropy only"
