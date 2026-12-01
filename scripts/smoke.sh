@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Benign smoke: high-entropy (/dev/urandom) vs low-entropy (/dev/zero) writes.
-# Never run ransomware samples.
+# Benign attach smoke: high-entropy (/dev/urandom) vs low-entropy (/dev/zero).
+# Full attach needs BTF (/sys/kernel/btf/vmlinux) and root (or CAP_BPF + CAP_PERFMON).
+# Unit tests do not attach: make test. Never run ransomware samples.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -9,10 +10,11 @@ JSONL="$(mktemp /tmp/entropy-guard-smoke.XXXXXX.jsonl)"
 ERR="$(mktemp /tmp/entropy-guard-smoke.XXXXXX.err)"
 HIGH="$(mktemp /tmp/entropy-guard-high.XXXXXX)"
 LOW="$(mktemp /tmp/entropy-guard-low.XXXXXX)"
+SUDO=()
 
 cleanup() {
 	if [[ -n "${PID:-}" ]]; then
-		sudo -n kill "${PID}" 2>/dev/null || kill "${PID}" 2>/dev/null || true
+		"${SUDO[@]}" kill "${PID}" 2>/dev/null || kill "${PID}" 2>/dev/null || true
 		wait "${PID}" 2>/dev/null || true
 	fi
 	rm -f "${JSONL}" "${ERR}" "${HIGH}" "${LOW}"
@@ -24,9 +26,23 @@ if [[ ! -x "${BIN}" ]]; then
 	exit 1
 fi
 
-sudo -n true 2>/dev/null || { echo "need passwordless sudo (or run this script as root)" >&2; exit 1; }
+if [[ ! -e /sys/kernel/btf/vmlinux ]]; then
+	echo "SKIP: no /sys/kernel/btf/vmlinux (full attach needs BTF + root)" >&2
+	echo "Userspace suite still runs: make test" >&2
+	exit 0
+fi
 
-sudo "${BIN}" --quiet --jsonl - --max-events 40 >"${JSONL}" 2>"${ERR}" &
+if [[ "$(id -u)" -eq 0 ]]; then
+	SUDO=()
+elif sudo -n true 2>/dev/null; then
+	SUDO=(sudo)
+else
+	echo "SKIP: full attach needs root (or CAP_BPF + CAP_PERFMON) and BTF" >&2
+	echo "Userspace suite still runs: make test" >&2
+	exit 0
+fi
+
+"${SUDO[@]}" "${BIN}" --quiet --jsonl - --max-events 40 >"${JSONL}" 2>"${ERR}" &
 PID=$!
 sleep 1
 if ! kill -0 "${PID}" 2>/dev/null; then

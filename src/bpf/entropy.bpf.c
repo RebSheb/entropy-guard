@@ -10,11 +10,12 @@
 #include <linux/bpf.h>
 
 #include "entropy.h"
-#include "log2_q16.h"
 
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 #include <bpf/bpf_core_read.h>
+
+#include "shannon.h"
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
@@ -71,32 +72,6 @@ struct {
 	__type(value, __u32);
 } skip_tgid SEC(".maps");
 
-static __always_inline __u16 shannon_mbit(struct scratch *s, __u32 n)
-{
-	__u64 sum = 0;
-	__u64 h_q16;
-	__u64 mbit;
-	int i;
-
-	if (n == 0 || n > ENTROPY_SAMPLE_SIZE)
-		return 0;
-
-	bpf_for(i, 0, 256) {
-		__u32 c = s->count[i];
-
-		if (c == 0 || c > ENTROPY_SAMPLE_SIZE)
-			continue;
-		sum += (__u64)c * log2_q16[c];
-	}
-
-	/* H = log2(n) - sum(c_i * log2(c_i)) / n  (Q16.16) */
-	h_q16 = log2_q16[n] - sum / n;
-	mbit = (h_q16 * 1000) / 65536;
-	if (mbit > ENTROPY_MAX_MBIT)
-		mbit = ENTROPY_MAX_MBIT;
-	return (__u16)mbit;
-}
-
 SEC("fentry/vfs_write")
 int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
 	     unsigned long count, loff_t *pos)
@@ -110,7 +85,6 @@ int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
 	__u64 pid_tgid;
 	__u32 tgid;
 	__u32 n;
-	int i;
 	umode_t mode;
 
 	(void)pos;
@@ -146,13 +120,10 @@ int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
 	if (n == 0 || n > ENTROPY_SAMPLE_SIZE)
 		return 0;
 
-	bpf_for(i, 0, 256)
-		s->count[i] = 0;
+	shannon_hist_clear(s->count);
 	if (bpf_probe_read_user(s->sample, n, buf))
 		return 0;
-
-	bpf_for(i, 0, n)
-		s->count[s->sample[i]]++;
+	shannon_hist_add(s->count, s->sample, n);
 
 	e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
 	if (!e)
@@ -166,7 +137,7 @@ int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
 	e->write_len = count > 0xffffffffUL ? 0xffffffffU : (__u32)count;
 	e->dev = (__u32)BPF_CORE_READ(inode, i_sb, s_dev);
 	e->sample_len = (__u16)n;
-	e->entropy_mbit = shannon_mbit(s, n);
+	e->entropy_mbit = shannon_mbit(s->count, n);
 	bpf_get_current_comm(&e->comm, sizeof(e->comm));
 
 	bpf_ringbuf_submit(e, 0);

@@ -32,11 +32,16 @@ EMBED_C := src/userspace/entropy.bpf.embed.c
 USER_SRC := src/userspace/entropy-guard.c
 BIN := entropy-guard
 
-.PHONY: all clean help
+TEST_SHANNON := tests/test_shannon
+TEST_WINDOW := tests/test_window
+TEST_BPF_LOAD := tests/test_bpf_load
+TEST_BINS := $(TEST_SHANNON) $(TEST_WINDOW) $(TEST_BPF_LOAD)
+
+.PHONY: all clean help test smoke
 
 all: $(BIN)
 
-$(BPF_OBJ): $(BPF_SRC) src/bpf/entropy.h src/bpf/log2_q16.h
+$(BPF_OBJ): $(BPF_SRC) src/bpf/entropy.h src/bpf/log2_q16.h src/bpf/shannon.h
 	$(CLANG) $(BPF_CFLAGS) -c $(BPF_SRC) -o $@
 	-@$(LLVM_STRIP) -g $@ 2>/dev/null || true
 
@@ -46,11 +51,38 @@ $(EMBED_C): $(BPF_OBJ) scripts/embed.py
 $(BIN): $(USER_SRC) $(EMBED_C) src/bpf/entropy.h
 	$(CC) $(CFLAGS) -I src/bpf -o $@ $(USER_SRC) $(EMBED_C) $(LDFLAGS)
 
+$(TEST_SHANNON): tests/test_shannon.c tests/check.h src/bpf/shannon.h \
+		src/bpf/log2_q16.h src/bpf/entropy.h
+	$(CC) $(CFLAGS) -I src/bpf -I tests -o $@ tests/test_shannon.c -lm
+
+$(TEST_WINDOW): tests/test_window.c tests/check.h src/userspace/tgid_window.h \
+		src/bpf/entropy.h
+	$(CC) $(CFLAGS) -I src/bpf -I src/userspace -I tests -o $@ tests/test_window.c
+
+$(TEST_BPF_LOAD): tests/test_bpf_load.c $(EMBED_C)
+	$(CC) $(CFLAGS) -I src/bpf -o $@ tests/test_bpf_load.c $(EMBED_C) $(LDFLAGS)
+
+test: $(TEST_BINS)
+	$(TEST_SHANNON)
+	$(TEST_WINDOW)
+	@if [ "$$(id -u)" -eq 0 ]; then \
+		$(TEST_BPF_LOAD); \
+	elif sudo -n true >/dev/null 2>&1; then \
+		sudo -n $(TEST_BPF_LOAD); \
+	else \
+		$(TEST_BPF_LOAD); \
+	fi
+
+smoke: $(BIN)
+	./scripts/smoke.sh
+
 clean:
-	rm -f $(BIN) $(BPF_OBJ) $(EMBED_C)
+	rm -f $(BIN) $(BPF_OBJ) $(EMBED_C) $(TEST_BINS)
 
 help:
 	@echo "make          build ./entropy-guard"
+	@echo "make test     userspace units + BPF load (no attach; skips without BTF/priv)"
+	@echo "make smoke    attach probe + benign urandom/zero writes (needs root + BTF)"
 	@echo "make clean    remove build outputs"
 	@echo "sudo ./entropy-guard                 # text logs on stdout"
 	@echo "sudo ./entropy-guard --jsonl out.jsonl"
