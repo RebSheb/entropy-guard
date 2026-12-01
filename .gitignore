@@ -2,3 +2,6 @@
 *.o
 *.embed.c
 *.jsonl
+/tests/test_shannon
+/tests/test_window
+/tests/test_bpf_load
