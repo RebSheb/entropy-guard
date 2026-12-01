@@ -14,7 +14,7 @@ The eBPF object still carries a GPL-compatible `license` section (`Dual BSD/GPL`
 
 Measure how noisy **Shannon entropy of writes** looks on a real machine, *before* any blocking, freezer, or snapshot rollback.
 
-Phase 1 is **log-only**. Detection policy, `-EPERM`, freeze, and undo are later work.
+Phase 1 is **log-only**. Detection policy, freeze, and undo are later work. BPF LSM is attached observe-only; `-EPERM` is off unless a single kernel tgid is named.
 
 ## Agreed design (later phases)
 
@@ -34,24 +34,47 @@ CO-RE eBPF program + userspace reader:
 
 | Does | Does not |
 |------|----------|
-| Attach `fentry/vfs_write` | BPF LSM deny / `-EPERM` |
-| Sample a **fixed 256-byte** slice (first 256 of the write) | Copy the whole buffer |
+| Attach `fentry/vfs_write` (entropy) | Default `-EPERM` / blanket deny |
+| Attach BPF LSM observe-only (`file_permission`, `inode_unlink`, `inode_rename`) | Freeze, snapshots, canaries |
+| Sample a **fixed 256-byte** slice (first 256 of the write) | Copy the whole buffer; entropy on LSM hooks |
 | Byte histogram + Shannon entropy **in eBPF** | Userspace crypto, libcrypto uprobes |
 | Per-tgid window (default **1s**): bytes, write count, max/mean entropy, distinct inodes | One ring-buffer event per write |
-| Ring buffer: one window summary per tgid interval | Per-write telemetry, freeze, snapshots, canaries |
+| Ring buffer: one window summary per tgid interval | Per-write telemetry |
 | journald + JSONL/text under `/var/log/entropy-guard/`; stdout in the foreground | pipes, sockets, mmap, `writev`, io_uring `write_iter` |
-| Regular files only | Blocking / `EPERM` |
+| Regular files only | Blocking unless `--lsm-deny --lsm-deny-tgid` |
 
 Stack: **C + libbpf** (clang BPF backend + libbpf loader).
 
-## Attach point: why `vfs_write`, not BPF LSM
+## Attach points: VFS for entropy, LSM for later deny
 
-Sampling entropy needs the **write buffer**. `security_file_permission` (BPF LSM) is a permission check: it has the file and `MAY_WRITE`, not the bytes.
+Sampling entropy needs the **write buffer**. LSM file hooks (`security_file_permission` / `lsm/file_permission`) are a permission check: they have the file and `MAY_WRITE`, not the bytes. There is no write buffer on LSM, so entropy **stays on VFS fentry**. LSM is the future deny / rename / unlink path, not an entropy source.
 
-- **Measurement:** `fentry/vfs_write` — covers `write()` / `pwrite()`. Log-only, never returns `-EPERM`.
-- **Later deny path:** BPF LSM, once blocking is wanted. This needs `CONFIG_BPF_LSM=y` **and** `bpf` in the active LSM list (`/sys/kernel/security/lsm`, usually `lsm=...,bpf` on the command line).
+- **Entropy (always):** `fentry/vfs_write` — covers `write()` / `pwrite()`. Log-only, never returns `-EPERM`.
+- **Deny path (attached, observe-only):** BPF LSM `lsm/file_permission` (kernel `security_file_permission`), `lsm/inode_unlink`, `lsm/inode_rename`. Logs deniable events. Does **not** return `-EPERM` unless `--lsm-deny --lsm-deny-tgid PID` (off by default; blanket deny is refused).
 
 Known coverage gaps (not blockers for a noise study): `vfs_writev` / `pwritev`, io_uring `write_iter`, `mmap` stores, NFS/SMB-specific paths.
+
+### BPF LSM: enable / disable
+
+Default: LSM is **on**, observe-only.
+
+```bash
+sudo ./entropy-guard                 # vfs_write entropy + LSM observe
+sudo ./entropy-guard --no-lsm        # disable LSM attach entirely
+sudo ./entropy-guard --lsm-every     # log every file_permission MAY_WRITE (default: 1s per tgid)
+# off-by-default deny, one kernel tgid only (the tgid= field in logs):
+sudo ./entropy-guard --lsm-deny --lsm-deny-tgid 12345
+```
+
+`--lsm-deny` without `--lsm-deny-tgid` is rejected. Even with both, only that tgid is denied; everyone else stays observe-only. Use the **kernel tgid from entropy-guard logs**, which can differ from `getpid()` in a PID namespace.
+
+LSM attach is best-effort. If the kernel lacks BPF LSM, the daemon prints a hint and keeps `vfs_write` entropy:
+
+```bash
+grep CONFIG_BPF_LSM /boot/config-$(uname -r)   # need y
+cat /sys/kernel/security/lsm                    # must include bpf
+# some kernels need bpf on the lsm= cmdline, then reboot
+```
 
 ## Aggregation
 
@@ -72,12 +95,18 @@ Required to **load and run** this prototype:
 - `CONFIG_BPF_SYSCALL=y`, BPF JIT recommended
 - Privileges: **root** (the right default for a later deny/freeze path). `CAP_BPF` + `CAP_PERFMON` + `CAP_SYS_ADMIN` can load a log-only probe on some kernels.
 
-**BPF LSM is not required for phase 1.** It is only needed if we later attach `lsm/file_permission` (or similar) to deny. Check:
+**BPF LSM** (observe-only attach; optional `--no-lsm`):
+
+- `CONFIG_BPF_LSM=y`
+- `bpf` in the active LSM list (`/sys/kernel/security/lsm`). Some kernels need `lsm=...,bpf` on the cmdline.
+
+Check:
 
 ```bash
 grep CONFIG_DEBUG_INFO_BTF /boot/config-$(uname -r)
+grep CONFIG_BPF_LSM /boot/config-$(uname -r)
 ls /sys/kernel/btf/vmlinux
-cat /sys/kernel/security/lsm          # 'bpf' present ⇒ LSM attach is possible later
+cat /sys/kernel/security/lsm          # 'bpf' present ⇒ LSM attach works
 ```
 
 Build machine: `clang` with BPF target, `make`, `python3` (embeds the `.bpf.o`), `libbpf` + `libelf` + `zlib` + `libsystemd`.
@@ -105,6 +134,7 @@ make test
 | `tests/test_window` | Per-tgid window math on fake per-write samples: write counts, byte totals, mean/max millibits, tgid isolation | no |
 | `tests/test_bpf_load` | `bpf_object__load` of the embedded CO-RE object, maps/program present. **No fentry attach.** | BTF + privilege; otherwise **SKIP** (exit 0) |
 | `make smoke` / `scripts/smoke.sh` | Attach `fentry/vfs_write`, benign `dd` from `/dev/urandom` and `/dev/zero` | BTF **and** root (or `CAP_BPF`+`CAP_PERFMON`). SKIP if missing |
+| `scripts/smoke-lsm.sh` | Observe-only LSM events, then a scoped `--lsm-deny` tgid | BTF, root, and BPF LSM. Not required for `make test` |
 
 Full attach is kernel-only work: `CONFIG_DEBUG_INFO_BTF`, `/sys/kernel/btf/vmlinux`, and root. `make test` stays fast and does not require that.
 
@@ -133,9 +163,10 @@ sudo ./entropy-guard --jsonl /tmp/entropy.jsonl
 sudo ./entropy-guard --quiet --jsonl -
 sudo ./entropy-guard --window-ms 1000 --max-events 20
 sudo ./entropy-guard --log-dir /tmp/eg-logs
+sudo ./entropy-guard --no-lsm
 ```
 
-`--jsonl PATH` appends one JSON object per window (`--jsonl -` writes JSONL to stdout and skips text). `--max-events N` exits after N windows. `--window-ms N` changes the per-tgid interval (default 1000). `--no-file` skips `/var/log` (or `--log-dir`). `--no-journal` skips sd-journal.
+`--jsonl PATH` appends one JSON object per window (`--jsonl -` writes JSONL to stdout and skips text). LSM lines in the same JSONL have `"kind":"lsm"`. `--max-events N` exits after N **windows** (LSM not counted). `--window-ms N` changes the per-tgid interval (default 1000). `--no-file` skips `/var/log` (or `--log-dir`). `--no-journal` skips sd-journal. `--no-lsm` skips BPF LSM attach.
 
 The daemon skips its own `tgid` **and** the `entropy-guard` comm in both eBPF and userspace, so logging JSONL to a regular file does not recurse.
 
@@ -173,8 +204,12 @@ Makefile
 src/bpf/entropy.bpf.c     # CO-RE fentry + per-tgid windows
 src/bpf/entropy.h         # shared window event struct
 src/bpf/shannon.h         # histogram + Q16.16 Shannon (probe + tests)
+src/bpf/lsm.bpf.c         # BPF LSM observe-only (future -EPERM)
+src/bpf/lsm.h             # LSM event / config
 src/bpf/log2_q16.h        # Q16.16 log2 table
 src/userspace/entropy-guard.c
+src/userspace/lsm-attach.c
+src/userspace/lsm-attach.h
 src/userspace/tgid_window.h  # per-tgid count/mean/max (tests)
 tests/check.h
 tests/test_shannon.c
@@ -182,4 +217,5 @@ tests/test_window.c
 tests/test_bpf_load.c
 scripts/embed.py
 scripts/smoke.sh          # attach smoke; needs BTF + root
+scripts/smoke-lsm.sh      # LSM observe + scoped deny; needs BPF LSM
 ```
