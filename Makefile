@@ -5,6 +5,7 @@ CLANG ?= clang
 CC ?= gcc
 LLVM_STRIP ?= llvm-strip
 PYTHON ?= python3
+PKG_CONFIG ?= pkg-config
 
 HOST_ARCH := $(shell uname -m)
 ifeq ($(HOST_ARCH),x86_64)
@@ -16,7 +17,12 @@ BPF_ARCH := $(HOST_ARCH)
 endif
 
 CFLAGS ?= -O2 -g -Wall -Wextra
-LDFLAGS ?= -lbpf -lelf -lz
+SYSTEMD_CFLAGS := $(shell $(PKG_CONFIG) --cflags libsystemd 2>/dev/null)
+SYSTEMD_LIBS := $(shell $(PKG_CONFIG) --libs libsystemd 2>/dev/null)
+ifeq ($(SYSTEMD_LIBS),)
+SYSTEMD_LIBS := -lsystemd
+endif
+LDFLAGS ?= -lbpf -lelf -lz $(SYSTEMD_LIBS)
 
 # System headers as -idirafter so they do not override BPF-targeted includes.
 CLANG_BPF_SYS_INCLUDES := $(shell $(CLANG) -v -E - </dev/null 2>&1 \
@@ -49,7 +55,7 @@ $(EMBED_C): $(BPF_OBJ) scripts/embed.py
 	$(PYTHON) scripts/embed.py $(BPF_OBJ) $@ entropy_bpf_o
 
 $(BIN): $(USER_SRC) $(EMBED_C) src/bpf/entropy.h
-	$(CC) $(CFLAGS) -I src/bpf -o $@ $(USER_SRC) $(EMBED_C) $(LDFLAGS)
+	$(CC) $(CFLAGS) $(SYSTEMD_CFLAGS) -I src/bpf -o $@ $(USER_SRC) $(EMBED_C) $(LDFLAGS)
 
 $(TEST_SHANNON): tests/test_shannon.c tests/check.h src/bpf/shannon.h \
 		src/bpf/log2_q16.h src/bpf/entropy.h
@@ -84,5 +90,5 @@ help:
 	@echo "make test     userspace units + BPF load (no attach; skips without BTF/priv)"
 	@echo "make smoke    attach probe + benign urandom/zero writes (needs root + BTF)"
 	@echo "make clean    remove build outputs"
-	@echo "sudo ./entropy-guard                 # text logs on stdout"
-	@echo "sudo ./entropy-guard --jsonl out.jsonl"
+	@echo "sudo ./entropy-guard                 # journald + /var/log/entropy-guard + stdout"
+	@echo "sudo ./entropy-guard --jsonl out.jsonl --window-ms 1000"
