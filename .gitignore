@@ -1,0 +1,4 @@
+/entropy-guard
+*.o
+*.embed.c
+*.jsonl
