@@ -24,6 +24,7 @@
 #include <systemd/sd-journal.h>
 
 #include "entropy.h"
+#include "sample.h"
 #include "lsm-attach.h"
 
 #define DEFAULT_LOG_DIR "/var/log/entropy-guard"
@@ -48,6 +49,12 @@ enum {
 	OPT_LSM_DENY,
 	OPT_LSM_DENY_TGID,
 	OPT_LSM_EVERY,
+	OPT_PROFILE,
+	OPT_SAMPLE_FIRST_K,
+	OPT_SAMPLE_INODE_CAP,
+	OPT_SAMPLE_EVERY,
+	OPT_ESCALATE_BITS,
+	OPT_SAMPLE_ALL,
 };
 
 static void on_signal(int sig)
@@ -101,8 +108,8 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 {
 	const struct entropy_event *e = data;
 	char comm[ENTROPY_COMM_LEN * 2];
-	char text[512];
-	char json[640];
+	char text[640];
+	char json[768];
 	const char *comm_out;
 
 	(void)ctx;
@@ -125,20 +132,21 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 	comm_out = comm[0] ? comm : e->comm;
 
 	snprintf(text, sizeof(text),
-		 "ktime_ns=%llu window_ns=%llu pid=%u tgid=%u uid=%u comm=%s bytes=%llu writes=%u unique_inodes=%u unique_capped=%u entropy_max=%u.%03u entropy_mean=%u.%03u",
+		 "ktime_ns=%llu window_ns=%llu pid=%u tgid=%u uid=%u comm=%s bytes=%llu writes=%u samples=%u unique_inodes=%u unique_capped=%u escalated=%u entropy_max=%u.%03u entropy_mean=%u.%03u",
 		 (unsigned long long)e->ktime_ns,
 		 (unsigned long long)e->window_ns, e->pid, e->tgid, e->uid,
-		 comm_out, (unsigned long long)e->bytes, e->writes,
-		 e->unique_inodes, e->unique_capped,
+		 comm_out, (unsigned long long)e->bytes, e->writes, e->samples,
+		 e->unique_inodes, e->unique_capped, e->escalated,
 		 e->entropy_max_mbit / 1000, e->entropy_max_mbit % 1000,
 		 e->entropy_mean_mbit / 1000, e->entropy_mean_mbit % 1000);
 
 	snprintf(json, sizeof(json),
-		 "{\"ktime_ns\":%llu,\"window_ns\":%llu,\"pid\":%u,\"tgid\":%u,\"uid\":%u,\"comm\":\"%s\",\"bytes\":%llu,\"writes\":%u,\"unique_inodes\":%u,\"unique_capped\":%s,\"entropy_max\":%u.%03u,\"entropy_mean\":%u.%03u}",
+		 "{\"ktime_ns\":%llu,\"window_ns\":%llu,\"pid\":%u,\"tgid\":%u,\"uid\":%u,\"comm\":\"%s\",\"bytes\":%llu,\"writes\":%u,\"samples\":%u,\"unique_inodes\":%u,\"unique_capped\":%s,\"escalated\":%s,\"entropy_max\":%u.%03u,\"entropy_mean\":%u.%03u}",
 		 (unsigned long long)e->ktime_ns,
 		 (unsigned long long)e->window_ns, e->pid, e->tgid, e->uid,
-		 comm, (unsigned long long)e->bytes, e->writes, e->unique_inodes,
-		 e->unique_capped ? "true" : "false",
+		 comm, (unsigned long long)e->bytes, e->writes, e->samples,
+		 e->unique_inodes, e->unique_capped ? "true" : "false",
+		 e->escalated ? "true" : "false",
 		 e->entropy_max_mbit / 1000, e->entropy_max_mbit % 1000,
 		 e->entropy_mean_mbit / 1000, e->entropy_mean_mbit % 1000);
 
@@ -163,8 +171,10 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 				"EG_TGID=%u", e->tgid, "EG_PID=%u", e->pid,
 				"EG_UID=%u", e->uid, "EG_COMM=%s", comm_out,
 				"EG_BYTES=%llu", (unsigned long long)e->bytes,
-				"EG_WRITES=%u", e->writes, "EG_UNIQUE_INODES=%u",
-				e->unique_inodes, "EG_ENTROPY_MAX_MBIT=%u",
+				"EG_WRITES=%u", e->writes, "EG_SAMPLES=%u",
+				e->samples, "EG_UNIQUE_INODES=%u",
+				e->unique_inodes, "EG_ESCALATED=%u",
+				e->escalated, "EG_ENTROPY_MAX_MBIT=%u",
 				e->entropy_max_mbit, "EG_ENTROPY_MEAN_MBIT=%u",
 				e->entropy_mean_mbit, NULL);
 	}
@@ -184,6 +194,12 @@ static void usage(const char *argv0)
 		"  -w, --window-ms N        Per-tgid window length in milliseconds (default 1000)\n"
 		"  -n, --max-events N       Stop after N logged windows (0 = unlimited; LSM not counted)\n"
 		"  -q, --quiet              Do not print text lines to stdout\n"
+		"      --profile NAME       balanced (default), detect (every write), perf (thinner)\n"
+		"      --sample-first-k N   Shannon first N writes in a window (default 2; 0 = off)\n"
+		"      --sample-inode-cap N Shannon first write to new inodes, up to N (default 32; 0 = off)\n"
+		"      --sample-every N     Shannon every Nth write (default 16; 0 = off, 1 = every write)\n"
+		"      --escalate-bits X    Every-write Shannon after a sample >= X bits/byte (default 6.0; 0 = never)\n"
+		"      --sample-all         Shannon every vfs_write (same as --profile detect)\n"
 		"      --no-lsm             Do not attach BPF LSM (vfs_write entropy only)\n"
 		"      --lsm-every          Log every file_permission MAY_WRITE (default: 1s/tgid)\n"
 		"      --lsm-deny           Return -EPERM (off by default; requires --lsm-deny-tgid)\n"
@@ -206,6 +222,12 @@ int main(int argc, char **argv)
 		{ "lsm-deny", no_argument, NULL, OPT_LSM_DENY },
 		{ "lsm-deny-tgid", required_argument, NULL, OPT_LSM_DENY_TGID },
 		{ "lsm-every", no_argument, NULL, OPT_LSM_EVERY },
+		{ "profile", required_argument, NULL, OPT_PROFILE },
+		{ "sample-first-k", required_argument, NULL, OPT_SAMPLE_FIRST_K },
+		{ "sample-inode-cap", required_argument, NULL, OPT_SAMPLE_INODE_CAP },
+		{ "sample-every", required_argument, NULL, OPT_SAMPLE_EVERY },
+		{ "escalate-bits", required_argument, NULL, OPT_ESCALATE_BITS },
+		{ "sample-all", no_argument, NULL, OPT_SAMPLE_ALL },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
@@ -213,7 +235,7 @@ int main(int argc, char **argv)
 	struct bpf_program *prog;
 	struct bpf_link *links[MAX_BPF_LINKS];
 	int nlinks = 0;
-	struct bpf_map *events_map, *skip_map, *window_map;
+	struct bpf_map *events_map, *skip_map, *window_map, *sample_map;
 	struct ring_buffer *rb = NULL;
 	struct lsm_state lsm;
 	struct lsm_opts lsm_opts = {
@@ -227,6 +249,12 @@ int main(int argc, char **argv)
 	const char *log_dir = DEFAULT_LOG_DIR;
 	bool file_out = true;
 	unsigned long window_ms = 1000;
+	struct entropy_sample_cfg sample = entropy_sample_cfg_balanced();
+	const char *profile = "balanced";
+	int have_first_k = 0, have_inode_cap = 0, have_every = 0;
+	int have_escalate = 0, have_all = 0;
+	__u32 first_k = 0, inode_cap = 0, every_n = 0;
+	__u16 escalate_mbit = 0;
 	__u32 key = 0;
 	__u64 window_ns;
 	char path[512];
@@ -276,6 +304,40 @@ int main(int argc, char **argv)
 		case OPT_LSM_EVERY:
 			lsm_opts.log_every = true;
 			break;
+		case OPT_PROFILE:
+			profile = optarg;
+			break;
+		case OPT_SAMPLE_FIRST_K:
+			have_first_k = 1;
+			first_k = (__u32)strtoul(optarg, NULL, 10);
+			break;
+		case OPT_SAMPLE_INODE_CAP:
+			have_inode_cap = 1;
+			inode_cap = (__u32)strtoul(optarg, NULL, 10);
+			break;
+		case OPT_SAMPLE_EVERY:
+			have_every = 1;
+			every_n = (__u32)strtoul(optarg, NULL, 10);
+			break;
+		case OPT_ESCALATE_BITS: {
+			char *end = NULL;
+			double bits = strtod(optarg, &end);
+
+			if (!end || end == optarg || *end != '\0' || bits < 0.0 ||
+			    bits > 8.0) {
+				fprintf(stderr,
+					"escalate-bits must be 0..8 (bits/byte)\n");
+				return 1;
+			}
+			have_escalate = 1;
+			escalate_mbit = (__u16)(bits * 1000.0 + 0.5);
+			if (escalate_mbit > ENTROPY_MAX_MBIT)
+				escalate_mbit = ENTROPY_MAX_MBIT;
+			break;
+		}
+		case OPT_SAMPLE_ALL:
+			have_all = 1;
+			break;
 		case 'h':
 			usage(argv[0]);
 			return 0;
@@ -298,6 +360,31 @@ int main(int argc, char **argv)
 	if (lsm_opts.deny && !lsm_opts.enable) {
 		fprintf(stderr, "--lsm-deny cannot be combined with --no-lsm\n");
 		return 1;
+	}
+
+	if (strcmp(profile, "balanced") == 0)
+		sample = entropy_sample_cfg_balanced();
+	else if (strcmp(profile, "detect") == 0)
+		sample = entropy_sample_cfg_detect();
+	else if (strcmp(profile, "perf") == 0)
+		sample = entropy_sample_cfg_perf();
+	else {
+		fprintf(stderr,
+			"unknown --profile %s (use balanced, detect, or perf)\n",
+			profile);
+		return 1;
+	}
+	if (have_first_k)
+		sample.first_k = first_k;
+	if (have_inode_cap)
+		sample.inode_cap = inode_cap;
+	if (have_every)
+		sample.every_n = every_n;
+	if (have_escalate)
+		sample.escalate_mbit = escalate_mbit;
+	if (have_all) {
+		sample.sample_all = 1;
+		profile = "detect";
 	}
 
 	if (jsonl_path) {
@@ -397,6 +484,19 @@ int main(int argc, char **argv)
 		goto out;
 	}
 
+	sample_map = bpf_object__find_map_by_name(obj, "sample_cfg");
+	if (!sample_map) {
+		fprintf(stderr, "sample_cfg map missing\n");
+		err = -ENOENT;
+		goto out;
+	}
+	err = bpf_map__update_elem(sample_map, &key, sizeof(key), &sample,
+				   sizeof(sample), BPF_ANY);
+	if (err) {
+		fprintf(stderr, "failed to set sample_cfg: %s\n", strerror(-err));
+		goto out;
+	}
+
 	bpf_object__for_each_program(prog, obj) {
 		const char *name = bpf_program__name(prog);
 		struct bpf_link *link;
@@ -451,8 +551,10 @@ int main(int argc, char **argv)
 	signal(SIGTERM, on_signal);
 
 	fprintf(stderr,
-		"entropy-guard: log-only, 256-byte vfs_write samples, %lums per-tgid windows (skip tgid=%u). Ctrl-C to stop.\n",
-		window_ms, self_tgid);
+		"entropy-guard: log-only, 256-byte samples, %lums windows, profile=%s first_k=%u inode_cap=%u every=%u escalate=%u.%03u sample_all=%u (skip tgid=%u). Ctrl-C to stop.\n",
+		window_ms, profile, sample.first_k, sample.inode_cap,
+		sample.every_n, sample.escalate_mbit / 1000,
+		sample.escalate_mbit % 1000, sample.sample_all, self_tgid);
 
 	while (!exiting) {
 		err = ring_buffer__poll(rb, 50);

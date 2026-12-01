@@ -26,7 +26,7 @@ These are already agreed as the direction; they are **not** in this tree yet:
 4. **Snapshot-backed undo** on Btrfs/ZFS (kernel-only delete of the suspicion snapshot; roll back that process's damage).
 5. **Partial / intermittent encryption** still has to be visible (every Nth 4 KB block, header-only).
 
-Phase 1 does **not** implement 2–5. Hostile-window escalation to denser samples is also later; this tree emits **windows only**.
+Phase 1 does **not** implement 2–5. This tree **does** sample Shannon (not every write) and can escalate one tgid to every-write scoring after a hot sample. It still emits **windows**, plus an early window on first escalate.
 
 ## Phase 1 scope
 
@@ -36,9 +36,9 @@ CO-RE eBPF program + userspace reader:
 |------|----------|
 | Attach `fentry/vfs_write` (entropy) | Default `-EPERM` / blanket deny |
 | Attach BPF LSM observe-only (`file_permission`, `inode_unlink`, `inode_rename`) | Freeze, snapshots, canaries |
-| Sample a **fixed 256-byte** slice (first 256 of the write) | Copy the whole buffer; entropy on LSM hooks |
-| Byte histogram + Shannon entropy **in eBPF** | Userspace crypto, libcrypto uprobes |
-| Per-tgid window (default **1s**): bytes, write count, max/mean entropy, distinct inodes | One ring-buffer event per write |
+| Sample a **fixed 256-byte** slice when the policy says to | Copy the whole buffer; entropy on LSM hooks; Shannon on every write by default |
+| Byte histogram + Shannon **in eBPF** on a subset of writes (tunable) | Userspace crypto, libcrypto uprobes |
+| Per-tgid window (default **1s**): bytes, writes, Shannon samples, max/mean, inodes | One ring-buffer event per write |
 | Ring buffer: one window summary per tgid interval | Per-write telemetry |
 | journald + JSONL/text under `/var/log/entropy-guard/`; stdout in the foreground | pipes, sockets, mmap, `writev`, io_uring `write_iter` |
 | Regular files only | Blocking unless `--lsm-deny --lsm-deny-tgid` |
@@ -76,13 +76,27 @@ cat /sys/kernel/security/lsm                    # must include bpf
 # some kernels need bpf on the lsm= cmdline, then reboot
 ```
 
-## Aggregation
+## Aggregation and sampling
 
-Each qualifying `vfs_write` is still sampled (256 bytes). eBPF keeps a per-tgid map and dumps **one ring-buffer event per window** (default 1s):
+Every regular-file `vfs_write` updates that tgid’s `bytes` / `writes`. Shannon of the first 256 bytes runs only when the **sampling policy** says so (default **balanced**, for a workstation that wants speed with a small detection miss rate):
 
-- `bytes`, `writes`
-- `entropy_max` / `entropy_mean` of the samples in that window
-- `unique_inodes` (LRU-bounded; `unique_capped` is set if the inode map was full)
+| Profile | `--profile` | Shannon when |
+|---------|-------------|--------------|
+| **balanced** (default) | `balanced` | first **2** writes in the window; first write to a **new inode** (cap **32**); every **16th** other write; then **every** write on that tgid after a sample ≥ **6.0** bits/byte (this window + next). Emits a window **immediately** on first escalate. |
+| **detect** | `detect` or `--sample-all` | every `vfs_write` (old behaviour; strongest catch, ~4–5× slower on busy 4 KiB writes) |
+| **perf** | `perf` | first 1 write, 8 new inodes, every **32nd**, escalate at 6.5 |
+
+Knobs (override the profile; pick them for the role of the machine):
+
+```bash
+sudo ./entropy-guard                           # balanced
+sudo ./entropy-guard --profile detect          # fileserver / “catch it on write 1, pay the CPU”
+sudo ./entropy-guard --profile perf            # thinner
+sudo ./entropy-guard --sample-every 8 --escalate-bits 5.5
+sudo ./entropy-guard --sample-first-k 0 --sample-inode-cap 0 --sample-every 0  # count only
+```
+
+`entropy_max` / `entropy_mean` are over **Shannon-scored samples only** (`samples` in the log). `writes` is still every write. `unique_inodes` is LRU-bounded (`unique_capped` if the map was full).
 
 Windows also flush when the thread-group leader exits, so short-lived writers are not stuck waiting for the timer.
 
@@ -132,6 +146,7 @@ make test
 |--------|----------------|---------------|
 | `tests/test_shannon` | Shannon sketch vs zeros, repeating byte, unique 0..255 (8.000), 50/50 (1.000), LCG high-entropy fixture vs independent `log2` | no |
 | `tests/test_window` | Per-tgid window math on fake per-write samples: write counts, byte totals, mean/max millibits, tgid isolation | no |
+| `tests/test_sample` | Balanced/detect/perf policy: which writes get Shannon | no |
 | `tests/test_bpf_load` | `bpf_object__load` of the embedded CO-RE object, maps/program present. **No fentry attach.** | BTF + privilege; otherwise **SKIP** (exit 0) |
 | `make smoke` / `scripts/smoke.sh` | Attach `fentry/vfs_write`, benign `dd` from `/dev/urandom` and `/dev/zero` | BTF **and** root (or `CAP_BPF`+`CAP_PERFMON`). SKIP if missing |
 | `scripts/smoke-lsm.sh` | Observe-only LSM events, then a scoped `--lsm-deny` tgid | BTF, root, and BPF LSM. Not required for `make test` |
@@ -164,9 +179,10 @@ sudo ./entropy-guard --quiet --jsonl -
 sudo ./entropy-guard --window-ms 1000 --max-events 20
 sudo ./entropy-guard --log-dir /tmp/eg-logs
 sudo ./entropy-guard --no-lsm
+sudo ./entropy-guard --profile detect
 ```
 
-`--jsonl PATH` appends one JSON object per window (`--jsonl -` writes JSONL to stdout and skips text). LSM lines in the same JSONL have `"kind":"lsm"`. `--max-events N` exits after N **windows** (LSM not counted). `--window-ms N` changes the per-tgid interval (default 1000). `--no-file` skips `/var/log` (or `--log-dir`). `--no-journal` skips sd-journal. `--no-lsm` skips BPF LSM attach.
+`--jsonl PATH` appends one JSON object per window (`--jsonl -` writes JSONL to stdout and skips text). LSM lines in the same JSONL have `"kind":"lsm"`. `--max-events N` exits after N **windows** (LSM not counted). `--window-ms N` changes the per-tgid interval (default 1000). `--no-file` skips `/var/log` (or `--log-dir`). `--no-journal` skips sd-journal. `--no-lsm` skips BPF LSM attach. `--profile` / `--sample-*` / `--escalate-bits` set Shannon density (see Aggregation).
 
 The daemon skips its own `tgid` **and** the `entropy-guard` comm in both eBPF and userspace, so logging JSONL to a regular file does not recurse.
 
@@ -187,12 +203,12 @@ Do **not** run ransomware samples.
 
 ## Entropy sketch
 
-On each `vfs_write` to a regular file:
+On each `vfs_write` to a regular file, count bytes/writes. When the sampling policy selects that write:
 
 1. Copy `min(count, 256)` bytes from the user buffer (`bpf_probe_read_user`).
 2. Histogram the sample (256 buckets, per-CPU scratch map).
 3. Shannon entropy \(H = \log_2 n - \sum c_i \log_2(c_i) / n\) in Q16.16, reported as millibits/byte (`7.984` → `7984`).
-4. Fold that sample into the calling tgid's current window.
+4. Fold that sample into the calling tgid's current window; escalate that tgid if it is ≥ `--escalate-bits`.
 
 This is a **cheap sketch of the sample**, not a cryptographic test and not entropy of the whole write.
 
@@ -202,7 +218,8 @@ This is a **cheap sketch of the sample**, not a cryptographic test and not entro
 README.md
 Makefile
 src/bpf/entropy.bpf.c     # CO-RE fentry + per-tgid windows
-src/bpf/entropy.h         # shared window event struct
+src/bpf/entropy.h         # shared window event + sample_cfg
+src/bpf/sample.h          # Shannon sample/escalate policy (probe + tests)
 src/bpf/shannon.h         # histogram + Q16.16 Shannon (probe + tests)
 src/bpf/lsm.bpf.c         # BPF LSM observe-only (future -EPERM)
 src/bpf/lsm.h             # LSM event / config
@@ -214,6 +231,7 @@ src/userspace/tgid_window.h  # per-tgid count/mean/max (tests)
 tests/check.h
 tests/test_shannon.c
 tests/test_window.c
+tests/test_sample.c
 tests/test_bpf_load.c
 scripts/embed.py
 scripts/smoke.sh          # attach smoke; needs BTF + root

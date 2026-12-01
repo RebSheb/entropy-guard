@@ -43,14 +43,16 @@ BIN := entropy-guard
 
 TEST_SHANNON := tests/test_shannon
 TEST_WINDOW := tests/test_window
+TEST_SAMPLE := tests/test_sample
 TEST_BPF_LOAD := tests/test_bpf_load
-TEST_BINS := $(TEST_SHANNON) $(TEST_WINDOW) $(TEST_BPF_LOAD)
+TEST_BINS := $(TEST_SHANNON) $(TEST_WINDOW) $(TEST_SAMPLE) $(TEST_BPF_LOAD)
 
 .PHONY: all clean help test smoke
 
 all: $(BIN)
 
-$(BPF_OBJ): $(BPF_SRC) src/bpf/entropy.h src/bpf/log2_q16.h src/bpf/shannon.h
+$(BPF_OBJ): $(BPF_SRC) src/bpf/entropy.h src/bpf/log2_q16.h src/bpf/shannon.h \
+		src/bpf/sample.h
 	$(CLANG) $(BPF_CFLAGS) -c $(BPF_SRC) -o $@
 	-@$(LLVM_STRIP) -g $@ 2>/dev/null || true
 
@@ -77,12 +79,16 @@ $(TEST_WINDOW): tests/test_window.c tests/check.h src/userspace/tgid_window.h \
 		src/bpf/entropy.h
 	$(CC) $(CFLAGS) -I src/bpf -I src/userspace -I tests -o $@ tests/test_window.c
 
+$(TEST_SAMPLE): tests/test_sample.c tests/check.h src/bpf/sample.h src/bpf/entropy.h
+	$(CC) $(CFLAGS) -I src/bpf -I tests -o $@ tests/test_sample.c
+
 $(TEST_BPF_LOAD): tests/test_bpf_load.c $(EMBED_C)
 	$(CC) $(CFLAGS) -I src/bpf -o $@ tests/test_bpf_load.c $(EMBED_C) $(LDFLAGS)
 
 test: $(TEST_BINS)
 	$(TEST_SHANNON)
 	$(TEST_WINDOW)
+	$(TEST_SAMPLE)
 	@if [ "$$(id -u)" -eq 0 ]; then \
 		$(TEST_BPF_LOAD); \
 	elif sudo -n true >/dev/null 2>&1; then \
@@ -102,6 +108,7 @@ help:
 	@echo "make test     userspace units + BPF load (no attach; skips without BTF/priv)"
 	@echo "make smoke    attach probe + benign urandom/zero writes (needs root + BTF)"
 	@echo "make clean    remove build outputs"
-	@echo "sudo ./entropy-guard                 # journald + /var/log/entropy-guard + stdout"
-	@echo "sudo ./entropy-guard --jsonl out.jsonl --window-ms 1000"
-	@echo "sudo ./entropy-guard --no-lsm        # vfs_write entropy only"
+	@echo "sudo ./entropy-guard                 # balanced sampling + journald + /var/log"
+	@echo "sudo ./entropy-guard --profile detect   # Shannon every write"
+	@echo "sudo ./entropy-guard --profile perf     # thinner sampling"
+	@echo "sudo ./entropy-guard --no-lsm"
