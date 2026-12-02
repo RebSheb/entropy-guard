@@ -9,3 +9,6 @@
 /tests/test_score
 /tests/test_canary
 /tests/test_freeze
+/tests/test_magic
+/tests/test_scope
+/tests/test_telemetry

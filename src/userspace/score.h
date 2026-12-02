@@ -29,6 +29,7 @@
 #define SCORE_SIG_UNLINK_HOT (1u << 8)
 #define SCORE_SIG_CANARY (1u << 9)
 #define SCORE_SIG_ESCALATED (1u << 10)
+#define SCORE_SIG_MAGIC (1u << 11)
 
 enum score_level {
 	SCORE_LEVEL_NONE = 0,
@@ -49,6 +50,7 @@ struct score_cfg {
 	__u32 w_unlink;
 	__u32 w_unlink_hot;
 	__u32 w_canary;
+	__u32 w_magic; /* per flip, capped at 3 flips in one window */
 	__u16 entropy_max_mbit;
 	__u16 entropy_mean_mbit;
 	__u32 writes_hot;
@@ -71,6 +73,7 @@ struct tgid_score {
 	__u8 warned;
 	__u8 actioned;
 	__u8 frozen;
+	__u8 nofreeze; /* allowlist: score, never SIGSTOP / deny */
 };
 
 struct score_table {
@@ -94,6 +97,7 @@ static inline struct score_cfg score_cfg_default(void)
 	c.w_unlink = 8;
 	c.w_unlink_hot = 22;
 	c.w_canary = 1000;
+	c.w_magic = 25;
 	c.entropy_max_mbit = 7000; /* 7.000 bits/byte */
 	c.entropy_mean_mbit = 5500;
 	c.writes_hot = 8;
@@ -300,6 +304,14 @@ static inline __u32 score_from_window(const struct entropy_event *e,
 		if (!max_hot && !mean_hot)
 			pts += cfg->w_entropy_max_only;
 	}
+	if (e->magic_flips && cfg->w_magic) {
+		__u32 n = e->magic_flips;
+
+		sigs |= SCORE_SIG_MAGIC;
+		if (n > 3)
+			n = 3;
+		pts += cfg->w_magic * n;
+	}
 
 	if (sigs_out)
 		*sigs_out = sigs;
@@ -377,6 +389,7 @@ static inline void score_sigs_format(__u32 sigs, char *buf, size_t buf_sz)
 		{ SCORE_SIG_UNLINK_HOT, "unlink_after_entropy" },
 		{ SCORE_SIG_CANARY, "canary" },
 		{ SCORE_SIG_ESCALATED, "escalated" },
+		{ SCORE_SIG_MAGIC, "magic" },
 	};
 	size_t o = 0;
 	unsigned i;

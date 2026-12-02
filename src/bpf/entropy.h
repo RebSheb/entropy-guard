@@ -52,6 +52,12 @@ struct entropy_event {
 	__u8 escalated; /* 1 if this tgid crossed escalate_mbit */
 	__u16 _pad;
 	__u32 samples; /* Shannon-scored writes in the window */
+	__u64 magic_ino; /* inode of the last magic flip in this window */
+	__u32 magic_flips; /* recognised type changed on a header sample */
+	__u8 magic_from;
+	__u8 magic_to;
+	__u8 nofreeze; /* score, but userspace must not freeze this tgid */
+	__u8 _pad2;
 	char comm[ENTROPY_COMM_LEN];
 };
 

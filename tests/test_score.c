@@ -161,6 +161,25 @@ static void test_canary_always_action(void)
 	CHECK_EQ_U(score_level_of(s->score, &cfg), SCORE_LEVEL_ACTION);
 }
 
+static void test_magic_weight(void)
+{
+	struct score_cfg cfg = score_cfg_default();
+	struct entropy_event one = fake_window(1, 1, 1, 1, 1000, 1000, 0);
+	struct entropy_event many = one;
+	__u32 sigs = 0;
+
+	one.magic_flips = 1;
+	one.magic_from = 2;
+	one.magic_to = 1;
+	CHECK_EQ_U(score_from_window(&one, &cfg, &sigs), cfg.w_magic);
+	CHECK(sigs & SCORE_SIG_MAGIC, "magic signal");
+	CHECK(cfg.w_magic < cfg.warn, "one flip stays under warn");
+
+	many.magic_flips = 5;
+	CHECK_EQ_U(score_from_window(&many, &cfg, &sigs), cfg.w_magic * 3);
+	CHECK(cfg.w_magic * 3 < cfg.action, "three flips stay under action alone");
+}
+
 static void test_sigs_format(void)
 {
 	char buf[64];
@@ -180,6 +199,7 @@ int main(void)
 	test_lsm_signals();
 	test_rolling_and_thresholds();
 	test_canary_always_action();
+	test_magic_weight();
 	test_sigs_format();
 	return check_finish("test_score");
 }

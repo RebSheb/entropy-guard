@@ -25,10 +25,15 @@
 
 #include "entropy.h"
 #include "sample.h"
+#include "magic.h"
 #include "lsm-attach.h"
 #include "score.h"
 #include "canary.h"
 #include "freeze.h"
+#include "scope_parse.h"
+#include "scope_load.h"
+#include "telemetry.h"
+#include "metrics.h"
 
 #define DEFAULT_LOG_DIR "/var/log/entropy-guard"
 #define MAX_BPF_LINKS 8
@@ -77,7 +82,21 @@ enum {
 	OPT_FREEZE,
 	OPT_CGROUP_FREEZE,
 	OPT_FREEZE_DENY,
+	OPT_WATCH,
+	OPT_IGNORE,
+	OPT_ALLOW_COMM,
+	OPT_ALLOW_EXE,
+	OPT_ALLOW_CGROUP,
+	OPT_CONFIG,
+	OPT_SCOPE,
+	OPT_MAGIC_HIGH,
+	OPT_WEIGHT_MAGIC,
+	OPT_METRICS,
+	OPT_NO_METRICS,
 };
+
+#define MAX_CLI_PATHS 24
+#define MAX_CLI_PROCS 16
 
 #define MAX_CANARY_DIRS 8
 
@@ -91,6 +110,78 @@ struct eg_ctx {
 };
 
 static struct eg_ctx g_ctx;
+static struct scope_set g_scope;
+static struct telemetry g_telem;
+static int metrics_fd = -1;
+static const char *metrics_addr = METRICS_DEFAULT_ADDR;
+static int metrics_on = 1;
+
+/* Comm is checked every time. Exe and cgroup are read from /proc when those
+ * rules exist. IGNORE drops scoring; NOFREEZE still scores. */
+static int scope_kind_for(__u32 tgid, const char *comm)
+{
+	char exe_path[512];
+	char proc[64];
+	struct eg_walk exe;
+	int have_exe = 0;
+	__u64 cg = 0;
+	int have_cg = 0;
+	ssize_t n;
+
+	if (g_scope.cfg.nproc == 0)
+		return EG_PROC_TRACK;
+	if (g_scope.cfg.check_exe && tgid) {
+		snprintf(proc, sizeof(proc), "/proc/%u/exe", tgid);
+		n = readlink(proc, exe_path, sizeof(exe_path) - 1);
+		if (n > 0) {
+			exe_path[n] = '\0';
+			if (eg_walk_from_path(exe_path, &exe) == 0)
+				have_exe = 1;
+		}
+	}
+	if (g_scope.cfg.check_cgroup && tgid) {
+		FILE *fp;
+		char line[512];
+
+		snprintf(proc, sizeof(proc), "/proc/%u/cgroup", tgid);
+		fp = fopen(proc, "r");
+		if (fp) {
+			if (fgets(line, sizeof(line), fp)) {
+				char *path = strstr(line, "::");
+				char full[640];
+				struct stat st;
+
+				if (path && path[2] == '/') {
+					snprintf(full, sizeof(full), "/sys/fs/cgroup%s",
+						 path + 2);
+					/* strip trailing newline */
+					{
+						size_t L = strlen(full);
+
+						if (L && full[L - 1] == '\n')
+							full[L - 1] = '\0';
+					}
+					if (stat(full, &st) == 0) {
+						cg = (__u64)st.st_ino;
+						have_cg = 1;
+					}
+				}
+			}
+			fclose(fp);
+		}
+	}
+	return scope_proc_kind(&g_scope, comm ? comm : "",
+			       have_exe ? &exe : NULL, have_exe, cg, have_cg);
+}
+
+static int scope_kind_event(__u32 tgid, const char *comm, int nofreeze)
+{
+	int kind = scope_kind_for(tgid, comm);
+
+	if (nofreeze)
+		kind = eg_proc_combine(kind, EG_PROC_NOFREEZE);
+	return kind;
+}
 
 static void json_escape(const char *in, char *out, size_t out_sz);
 
@@ -220,8 +311,31 @@ static void act_on_tgid(struct tgid_score *s, const char *reason)
 	if (s->frozen)
 		return;
 
+	if (scope_kind_event(s->tgid, s->comm, s->nofreeze) != EG_PROC_TRACK) {
+		char comm[ENTROPY_COMM_LEN * 2];
+		char text[512];
+		char json[640];
+
+		json_escape(s->comm, comm, sizeof(comm));
+		snprintf(text, sizeof(text),
+			 "freeze mode=allowlist reason=%s tgid=%u comm=%s score=%u",
+			 reason, s->tgid, comm[0] ? comm : s->comm, s->score);
+		snprintf(json, sizeof(json),
+			 "{\"kind\":\"freeze\",\"mode\":\"allowlist\",\"reason\":\"%s\",\"tgid\":%u,\"comm\":\"%s\",\"score\":%u}",
+			 reason, s->tgid, comm, s->score);
+		emit_record(text, json, 4);
+		telemetry_on_freeze(&g_telem, 2);
+		return;
+	}
+
 	freeze_tgid(&g_ctx.freeze, s->tgid, s->comm, &fr);
 	emit_freeze(s, &fr, reason);
+	if (!fr.skipped_self) {
+		if (fr.dry_run)
+			telemetry_on_freeze(&g_telem, 0);
+		else
+			telemetry_on_freeze(&g_telem, 1);
+	}
 	if (!fr.skipped_self && !fr.dry_run && fr.sigstop_err == 0)
 		s->frozen = 1;
 	if (fr.dry_run)
@@ -255,10 +369,12 @@ static void after_score(struct tgid_score *s)
 
 	if (lvl >= SCORE_LEVEL_WARN && !s->warned) {
 		s->warned = 1;
+		telemetry_on_warn(&g_telem, s->tgid);
 		emit_score(s, "warn", s->last_sigs);
 	}
 	if (lvl >= SCORE_LEVEL_ACTION && !s->actioned) {
 		s->actioned = 1;
+		telemetry_on_action(&g_telem, s->tgid);
 		emit_score(s, "action", s->last_sigs);
 		act_on_tgid(s, "score");
 	}
@@ -269,16 +385,23 @@ static void on_window_score(const struct entropy_event *e)
 	struct tgid_score *s;
 	__u32 sigs = 0;
 	__u32 pts;
+	int kind;
 
+	kind = scope_kind_event(e->tgid, e->comm, e->nofreeze);
+	if (kind == EG_PROC_IGNORE)
+		return;
+	telemetry_on_window(&g_telem, e);
 	s = score_get(&g_ctx.table, e->tgid);
 	if (!s)
 		return;
+	if (kind == EG_PROC_NOFREEZE)
+		s->nofreeze = 1;
 	pts = score_from_window(e, &g_ctx.score, &sigs);
 	score_add(s, &g_ctx.score, pts, sigs, e->ktime_ns, e->uid, e->comm);
 	if (sigs & (SCORE_SIG_ENTROPY_MAX | SCORE_SIG_ENTROPY_MEAN |
 		    SCORE_SIG_ESCALATED))
 		s->hot_ttl = SCORE_HOT_TTL;
-	if (pts)
+	if (pts || e->magic_flips)
 		after_score(s);
 }
 
@@ -293,15 +416,21 @@ static void trip_canary(struct canary *c, __u32 tgid, const char *comm,
 		return;
 	c->acted = 1;
 	emit_canary(c, id, comm, via);
+	telemetry_on_canary(&g_telem);
 	if (!id || id == self_tgid)
+		return;
+	if (scope_kind_for(id, comm) == EG_PROC_IGNORE)
 		return;
 	s = score_get(&g_ctx.table, id);
 	if (!s)
 		return;
 	score_add(s, &g_ctx.score, g_ctx.score.w_canary, SCORE_SIG_CANARY, 0,
 		  s->uid, comm);
+	if (scope_kind_for(id, comm) == EG_PROC_NOFREEZE)
+		s->nofreeze = 1;
 	s->actioned = 1;
 	s->warned = 1;
+	telemetry_on_action(&g_telem, id);
 	emit_score(s, "action", SCORE_SIG_CANARY);
 	act_on_tgid(s, "canary");
 }
@@ -322,6 +451,9 @@ static void on_lsm_score(void *user, const struct lsm_event *e)
 	c = canary_match_inode(&g_ctx.canaries, e->inode, e->dev, e->tgid);
 	if (c)
 		trip_canary(c, e->tgid, e->comm, "lsm");
+
+	if (scope_kind_for(e->tgid, e->comm) == EG_PROC_IGNORE)
+		return;
 
 	prior = score_lookup(&g_ctx.table, e->tgid);
 	pts = score_from_lsm(e, prior, &g_ctx.score, &sigs);
@@ -370,8 +502,8 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 {
 	const struct entropy_event *e = data;
 	char comm[ENTROPY_COMM_LEN * 2];
-	char text[640];
-	char json[768];
+	char text[896];
+	char json[1152];
 	const char *comm_out;
 
 	(void)ctx;
@@ -382,6 +514,8 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 	if (e->tgid == self_tgid)
 		return 0;
 	if (strncmp(e->comm, "entropy-guard", ENTROPY_COMM_LEN) == 0)
+		return 0;
+	if (scope_kind_event(e->tgid, e->comm, e->nofreeze) == EG_PROC_IGNORE)
 		return 0;
 
 	if (max_events && event_count >= max_events) {
@@ -394,23 +528,29 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 	comm_out = comm[0] ? comm : e->comm;
 
 	snprintf(text, sizeof(text),
-		 "ktime_ns=%llu window_ns=%llu pid=%u tgid=%u uid=%u comm=%s bytes=%llu writes=%u samples=%u unique_inodes=%u unique_capped=%u escalated=%u entropy_max=%u.%03u entropy_mean=%u.%03u",
+		 "ktime_ns=%llu window_ns=%llu pid=%u tgid=%u uid=%u comm=%s bytes=%llu writes=%u samples=%u unique_inodes=%u unique_capped=%u escalated=%u entropy_max=%u.%03u entropy_mean=%u.%03u magic_flips=%u magic_from=%s magic_to=%s magic_ino=%llu nofreeze=%u",
 		 (unsigned long long)e->ktime_ns,
 		 (unsigned long long)e->window_ns, e->pid, e->tgid, e->uid,
 		 comm_out, (unsigned long long)e->bytes, e->writes, e->samples,
 		 e->unique_inodes, e->unique_capped, e->escalated,
 		 e->entropy_max_mbit / 1000, e->entropy_max_mbit % 1000,
-		 e->entropy_mean_mbit / 1000, e->entropy_mean_mbit % 1000);
+		 e->entropy_mean_mbit / 1000, e->entropy_mean_mbit % 1000,
+		 e->magic_flips, eg_magic_name(e->magic_from),
+		 eg_magic_name(e->magic_to), (unsigned long long)e->magic_ino,
+		 e->nofreeze);
 
 	snprintf(json, sizeof(json),
-		 "{\"kind\":\"window\",\"ktime_ns\":%llu,\"window_ns\":%llu,\"pid\":%u,\"tgid\":%u,\"uid\":%u,\"comm\":\"%s\",\"bytes\":%llu,\"writes\":%u,\"samples\":%u,\"unique_inodes\":%u,\"unique_capped\":%s,\"escalated\":%s,\"entropy_max\":%u.%03u,\"entropy_mean\":%u.%03u}",
+		 "{\"kind\":\"window\",\"ktime_ns\":%llu,\"window_ns\":%llu,\"pid\":%u,\"tgid\":%u,\"uid\":%u,\"comm\":\"%s\",\"bytes\":%llu,\"writes\":%u,\"samples\":%u,\"unique_inodes\":%u,\"unique_capped\":%s,\"escalated\":%s,\"entropy_max\":%u.%03u,\"entropy_mean\":%u.%03u,\"magic_flips\":%u,\"magic_from\":\"%s\",\"magic_to\":\"%s\",\"magic_ino\":%llu,\"nofreeze\":%s}",
 		 (unsigned long long)e->ktime_ns,
 		 (unsigned long long)e->window_ns, e->pid, e->tgid, e->uid,
 		 comm, (unsigned long long)e->bytes, e->writes, e->samples,
 		 e->unique_inodes, e->unique_capped ? "true" : "false",
 		 e->escalated ? "true" : "false",
 		 e->entropy_max_mbit / 1000, e->entropy_max_mbit % 1000,
-		 e->entropy_mean_mbit / 1000, e->entropy_mean_mbit % 1000);
+		 e->entropy_mean_mbit / 1000, e->entropy_mean_mbit % 1000,
+		 e->magic_flips, eg_magic_name(e->magic_from),
+		 eg_magic_name(e->magic_to), (unsigned long long)e->magic_ino,
+		 e->nofreeze ? "true" : "false");
 
 	if (text_out) {
 		fputs(text, stdout);
@@ -439,6 +579,23 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 				e->escalated, "EG_ENTROPY_MAX_MBIT=%u",
 				e->entropy_max_mbit, "EG_ENTROPY_MEAN_MBIT=%u",
 				e->entropy_mean_mbit, NULL);
+	}
+
+	if (e->magic_flips) {
+		char mtext[512];
+		char mjson[640];
+
+		snprintf(mtext, sizeof(mtext),
+			 "magic tgid=%u comm=%s flips=%u from=%s to=%s ino=%llu entropy_max_mbit=%u",
+			 e->tgid, comm_out, e->magic_flips,
+			 eg_magic_name(e->magic_from), eg_magic_name(e->magic_to),
+			 (unsigned long long)e->magic_ino, e->entropy_max_mbit);
+		snprintf(mjson, sizeof(mjson),
+			 "{\"kind\":\"magic\",\"tgid\":%u,\"comm\":\"%s\",\"flips\":%u,\"from\":\"%s\",\"to\":\"%s\",\"inode\":%llu,\"entropy_max_mbit\":%u}",
+			 e->tgid, comm, e->magic_flips, eg_magic_name(e->magic_from),
+			 eg_magic_name(e->magic_to), (unsigned long long)e->magic_ino,
+			 e->entropy_max_mbit);
+		emit_record(mtext, mjson, 4);
 	}
 
 	on_window_score(e);
@@ -487,8 +644,56 @@ static void usage(const char *argv0)
 		"      --freeze             SIGSTOP tgid on action/canary (default: log would-freeze)\n"
 		"      --cgroup-freeze      Also cgroup v2 freezer (best-effort; with --freeze)\n"
 		"      --freeze-deny        On action/canary, scoped LSM -EPERM for that tgid\n"
+		"      --watch PATH         Score only these directory trees (repeatable)\n"
+		"      --ignore PATH        Drop writes under PATH (canary dirs still count)\n"
+		"      --allow-comm NAME=MODE   MODE is ignore or nofreeze\n"
+		"      --allow-exe PATH=MODE    Full executable path\n"
+		"      --allow-cgroup ID|PATH=MODE  cgroup id, or a cgroup directory\n"
+		"      --config FILE        Scope file (watch/ignore/allow-*; see examples/)\n"
+		"      --scope workstation  Built-in desktop scope (also examples/workstation.conf)\n"
+		"      --magic-high-bits X  Unknown header counts as a flip at/above X (default 7.0)\n"
+		"      --weight-magic N     Points per magic flip, capped at 3/window (default 25)\n"
+		"      --metrics ADDR       Localhost Prometheus/status (default %s)\n"
+		"      --no-metrics         Do not listen\n"
+		"  status [--metrics ADDR]  Print hot tgids from a running daemon\n"
 		"  -h, --help               Show this help\n",
-		argv0, DEFAULT_LOG_DIR);
+		argv0, DEFAULT_LOG_DIR, METRICS_DEFAULT_ADDR);
+}
+
+static int status_main(int argc, char **argv)
+{
+	const char *addr = METRICS_DEFAULT_ADDR;
+	int i;
+
+	for (i = 2; i < argc; i++) {
+		if (strcmp(argv[i], "--metrics") == 0 && i + 1 < argc) {
+			addr = argv[++i];
+		} else {
+			fprintf(stderr, "usage: %s status [--metrics 127.0.0.1:PORT]\n",
+				argv[0]);
+			return 1;
+		}
+	}
+	return metrics_fetch_status(addr);
+}
+
+static int parse_allow_spec(const char *spec, char *name, size_t name_sz,
+			    __u8 *kind)
+{
+	const char *eq;
+	size_t n;
+
+	if (!spec || !name || !kind)
+		return -EINVAL;
+	eq = strrchr(spec, '=');
+	if (!eq || eq == spec || !eq[1])
+		return -EINVAL;
+	n = (size_t)(eq - spec);
+	if (n + 1 > name_sz)
+		return -ENAMETOOLONG;
+	memcpy(name, spec, n);
+	name[n] = '\0';
+	return scope_parse_mode(eq + 1, kind);
 }
 
 int main(int argc, char **argv)
@@ -530,6 +735,17 @@ int main(int argc, char **argv)
 		{ "freeze", no_argument, NULL, OPT_FREEZE },
 		{ "cgroup-freeze", no_argument, NULL, OPT_CGROUP_FREEZE },
 		{ "freeze-deny", no_argument, NULL, OPT_FREEZE_DENY },
+		{ "watch", required_argument, NULL, OPT_WATCH },
+		{ "ignore", required_argument, NULL, OPT_IGNORE },
+		{ "allow-comm", required_argument, NULL, OPT_ALLOW_COMM },
+		{ "allow-exe", required_argument, NULL, OPT_ALLOW_EXE },
+		{ "allow-cgroup", required_argument, NULL, OPT_ALLOW_CGROUP },
+		{ "config", required_argument, NULL, OPT_CONFIG },
+		{ "scope", required_argument, NULL, OPT_SCOPE },
+		{ "magic-high-bits", required_argument, NULL, OPT_MAGIC_HIGH },
+		{ "weight-magic", required_argument, NULL, OPT_WEIGHT_MAGIC },
+		{ "metrics", required_argument, NULL, OPT_METRICS },
+		{ "no-metrics", no_argument, NULL, OPT_NO_METRICS },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
@@ -566,7 +782,20 @@ int main(int argc, char **argv)
 	const char *canary_dirs[MAX_CANARY_DIRS];
 	int n_canary_dirs = 0;
 	unsigned canary_count = CANARY_DEFAULT_COUNT;
+	const char *cli_watch[MAX_CLI_PATHS];
+	const char *cli_ignore[MAX_CLI_PATHS];
+	const char *cli_comm[MAX_CLI_PROCS];
+	const char *cli_exe[MAX_CLI_PROCS];
+	const char *cli_cgroup[MAX_CLI_PROCS];
+	int n_watch = 0, n_ignore = 0, n_comm = 0, n_exe = 0, n_cgroup = 0;
+	const char *config_path = NULL;
+	int use_workstation = 0;
+	int have_magic_high = 0;
+	__u16 magic_high = EG_MAGIC_HIGH_MBIT;
 	int i;
+
+	if (argc >= 2 && strcmp(argv[1], "status") == 0)
+		return status_main(argc, argv);
 
 	memset(links, 0, sizeof(links));
 	memset(&lsm, 0, sizeof(lsm));
@@ -574,6 +803,8 @@ int main(int argc, char **argv)
 	g_ctx.score = score_cfg_default();
 	score_table_init(&g_ctx.table);
 	canary_set_init(&g_ctx.canaries);
+	scope_set_init(&g_scope);
+	telemetry_init(&g_telem);
 
 	while ((opt = getopt_long(argc, argv, "j:d:Fw:n:qh", long_opts, NULL)) != -1) {
 		switch (opt) {
@@ -718,6 +949,69 @@ int main(int argc, char **argv)
 		case OPT_FREEZE_DENY:
 			g_ctx.freeze_deny = true;
 			break;
+		case OPT_WATCH:
+			if (n_watch >= MAX_CLI_PATHS) {
+				fprintf(stderr, "too many --watch\n");
+				return 1;
+			}
+			cli_watch[n_watch++] = optarg;
+			break;
+		case OPT_IGNORE:
+			if (n_ignore >= MAX_CLI_PATHS) {
+				fprintf(stderr, "too many --ignore\n");
+				return 1;
+			}
+			cli_ignore[n_ignore++] = optarg;
+			break;
+		case OPT_ALLOW_COMM:
+			if (n_comm >= MAX_CLI_PROCS) {
+				fprintf(stderr, "too many --allow-comm\n");
+				return 1;
+			}
+			cli_comm[n_comm++] = optarg;
+			break;
+		case OPT_ALLOW_EXE:
+			if (n_exe >= MAX_CLI_PROCS) {
+				fprintf(stderr, "too many --allow-exe\n");
+				return 1;
+			}
+			cli_exe[n_exe++] = optarg;
+			break;
+		case OPT_ALLOW_CGROUP:
+			if (n_cgroup >= MAX_CLI_PROCS) {
+				fprintf(stderr, "too many --allow-cgroup\n");
+				return 1;
+			}
+			cli_cgroup[n_cgroup++] = optarg;
+			break;
+		case OPT_CONFIG:
+			config_path = optarg;
+			break;
+		case OPT_SCOPE:
+			if (strcmp(optarg, "workstation") != 0) {
+				fprintf(stderr, "unknown --scope %s (use workstation)\n",
+					optarg);
+				return 1;
+			}
+			use_workstation = 1;
+			break;
+		case OPT_MAGIC_HIGH:
+			if (parse_bits_opt(optarg, &magic_high) != 0) {
+				fprintf(stderr, "magic-high-bits must be 0..8\n");
+				return 1;
+			}
+			have_magic_high = 1;
+			break;
+		case OPT_WEIGHT_MAGIC:
+			g_ctx.score.w_magic = (__u32)strtoul(optarg, NULL, 10);
+			break;
+		case OPT_METRICS:
+			metrics_addr = optarg;
+			metrics_on = 1;
+			break;
+		case OPT_NO_METRICS:
+			metrics_on = 0;
+			break;
 		case 'h':
 			usage(argv[0]);
 			return 0;
@@ -753,6 +1047,83 @@ int main(int argc, char **argv)
 		fprintf(stderr, "score-warn must be <= score-action\n");
 		return 1;
 	}
+
+	if (use_workstation) {
+		err = scope_apply_workstation(&g_scope);
+		if (err) {
+			fprintf(stderr, "workstation scope: %s\n", strerror(-err));
+			return 1;
+		}
+	}
+	if (config_path) {
+		err = scope_parse_file(&g_scope, config_path);
+		if (err) {
+			fprintf(stderr, "config %s: %s\n", config_path, strerror(-err));
+			return 1;
+		}
+	}
+	for (i = 0; i < n_watch; i++) {
+		err = scope_add_path(&g_scope, EG_PATH_WATCH, cli_watch[i]);
+		if (err) {
+			fprintf(stderr, "watch %s: %s\n", cli_watch[i], strerror(-err));
+			return 1;
+		}
+	}
+	for (i = 0; i < n_ignore; i++) {
+		err = scope_add_path(&g_scope, EG_PATH_IGNORE, cli_ignore[i]);
+		if (err) {
+			fprintf(stderr, "ignore %s: %s\n", cli_ignore[i], strerror(-err));
+			return 1;
+		}
+	}
+	for (i = 0; i < n_comm; i++) {
+		char name[EG_COMM_LEN];
+		__u8 kind = 0;
+
+		err = parse_allow_spec(cli_comm[i], name, sizeof(name), &kind);
+		if (!err)
+			err = scope_add_comm(&g_scope, kind, name);
+		if (err) {
+			fprintf(stderr, "allow-comm %s: %s\n", cli_comm[i],
+				strerror(-err));
+			return 1;
+		}
+	}
+	for (i = 0; i < n_exe; i++) {
+		char path[512];
+		__u8 kind = 0;
+
+		err = parse_allow_spec(cli_exe[i], path, sizeof(path), &kind);
+		if (!err)
+			err = scope_add_exe(&g_scope, kind, path);
+		if (err) {
+			fprintf(stderr, "allow-exe %s: %s\n", cli_exe[i], strerror(-err));
+			return 1;
+		}
+	}
+	for (i = 0; i < n_cgroup; i++) {
+		char spec[512];
+		__u8 kind = 0;
+
+		err = parse_allow_spec(cli_cgroup[i], spec, sizeof(spec), &kind);
+		if (!err)
+			err = scope_add_cgroup_spec(&g_scope, kind, spec);
+		if (err) {
+			fprintf(stderr, "allow-cgroup %s: %s\n", cli_cgroup[i],
+				strerror(-err));
+			return 1;
+		}
+	}
+	for (i = 0; i < n_canary_dirs; i++) {
+		err = scope_add_path(&g_scope, EG_PATH_CANARY, canary_dirs[i]);
+		if (err) {
+			fprintf(stderr, "canary scope %s: %s\n", canary_dirs[i],
+				strerror(-err));
+			return 1;
+		}
+	}
+	if (have_magic_high)
+		g_scope.cfg.magic_high_mbit = magic_high;
 
 	if (strcmp(profile, "balanced") == 0)
 		sample = entropy_sample_cfg_balanced();
@@ -889,6 +1260,12 @@ int main(int argc, char **argv)
 		goto out;
 	}
 
+	err = scope_install(obj, &g_scope);
+	if (err) {
+		fprintf(stderr, "failed to install scope maps: %s\n", strerror(-err));
+		goto out;
+	}
+
 	bpf_object__for_each_program(prog, obj) {
 		const char *name = bpf_program__name(prog);
 		struct bpf_link *link;
@@ -954,15 +1331,29 @@ int main(int argc, char **argv)
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 
+	if (metrics_on) {
+		metrics_fd = metrics_listen(metrics_addr);
+		if (metrics_fd < 0) {
+			fprintf(stderr,
+				"warning: metrics %s not bound (%s); continuing without /metrics\n",
+				metrics_addr, strerror(-metrics_fd));
+			metrics_fd = -1;
+		}
+	}
+
 	fprintf(stderr,
-		"entropy-guard: 256-byte samples, %lums windows, profile=%s first_k=%u inode_cap=%u every=%u escalate=%u.%03u sample_all=%u score warn=%u action=%u freeze=%s cgroup=%s freeze_deny=%s canaries=%u (skip tgid=%u). Default is observe/log; --freeze to SIGSTOP. Ctrl-C to stop.\n",
+		"entropy-guard: 256-byte samples, %lums windows, profile=%s first_k=%u inode_cap=%u every=%u escalate=%u.%03u sample_all=%u score warn=%u action=%u freeze=%s cgroup=%s freeze_deny=%s canaries=%u paths=%u procs=%u magic_high=%u.%03u metrics=%s (skip tgid=%u). Default is observe/log; --freeze to SIGSTOP. Ctrl-C to stop.\n",
 		window_ms, profile, sample.first_k, sample.inode_cap,
 		sample.every_n, sample.escalate_mbit / 1000,
 		sample.escalate_mbit % 1000, sample.sample_all,
 		g_ctx.score.warn, g_ctx.score.action,
 		g_ctx.freeze.enable ? "on" : "dry-run",
 		g_ctx.freeze.cgroup ? "on" : "off",
-		g_ctx.freeze_deny ? "on" : "off", g_ctx.canaries.n, self_tgid);
+		g_ctx.freeze_deny ? "on" : "off", g_ctx.canaries.n,
+		g_scope.cfg.npath, g_scope.cfg.nproc,
+		g_scope.cfg.magic_high_mbit / 1000,
+		g_scope.cfg.magic_high_mbit % 1000,
+		metrics_fd >= 0 ? metrics_addr : "off", self_tgid);
 
 	while (!exiting) {
 		struct canary *hit;
@@ -988,10 +1379,14 @@ int main(int argc, char **argv)
 		}
 		while ((hit = canary_poll_path(&g_ctx.canaries)) != NULL)
 			trip_canary(hit, hit->last_tgid, "", "path");
+		if (metrics_fd >= 0)
+			metrics_service(metrics_fd, &g_telem);
 		err = 0;
 	}
 
 out:
+	if (metrics_fd >= 0)
+		close(metrics_fd);
 	canary_teardown(&g_ctx.canaries);
 	lsm_teardown(&lsm);
 	ring_buffer__free(rb);

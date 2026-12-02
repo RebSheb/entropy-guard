@@ -19,7 +19,7 @@ Measure how noisy **Shannon entropy of writes** looks on a real machine, then (o
 ## Agreed design
 
 1. **Near-zero overhead via sampling.** Cheap entropy sketch on a small slice; escalate Shannon density only when a process looks hot. Scoring is **userspace**, not in the eBPF write path.
-2. **Combine entropy with behaviour** (this tree): high-entropy windows + write/inode rate, LSM MAY_WRITE rewrites, extension-changing renames, unlinks especially after high entropy, decoy canary files. Magic-number change is **not** implemented (would need extra buffer work on `vfs_write`; follow-up).
+2. **Combine entropy with behaviour** (this tree): high-entropy windows + write/inode rate, LSM MAY_WRITE rewrites, extension-changing renames, unlinks especially after high entropy, decoy canary files, and a file-type flip taken from the same 256-byte Shannon sample (no extra read).
 3. **On detection (opt-in):** freeze with `SIGSTOP` and optional cgroup v2 freezer; optionally enable the existing **scoped** LSM deny for that tgid. No blanket deny.
 4. **Snapshot-backed undo** on Btrfs/ZFS — later.
 5. **Partial / intermittent encryption** still has to be visible (every Nth 4 KB block, header-only) — sampling policy, later.
@@ -37,7 +37,10 @@ CO-RE eBPF program + userspace reader:
 | Sample a **fixed 256-byte** slice when the policy says to | Copy the whole buffer; entropy on LSM hooks; Shannon on every write by default |
 | Byte histogram + Shannon **in eBPF** on a subset of writes (tunable) | Userspace crypto, libcrypto uprobes |
 | Per-tgid window (default **1s**): bytes, writes, Shannon samples, max/mean, inodes | One ring-buffer event per write; scoring in eBPF |
-| Userspace rolling score + canary trip + optional freeze | Magic-number change detection (follow-up) |
+| Userspace rolling score + canary trip + optional freeze | Opening files from userspace on every write |
+| Header type from the existing 256-byte sample; per-inode last type | Shannon on every write; a second buffer copy for magic |
+| Path and process allowlists (opt-in; default still sees every regular file) | Freezing an allowlisted process |
+| Localhost `/metrics` and `entropy-guard status` (JSONL/journald stay the log) | A dashboard or anything that writes the disk on the hot path |
 | Ring buffer: one window summary per tgid interval | Per-write telemetry |
 | journald + JSONL/text under `/var/log/entropy-guard/`; stdout in the foreground | pipes, sockets, mmap, `writev`, io_uring `write_iter` |
 | Regular files only | Blocking unless `--lsm-deny` / `--freeze-deny` names a tgid |
@@ -146,9 +149,12 @@ make test
 | `tests/test_shannon` | Shannon sketch vs zeros, repeating byte, unique 0..255 (8.000), 50/50 (1.000), LCG high-entropy fixture vs independent `log2` | no |
 | `tests/test_window` | Per-tgid window math on fake per-write samples: write counts, byte totals, mean/max millibits, tgid isolation | no |
 | `tests/test_sample` | Balanced/detect/perf policy: which writes get Shannon | no |
-| `tests/test_score` | Rolling score math: entropy/rate weights, LSM rewrite/rename/unlink, decay, warn vs action, canary | no |
+| `tests/test_score` | Rolling score math: entropy/rate weights, magic-flip weight (capped), LSM rewrite/rename/unlink, decay, warn vs action, canary | no |
 | `tests/test_canary` | Distinctive name check, inode+dev match, temp-dir create + write trip | no |
 | `tests/test_freeze` | Self-skip and dry-run (does not SIGSTOP other processes) | no |
+| `tests/test_magic` | Header classify (PDF, JPEG, PNG, ZIP, ELF, …) and flip rules: type change, high-entropy unknown, zero-fill does not erase | no |
+| `tests/test_scope` | Watch/ignore prefixes, canary-under-ignore, `/tmp` vs `/tmp2`, process ignore vs nofreeze, workstation preset, config lines | no |
+| `tests/test_telemetry` | Per-tgid window series, warn/action/magic counts, Prometheus text, same-ktime merge | no |
 | `tests/test_bpf_load` | `bpf_object__load` of the embedded CO-RE object, maps/program present. **No fentry attach.** | BTF + privilege; otherwise **SKIP** (exit 0) |
 | `make smoke` / `scripts/smoke.sh` | Attach `fentry/vfs_write`, benign `dd` from `/dev/urandom` and `/dev/zero` | BTF **and** root (or `CAP_BPF`+`CAP_PERFMON`). SKIP if missing |
 | `scripts/smoke-lsm.sh` | Observe-only LSM events, then a scoped `--lsm-deny` tgid | BTF, root, and BPF LSM. Not required for `make test` |
@@ -184,7 +190,16 @@ sudo ./entropy-guard --no-lsm
 sudo ./entropy-guard --profile detect
 ```
 
-`--jsonl PATH` appends one JSON object per record (`--jsonl -` writes JSONL to stdout and skips text). Window lines have `"kind":"window"`; LSM lines `"kind":"lsm"`; score crossings `"kind":"score"`; canary trips `"kind":"canary"`; freeze decisions `"kind":"freeze"`. `--max-events N` exits after N **windows** (other kinds not counted). `--window-ms N` changes the per-tgid interval (default 1000). `--no-file` skips `/var/log` (or `--log-dir`). `--no-journal` skips sd-journal. `--no-lsm` skips BPF LSM attach. `--profile` / `--sample-*` / `--escalate-bits` set Shannon density (see Aggregation).
+`--jsonl PATH` appends one JSON object per record (`--jsonl -` writes JSONL to stdout and skips text). Window lines have `"kind":"window"`; magic flips `"kind":"magic"`; LSM lines `"kind":"lsm"`; score crossings `"kind":"score"`; canary trips `"kind":"canary"`; freeze decisions `"kind":"freeze"`. `--max-events N` exits after N **windows** (other kinds not counted). `--window-ms N` changes the per-tgid interval (default 1000). `--no-file` skips `/var/log` (or `--log-dir`). `--no-journal` skips sd-journal. `--no-lsm` skips BPF LSM attach. `--profile` / `--sample-*` / `--escalate-bits` set Shannon density (see Aggregation).
+
+JSONL and journald are the record of what happened. The daemon also listens on **127.0.0.1:9108** (loopback only) for a scrape and a short status dump. `--metrics 127.0.0.1:PORT` moves it; `--no-metrics` turns it off. A bind failure is a warning; entropy logging continues.
+
+```bash
+curl -s http://127.0.0.1:9108/metrics    # Prometheus text
+curl -s http://127.0.0.1:9108/status     # hot tgids, series, magic examples
+entropy-guard status                     # same dump, no root
+entropy-guard status --metrics 127.0.0.1:9109
+```
 
 ## Behaviour score (userspace)
 
@@ -201,11 +216,61 @@ Each entropy window and each LSM event updates a per-tgid rolling integer. Decay
 | `rename_ext` | LSM rename, last `.suffix` changed (names copied on the rename hook only) | **18** |
 | `unlink` | LSM unlink | **8** |
 | `unlink_after_entropy` | unlink while that tgid still has a high-entropy TTL (3 windows) | **22** |
+| `magic` | recognised header flipped this window (see below); at most **3** flips count | `--weight-magic` **25** each |
 | `canary` | LSM or path touch of a decoy | **1000** (always action) |
 
-Thresholds: `--score-warn` **40** (log `level=warn`), `--score-action` **80** (log `level=action`, then freeze path). JSONL `signals=` lists which bits contributed to the crossing. Tune weights if warn is too chatty on backups or compiles.
+Thresholds: `--score-warn` **40** (log `level=warn`), `--score-action` **80** (log `level=action`, then freeze path). JSONL `signals=` lists which bits contributed to the crossing. One magic flip (25) stays under warn; three (75) stay under action unless entropy or rate also add points. Tune weights if warn is too chatty on backups or compiles.
 
-**Follow-up (skipped):** magic-number change (e.g. PDF header becoming ciphertext) needs a small extra eBPF snapshot of the write buffer. Not worth the hot-path risk for this layer.
+## Magic flips
+
+Classification runs only when a write is **already** Shannon-sampled, the file offset is **0**, and at least **8** bytes were copied. The first 8–16 of those bytes are matched (PDF, JPEG, PNG, GIF, ZIP/Office Open XML, ELF, gzip, OLE, RAR, 7z, xz, bzip2, SQLite, PE, RIFF, MP4, Ogg). There is no second `bpf_probe_read_user` and no userspace `open()` on the write path.
+
+A small LRU (inode, device) remembers the last **recognised** type. A flip is:
+
+- recognised type → a different recognised type (PNG saved as JPEG, PDF overwritten by a ZIP), or
+- recognised type → unknown **and** that sample’s Shannon is ≥ `--magic-high-bits` (default **7.0**).
+
+A low-entropy unknown (zeros, a short text rewrite) does **not** flip and does **not** clear the remembered type. The first time an inode is seen is not a flip. Sub-8-byte writes and writes that do not start at offset 0 are invisible to this check. Encryption that leaves the original header in place does not flip. Because magic rides the sampler, a header rewrite is seen on the balanced profile when it is one of the first writes, a new inode, every 16th write, or an escalated tgid.
+
+False positives to expect: a real re-encode or “save as”, and a truncate-and-rewrite that plants a new header. Those are genuine type changes; one of them should not reach action by itself. A zero-fill of a PDF does not look like ransomware here (entropy is low, cache kept) — the entropy and unlink signals cover bulk destruction better than magic does.
+
+## Allowlists and path scope
+
+Default is unchanged: every regular file is scored, and nothing is frozen until `--freeze`. Scope is opt-in so a noise study still sees the machine.
+
+```bash
+sudo ./entropy-guard --scope workstation
+sudo ./entropy-guard --config examples/workstation.conf
+sudo ./entropy-guard --watch /home --watch /etc --ignore /tmp --ignore /var/log \
+    --allow-comm firefox=nofreeze --allow-comm updatedb=ignore \
+    --allow-exe /usr/bin/rsync=ignore --allow-cgroup 42=nofreeze
+```
+
+| Knob | Effect |
+|------|--------|
+| `--watch PATH` | With any watch rule, only those trees are scored. Paths outside them are dropped. |
+| `--ignore PATH` | Drop writes under PATH. `/tmp` does not match `/tmp2` (component prefix, not a string prefix). |
+| `--canary-dir PATH` | Forced on even when a parent is ignored. A canary trip still logs. |
+| `--allow-comm NAME=ignore` | Drop that `comm` before the window and before Shannon. Canary log only; no score, no freeze. `comm` is 15 bytes and spoofable — prefer exe or cgroup for anything you trust. |
+| `--allow-comm NAME=nofreeze` | Score and alarm, never `SIGSTOP` / cgroup-freeze / scoped deny. Freeze log says `mode=allowlist`. |
+| `--allow-exe PATH=MODE` | Full executable path (not a prefix). |
+| `--allow-cgroup ID\|PATH=MODE` | cgroup v2 id, or a cgroup directory (its inode, which is what the kernel reports). |
+| `--scope workstation` | Same rules as `examples/workstation.conf`. |
+
+`ignore` wins over `nofreeze` if both could match. Each rule sets one of comm, exe, or cgroup. Paths must be absolute, at most 8 components, 31 bytes each, 24 path rules and 16 process rules. A path deeper than 8 components is not matched: it is kept when there is no watch list, and dropped when there is one.
+
+Workstation preset (not loaded unless you ask): watch `/home`, `/root`, `/etc`, `/opt`, `/srv`, `/var/lib`; ignore `/tmp`, `/var/tmp`, `/run`, `/dev/shm`, `/var/cache`, `/var/log`; nofreeze `firefox`, `firefox-esr`, `chrome`, `chromium`, `systemd-journal`; ignore `updatedb`, `apt`, `dpkg`. Config file lines are `watch|ignore|canary PATH` and `allow-comm|allow-exe|allow-cgroup SPEC ignore|nofreeze`. Apply order: preset, then `--config`, then the CLI flags, then canary directories.
+
+## Telemetry
+
+JSONL and journald stay the source of truth (one object per window, magic flip, score, canary, freeze). The in-memory view is for a human or a scraper on the same machine, and it is not written to disk on the write path:
+
+- counters: windows, canary trips, freezes dry-run vs real vs allowlisted, magic flips, warns, actions
+- top hot tgids (entropy max, then bytes): comm, latest entropy, warn and action counts, magic-flip count
+- up to 8 recent windows per tgid (`idx` 0 is newest): entropy max, bytes, writes, magic flips
+- last few magic-flip examples (tgid, inode, from, to)
+
+Prometheus names look like `entropy_guard_windows_total`, `entropy_guard_freezes_dry_run_total`, `entropy_guard_freezes_real_total`, `entropy_guard_freezes_allowlisted_total`, `entropy_guard_magic_flips_total`, and `entropy_guard_tgid_series_entropy_max_mbit{tgid,comm,idx}`. The ring keeps 32 tgids. A second emit of the same window (the escalate re-emit) updates that series point instead of counting it twice.
 
 ## Canary files (decoys)
 
@@ -232,13 +297,14 @@ Without `--freeze`, an action or canary logs `freeze mode=dry_run` (what *would*
 - `--cgroup-freeze`: best-effort cgroup v2 freezer (`/sys/fs/cgroup/entropy-guard-freeze/<tgid>`). No extra libraries. Fails open to SIGSTOP if the hierarchy will not take the task.
 - `--freeze-deny`: enable existing scoped LSM `-EPERM` for **that** tgid (`lsm_cfg.deny_tgid`). Still not blanket deny.
 
-entropy-guard never freezes its own tgid or `comm=entropy-guard` (same self-skip as the probes).
+entropy-guard never freezes its own tgid or `comm=entropy-guard` (same self-skip as the probes). A process allowlisted as `ignore` or `nofreeze` logs `freeze mode=allowlist` and is not stopped. That counter is `freezes_allowlisted`, separate from dry-run.
 
 ## Safe tuning workflow
 
-1. **Observe.** `sudo ./entropy-guard` (and optional `--canary-dir`). No freeze. Watch windows vs `kind=score` warn lines on normal work (`dd` urandom will look hot; that is expected).
-2. **Thresholds.** Raise `--score-warn` / `--score-action` or drop weights until benign jobs stay below action. Confirm a canary write logs `kind=canary` and a dry-run freeze.
-3. **`--freeze`.** Only after dry-run looks right. Optionally `--cgroup-freeze` and/or `--freeze-deny`. Still never run ransomware samples; benign checks are `dd`, a canary touch, and `mv file file.enc` for `rename_ext`.
+1. **Observe.** `sudo ./entropy-guard` (and optional `--canary-dir`). No freeze. Watch windows vs `kind=score` warn lines on normal work (`dd` urandom will look hot; that is expected). `entropy-guard status` shows the same hot tgids without tailing the log.
+2. **Scope.** When the study is done and the box is a workstation, add `--scope workstation` or `--config examples/workstation.conf`. Confirm `/tmp` drops out of the windows and a canary under `/tmp` still trips. Put browsers on `nofreeze` before you ever pass `--freeze`.
+3. **Thresholds.** Raise `--score-warn` / `--score-action`, or drop `--weight-magic` / other weights, until benign jobs stay below action. A single re-encode should log `kind=magic` and stay under action. Confirm a canary write logs `kind=canary` and a dry-run freeze.
+4. **`--freeze`.** Only after dry-run looks right. Optionally `--cgroup-freeze` and/or `--freeze-deny`. Still never run ransomware samples; benign checks are `dd`, a canary touch, `mv file file.enc` for `rename_ext`, and overwriting a small PDF with high-entropy bytes at offset 0 for a magic flip.
 
 The daemon skips its own `tgid` **and** the `entropy-guard` comm in both eBPF and userspace, so logging JSONL to a regular file does not recurse.
 
@@ -273,10 +339,12 @@ This is a **cheap sketch of the sample**, not a cryptographic test and not entro
 ```
 README.md
 Makefile
-src/bpf/entropy.bpf.c     # CO-RE fentry + per-tgid windows
+src/bpf/entropy.bpf.c     # CO-RE fentry + per-tgid windows, scope, magic
 src/bpf/entropy.h         # shared window event + sample_cfg
 src/bpf/sample.h          # Shannon sample/escalate policy (probe + tests)
 src/bpf/shannon.h         # histogram + Q16.16 Shannon (probe + tests)
+src/bpf/magic.h           # header classify + flip decision (probe + tests)
+src/bpf/scope.h           # path/process allowlist match (probe + tests)
 src/bpf/lsm.bpf.c         # BPF LSM observe-only (future -EPERM)
 src/bpf/lsm.h             # LSM event / config
 src/bpf/log2_q16.h        # Q16.16 log2 table
@@ -284,11 +352,16 @@ src/userspace/entropy-guard.c
 src/userspace/lsm-attach.c
 src/userspace/lsm-attach.h
 src/userspace/score.h        # rolling behaviour score (userspace)
+src/userspace/scope_parse.h  # CLI/config/workstation scope
+src/userspace/scope_load.c   # copy scope maps into the BPF object
+src/userspace/telemetry.h    # in-memory series + Prometheus text
+src/userspace/metrics.c      # localhost /metrics and /status
 src/userspace/canary.c       # decoy files + inode/path watch
 src/userspace/canary.h
 src/userspace/freeze.c       # SIGSTOP + optional cgroup v2 freezer
 src/userspace/freeze.h
 src/userspace/tgid_window.h  # per-tgid count/mean/max (tests)
+examples/workstation.conf    # opt-in desktop scope (same as --scope workstation)
 tests/check.h
 tests/test_shannon.c
 tests/test_window.c
@@ -296,6 +369,9 @@ tests/test_sample.c
 tests/test_score.c
 tests/test_canary.c
 tests/test_freeze.c
+tests/test_magic.c
+tests/test_scope.c
+tests/test_telemetry.c
 tests/test_bpf_load.c
 scripts/embed.py
 scripts/smoke.sh          # attach smoke; needs BTF + root
