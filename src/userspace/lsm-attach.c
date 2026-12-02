@@ -108,23 +108,33 @@ static int handle_lsm_event(void *ctx, void *data, size_t data_sz)
 	json_escape(e->comm, comm, sizeof(comm));
 
 	if (st->text_out) {
-		printf("lsm ktime_ns=%llu op=%s pid=%u tgid=%u uid=%u comm=%s mask=0x%x inode=%llu inode2=%llu dev=%u:%u denied=%u\n",
+		printf("lsm ktime_ns=%llu op=%s pid=%u tgid=%u uid=%u comm=%s mask=0x%x inode=%llu inode2=%llu dev=%u:%u denied=%u name=%s name2=%s\n",
 		       (unsigned long long)e->ktime_ns, op_name(e->op), e->pid,
 		       e->tgid, e->uid, comm[0] ? comm : e->comm, e->mask,
 		       (unsigned long long)e->inode,
-		       (unsigned long long)e->inode2, maj, min, e->denied);
+		       (unsigned long long)e->inode2, maj, min, e->denied,
+		       e->name[0] ? e->name : "-",
+		       e->name2[0] ? e->name2 : "-");
 		fflush(stdout);
 	}
 
 	if (st->jsonl_fp) {
+		char n1[LSM_NAME_LEN * 2], n2[LSM_NAME_LEN * 2];
+
+		json_escape(e->name, n1, sizeof(n1));
+		json_escape(e->name2, n2, sizeof(n2));
 		fprintf(st->jsonl_fp,
-			"{\"kind\":\"lsm\",\"ktime_ns\":%llu,\"op\":\"%s\",\"pid\":%u,\"tgid\":%u,\"uid\":%u,\"comm\":\"%s\",\"mask\":%u,\"inode\":%llu,\"inode2\":%llu,\"dev\":\"%u:%u\",\"denied\":%u}\n",
+			"{\"kind\":\"lsm\",\"ktime_ns\":%llu,\"op\":\"%s\",\"pid\":%u,\"tgid\":%u,\"uid\":%u,\"comm\":\"%s\",\"mask\":%u,\"inode\":%llu,\"inode2\":%llu,\"dev\":\"%u:%u\",\"denied\":%u,\"name\":\"%s\",\"name2\":\"%s\"}\n",
 			(unsigned long long)e->ktime_ns, op_name(e->op), e->pid,
 			e->tgid, e->uid, comm, e->mask,
 			(unsigned long long)e->inode,
-			(unsigned long long)e->inode2, maj, min, e->denied);
+			(unsigned long long)e->inode2, maj, min, e->denied, n1,
+			n2);
 		fflush(st->jsonl_fp);
 	}
+
+	if (st->on_event)
+		st->on_event(st->on_event_user, e);
 
 	return 0;
 }
@@ -149,11 +159,15 @@ int lsm_setup(struct lsm_state *st, const struct lsm_opts *opts)
 	int err;
 
 	memset(st, 0, sizeof(*st));
+	st->cfg_fd = -1;
 	if (!opts->enable)
 		return 0;
 
 	st->text_out = opts->text_out;
 	st->jsonl_fp = opts->jsonl_fp;
+	st->on_event = opts->on_event;
+	st->on_event_user = opts->on_event_user;
+	st->skip_tgid = opts->skip_tgid;
 
 	st->obj = bpf_object__open_mem(lsm_bpf_o, lsm_bpf_o_len, NULL);
 	if (!st->obj) {
@@ -190,6 +204,7 @@ int lsm_setup(struct lsm_state *st, const struct lsm_opts *opts)
 		fprintf(stderr, "failed to set lsm_cfg: %s\n", strerror(-err));
 		goto fail;
 	}
+	st->cfg_fd = bpf_map__fd(cfg_map);
 	{
 		struct lsm_cfg got = { 0 };
 
@@ -222,6 +237,7 @@ int lsm_setup(struct lsm_state *st, const struct lsm_opts *opts)
 			destroy_links(st);
 			bpf_object__close(st->obj);
 			st->obj = NULL;
+			st->cfg_fd = -1;
 			return 0; /* non-fatal */
 		}
 		st->links[st->nlinks++] = link;
@@ -257,6 +273,32 @@ fail:
 	return err;
 }
 
+int lsm_set_deny_tgid(struct lsm_state *st, __u32 tgid)
+{
+	struct lsm_cfg cfg = { 0 };
+	__u32 key = 0;
+	int err;
+
+	if (!st || st->cfg_fd < 0 || !st->attached)
+		return -ENODEV;
+	if (tgid == 0)
+		return -EINVAL;
+	if (st->skip_tgid && tgid == st->skip_tgid)
+		return -EPERM;
+
+	err = bpf_map_lookup_elem(st->cfg_fd, &key, &cfg);
+	if (err)
+		return err;
+	cfg.deny = 1;
+	cfg.deny_tgid = tgid;
+	err = bpf_map_update_elem(st->cfg_fd, &key, &cfg, BPF_ANY);
+	if (err)
+		return err;
+	fprintf(stderr,
+		"entropy-guard LSM: scoped -EPERM enabled for tgid %u\n", tgid);
+	return 0;
+}
+
 int lsm_poll(struct lsm_state *st, int timeout_ms)
 {
 	int err;
@@ -283,4 +325,5 @@ void lsm_teardown(struct lsm_state *st)
 		st->obj = NULL;
 	}
 	st->attached = 0;
+	st->cfg_fd = -1;
 }

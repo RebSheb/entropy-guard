@@ -38,14 +38,19 @@ EMBED_C := src/userspace/entropy.bpf.embed.c
 LSM_BPF_SRC := src/bpf/lsm.bpf.c
 LSM_BPF_OBJ := src/bpf/lsm.bpf.o
 LSM_EMBED_C := src/userspace/lsm.bpf.embed.c
-USER_SRC := src/userspace/entropy-guard.c src/userspace/lsm-attach.c
+USER_SRC := src/userspace/entropy-guard.c src/userspace/lsm-attach.c \
+	src/userspace/canary.c src/userspace/freeze.c
 BIN := entropy-guard
 
 TEST_SHANNON := tests/test_shannon
 TEST_WINDOW := tests/test_window
 TEST_SAMPLE := tests/test_sample
 TEST_BPF_LOAD := tests/test_bpf_load
-TEST_BINS := $(TEST_SHANNON) $(TEST_WINDOW) $(TEST_SAMPLE) $(TEST_BPF_LOAD)
+TEST_SCORE := tests/test_score
+TEST_CANARY := tests/test_canary
+TEST_FREEZE := tests/test_freeze
+TEST_BINS := $(TEST_SHANNON) $(TEST_WINDOW) $(TEST_SAMPLE) $(TEST_BPF_LOAD) \
+	$(TEST_SCORE) $(TEST_CANARY) $(TEST_FREEZE)
 
 .PHONY: all clean help test smoke
 
@@ -67,7 +72,8 @@ $(LSM_EMBED_C): $(LSM_BPF_OBJ) scripts/embed.py
 	$(PYTHON) scripts/embed.py $(LSM_BPF_OBJ) $@ lsm_bpf_o
 
 $(BIN): $(USER_SRC) $(EMBED_C) $(LSM_EMBED_C) src/bpf/entropy.h src/bpf/lsm.h \
-		src/userspace/lsm-attach.h
+		src/userspace/lsm-attach.h src/userspace/score.h \
+		src/userspace/canary.h src/userspace/freeze.h
 	$(CC) $(CFLAGS) $(SYSTEMD_CFLAGS) -I src/bpf -I src/userspace -o $@ \
 		$(USER_SRC) $(EMBED_C) $(LSM_EMBED_C) $(LDFLAGS)
 
@@ -85,10 +91,27 @@ $(TEST_SAMPLE): tests/test_sample.c tests/check.h src/bpf/sample.h src/bpf/entro
 $(TEST_BPF_LOAD): tests/test_bpf_load.c $(EMBED_C)
 	$(CC) $(CFLAGS) -I src/bpf -o $@ tests/test_bpf_load.c $(EMBED_C) $(LDFLAGS)
 
-test: $(TEST_BINS)
+$(TEST_SCORE): tests/test_score.c tests/check.h src/userspace/score.h \
+		src/bpf/entropy.h src/bpf/lsm.h
+	$(CC) $(CFLAGS) -I src/bpf -I src/userspace -I tests -o $@ tests/test_score.c
+
+$(TEST_CANARY): tests/test_canary.c tests/check.h src/userspace/canary.c \
+		src/userspace/canary.h src/bpf/lsm.h
+	$(CC) $(CFLAGS) -I src/bpf -I src/userspace -I tests -o $@ \
+		tests/test_canary.c src/userspace/canary.c
+
+$(TEST_FREEZE): tests/test_freeze.c tests/check.h src/userspace/freeze.c \
+		src/userspace/freeze.h
+	$(CC) $(CFLAGS) -I src/userspace -I tests -o $@ \
+		tests/test_freeze.c src/userspace/freeze.c
+
+test: $(TEST_BINS) $(BIN)
 	$(TEST_SHANNON)
 	$(TEST_WINDOW)
 	$(TEST_SAMPLE)
+	$(TEST_SCORE)
+	$(TEST_CANARY)
+	$(TEST_FREEZE)
 	@if [ "$$(id -u)" -eq 0 ]; then \
 		$(TEST_BPF_LOAD); \
 	elif sudo -n true >/dev/null 2>&1; then \
@@ -112,3 +135,4 @@ help:
 	@echo "sudo ./entropy-guard --profile detect   # Shannon every write"
 	@echo "sudo ./entropy-guard --profile perf     # thinner sampling"
 	@echo "sudo ./entropy-guard --no-lsm"
+	@echo "sudo ./entropy-guard --canary-dir /tmp --freeze   # after tuning"

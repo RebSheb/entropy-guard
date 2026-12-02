@@ -39,8 +39,13 @@ struct file___eg {
 	struct inode___eg *f_inode;
 } __attribute__((preserve_access_index));
 
+struct qstr___eg {
+	const unsigned char *name;
+} __attribute__((preserve_access_index));
+
 struct dentry___eg {
 	struct inode___eg *d_inode;
+	struct qstr___eg d_name;
 } __attribute__((preserve_access_index));
 
 struct file;
@@ -134,9 +139,23 @@ static int lsm_ret(int denied)
 	return 0;
 }
 
+static __always_inline void copy_dname(struct dentry___eg *d, char *dst)
+{
+	const unsigned char *p;
+
+	if (!d || !dst)
+		return;
+	p = BPF_CORE_READ(d, d_name.name);
+	if (!p)
+		return;
+	bpf_probe_read_kernel_str(dst, LSM_NAME_LEN, p);
+}
+
 static __always_inline void emit_lsm(struct inode___eg *inode,
 				     struct inode___eg *inode2, __u16 op,
-				     __u32 mask, int denied)
+				     __u32 mask, int denied,
+				     struct dentry___eg *old_d,
+				     struct dentry___eg *new_d)
 {
 	struct lsm_event *e;
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
@@ -155,6 +174,10 @@ static __always_inline void emit_lsm(struct inode___eg *inode,
 	e->dev = inode ? (__u32)BPF_CORE_READ(inode, i_sb, s_dev) : 0;
 	e->op = op;
 	e->denied = denied ? 1 : 0;
+	e->name[0] = 0;
+	e->name2[0] = 0;
+	copy_dname(old_d, e->name);
+	copy_dname(new_d, e->name2);
 	bpf_get_current_comm(&e->comm, sizeof(e->comm));
 	bpf_ringbuf_submit(e, 0);
 }
@@ -172,7 +195,7 @@ static __always_inline void log_file_perm(struct inode___eg *inode, __u32 mask,
 			return;
 		bpf_map_update_elem(&lsm_perm_last, &tgid, &now, BPF_ANY);
 	}
-	emit_lsm(inode, NULL, LSM_OP_FILE_PERMISSION, mask, denied);
+	emit_lsm(inode, NULL, LSM_OP_FILE_PERMISSION, mask, denied, NULL, NULL);
 }
 
 SEC("lsm/file_permission")
@@ -232,7 +255,7 @@ int BPF_PROG(eg_inode_unlink, struct inode *dir, struct dentry *dentry)
 		return 0;
 
 	denied = should_deny(cfg, tgid);
-	emit_lsm(inode, NULL, LSM_OP_INODE_UNLINK, 0, denied);
+	emit_lsm(inode, NULL, LSM_OP_INODE_UNLINK, 0, denied, d, NULL);
 	return lsm_ret(denied);
 }
 
@@ -267,6 +290,6 @@ int BPF_PROG(eg_inode_rename, struct inode *old_dir, struct dentry *old_dentry,
 	inode2 = new_d ? BPF_CORE_READ(new_d, d_inode) : NULL;
 
 	denied = should_deny(cfg, tgid);
-	emit_lsm(inode, inode2, LSM_OP_INODE_RENAME, 0, denied);
+	emit_lsm(inode, inode2, LSM_OP_INODE_RENAME, 0, denied, old_d, new_d);
 	return lsm_ret(denied);
 }

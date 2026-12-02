@@ -26,6 +26,9 @@
 #include "entropy.h"
 #include "sample.h"
 #include "lsm-attach.h"
+#include "score.h"
+#include "canary.h"
+#include "freeze.h"
 
 #define DEFAULT_LOG_DIR "/var/log/entropy-guard"
 #define MAX_BPF_LINKS 8
@@ -55,7 +58,41 @@ enum {
 	OPT_SAMPLE_EVERY,
 	OPT_ESCALATE_BITS,
 	OPT_SAMPLE_ALL,
+	OPT_SCORE_WARN,
+	OPT_SCORE_ACTION,
+	OPT_ENTROPY_MAX_BITS,
+	OPT_ENTROPY_MEAN_BITS,
+	OPT_WRITES_HOT,
+	OPT_INODES_HOT,
+	OPT_WEIGHT_ENTROPY,
+	OPT_WEIGHT_WRITE_RATE,
+	OPT_WEIGHT_INODE_RATE,
+	OPT_WEIGHT_REWRITE,
+	OPT_WEIGHT_RENAME,
+	OPT_WEIGHT_RENAME_EXT,
+	OPT_WEIGHT_UNLINK,
+	OPT_WEIGHT_UNLINK_HOT,
+	OPT_CANARY_DIR,
+	OPT_CANARY_COUNT,
+	OPT_FREEZE,
+	OPT_CGROUP_FREEZE,
+	OPT_FREEZE_DENY,
 };
+
+#define MAX_CANARY_DIRS 8
+
+struct eg_ctx {
+	struct score_cfg score;
+	struct score_table table;
+	struct canary_set canaries;
+	struct freeze_opts freeze;
+	bool freeze_deny;
+	struct lsm_state *lsm;
+};
+
+static struct eg_ctx g_ctx;
+
+static void json_escape(const char *in, char *out, size_t out_sz);
 
 static void on_signal(int sig)
 {
@@ -68,6 +105,231 @@ static int libbpf_print(enum libbpf_print_level level, const char *fmt, va_list 
 	if (level > LIBBPF_WARN)
 		return 0;
 	return vfprintf(stderr, fmt, args);
+}
+
+static void emit_record(const char *text, const char *json, int priority)
+{
+	if (text_out) {
+		fputs(text, stdout);
+		fputc('\n', stdout);
+		fflush(stdout);
+	}
+	if (text_fp) {
+		fputs(text, text_fp);
+		fputc('\n', text_fp);
+		fflush(text_fp);
+	}
+	if (jsonl_fp) {
+		fputs(json, jsonl_fp);
+		fputc('\n', jsonl_fp);
+		fflush(jsonl_fp);
+	}
+	if (journal_out) {
+		sd_journal_send("MESSAGE=%s", text, "PRIORITY=%d", priority,
+				"SYSLOG_IDENTIFIER=entropy-guard", NULL);
+	}
+}
+
+static int parse_bits_opt(const char *optarg, __u16 *out)
+{
+	char *end = NULL;
+	double bits = strtod(optarg, &end);
+
+	if (!end || end == optarg || *end != '\0' || bits < 0.0 || bits > 8.0)
+		return -1;
+	*out = (__u16)(bits * 1000.0 + 0.5);
+	if (*out > ENTROPY_MAX_MBIT)
+		*out = ENTROPY_MAX_MBIT;
+	return 0;
+}
+
+static void emit_score(const struct tgid_score *s, const char *level,
+		       __u32 sigs)
+{
+	char comm[ENTROPY_COMM_LEN * 2];
+	char sigbuf[160];
+	char text[768];
+	char json[896];
+	int prio = (strcmp(level, "action") == 0) ? 3 : 4;
+
+	json_escape(s->comm, comm, sizeof(comm));
+	score_sigs_format(sigs, sigbuf, sizeof(sigbuf));
+	snprintf(text, sizeof(text),
+		 "score level=%s tgid=%u uid=%u comm=%s score=%u peak=%u delta=%u signals=%s",
+		 level, s->tgid, s->uid, comm[0] ? comm : s->comm, s->score,
+		 s->peak, s->last_delta, sigbuf[0] ? sigbuf : "-");
+	snprintf(json, sizeof(json),
+		 "{\"kind\":\"score\",\"level\":\"%s\",\"tgid\":%u,\"uid\":%u,\"comm\":\"%s\",\"score\":%u,\"peak\":%u,\"delta\":%u,\"signals\":\"%s\"}",
+		 level, s->tgid, s->uid, comm, s->score, s->peak, s->last_delta,
+		 sigbuf);
+	emit_record(text, json, prio);
+}
+
+static void emit_canary(const struct canary *c, __u32 tgid, const char *comm,
+			const char *via)
+{
+	char cj[ENTROPY_COMM_LEN * 2];
+	char path[CANARY_PATH_LEN * 2];
+	char text[896];
+	char json[1024];
+
+	json_escape(comm ? comm : "", cj, sizeof(cj));
+	json_escape(c->path, path, sizeof(path));
+	snprintf(text, sizeof(text),
+		 "canary trip via=%s tgid=%u comm=%s path=%s inode=%llu", via,
+		 tgid, cj[0] ? cj : "-", path, (unsigned long long)c->ino);
+	snprintf(json, sizeof(json),
+		 "{\"kind\":\"canary\",\"via\":\"%s\",\"tgid\":%u,\"comm\":\"%s\",\"path\":\"%s\",\"inode\":%llu}",
+		 via, tgid, cj, path, (unsigned long long)c->ino);
+	emit_record(text, json, 3);
+}
+
+static void emit_freeze(const struct tgid_score *s, const struct freeze_result *r,
+			const char *reason)
+{
+	char comm[ENTROPY_COMM_LEN * 2];
+	char text[768];
+	char json[896];
+	const char *mode;
+
+	json_escape(s->comm, comm, sizeof(comm));
+	if (r->skipped_self)
+		mode = "skipped_self";
+	else if (r->dry_run)
+		mode = "dry_run";
+	else
+		mode = "frozen";
+	snprintf(text, sizeof(text),
+		 "freeze mode=%s reason=%s tgid=%u comm=%s score=%u sigstop_err=%d cgroup_err=%d",
+		 mode, reason, s->tgid, comm[0] ? comm : s->comm, s->score,
+		 r->sigstop_err, r->cgroup_err);
+	snprintf(json, sizeof(json),
+		 "{\"kind\":\"freeze\",\"mode\":\"%s\",\"reason\":\"%s\",\"tgid\":%u,\"comm\":\"%s\",\"score\":%u,\"sigstop_err\":%d,\"cgroup_err\":%d,\"cgroup\":%s}",
+		 mode, reason, s->tgid, comm, s->score, r->sigstop_err,
+		 r->cgroup_err, g_ctx.freeze.cgroup ? "true" : "false");
+	emit_record(text, json, 3);
+}
+
+static void act_on_tgid(struct tgid_score *s, const char *reason)
+{
+	struct freeze_result fr;
+	int err;
+
+	if (!s || s->tgid == 0 || s->tgid == self_tgid)
+		return;
+	if (s->frozen)
+		return;
+
+	freeze_tgid(&g_ctx.freeze, s->tgid, s->comm, &fr);
+	emit_freeze(s, &fr, reason);
+	if (!fr.skipped_self && !fr.dry_run && fr.sigstop_err == 0)
+		s->frozen = 1;
+	if (fr.dry_run)
+		s->frozen = 0;
+
+	if (g_ctx.freeze_deny && g_ctx.lsm && g_ctx.lsm->attached) {
+		if (!g_ctx.freeze.enable) {
+			char text[256], json[320];
+
+			snprintf(text, sizeof(text),
+				 "freeze-deny dry_run tgid=%u (would enable scoped LSM -EPERM)",
+				 s->tgid);
+			snprintf(json, sizeof(json),
+				 "{\"kind\":\"lsm_deny\",\"mode\":\"dry_run\",\"tgid\":%u}",
+				 s->tgid);
+			emit_record(text, json, 4);
+		} else {
+			err = lsm_set_deny_tgid(g_ctx.lsm, s->tgid);
+			if (err) {
+				fprintf(stderr,
+					"lsm_set_deny_tgid(%u) failed: %s\n",
+					s->tgid, strerror(-err));
+			}
+		}
+	}
+}
+
+static void after_score(struct tgid_score *s)
+{
+	enum score_level lvl = score_level_of(s->score, &g_ctx.score);
+
+	if (lvl >= SCORE_LEVEL_WARN && !s->warned) {
+		s->warned = 1;
+		emit_score(s, "warn", s->last_sigs);
+	}
+	if (lvl >= SCORE_LEVEL_ACTION && !s->actioned) {
+		s->actioned = 1;
+		emit_score(s, "action", s->last_sigs);
+		act_on_tgid(s, "score");
+	}
+}
+
+static void on_window_score(const struct entropy_event *e)
+{
+	struct tgid_score *s;
+	__u32 sigs = 0;
+	__u32 pts;
+
+	s = score_get(&g_ctx.table, e->tgid);
+	if (!s)
+		return;
+	pts = score_from_window(e, &g_ctx.score, &sigs);
+	score_add(s, &g_ctx.score, pts, sigs, e->ktime_ns, e->uid, e->comm);
+	if (sigs & (SCORE_SIG_ENTROPY_MAX | SCORE_SIG_ENTROPY_MEAN |
+		    SCORE_SIG_ESCALATED))
+		s->hot_ttl = SCORE_HOT_TTL;
+	if (pts)
+		after_score(s);
+}
+
+static void trip_canary(struct canary *c, __u32 tgid, const char *comm,
+			const char *via)
+{
+	struct tgid_score *s;
+	__u32 id = tgid ? tgid : c->last_tgid;
+
+	c->tripped = 1;
+	if (c->acted)
+		return;
+	c->acted = 1;
+	emit_canary(c, id, comm, via);
+	if (!id || id == self_tgid)
+		return;
+	s = score_get(&g_ctx.table, id);
+	if (!s)
+		return;
+	score_add(s, &g_ctx.score, g_ctx.score.w_canary, SCORE_SIG_CANARY, 0,
+		  s->uid, comm);
+	s->actioned = 1;
+	s->warned = 1;
+	emit_score(s, "action", SCORE_SIG_CANARY);
+	act_on_tgid(s, "canary");
+}
+
+static void on_lsm_score(void *user, const struct lsm_event *e)
+{
+	struct tgid_score *s, *prior;
+	struct canary *c;
+	__u32 sigs = 0;
+	__u32 pts;
+
+	(void)user;
+	if (!e || e->tgid == self_tgid)
+		return;
+	if (strncmp(e->comm, "entropy-guard", LSM_COMM_LEN) == 0)
+		return;
+
+	c = canary_match_inode(&g_ctx.canaries, e->inode, e->dev, e->tgid);
+	if (c)
+		trip_canary(c, e->tgid, e->comm, "lsm");
+
+	prior = score_lookup(&g_ctx.table, e->tgid);
+	pts = score_from_lsm(e, prior, &g_ctx.score, &sigs);
+	s = score_get(&g_ctx.table, e->tgid);
+	if (!s || !pts)
+		return;
+	score_add(s, &g_ctx.score, pts, sigs, e->ktime_ns, e->uid, e->comm);
+	after_score(s);
 }
 
 static void json_escape(const char *in, char *out, size_t out_sz)
@@ -141,7 +403,7 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 		 e->entropy_mean_mbit / 1000, e->entropy_mean_mbit % 1000);
 
 	snprintf(json, sizeof(json),
-		 "{\"ktime_ns\":%llu,\"window_ns\":%llu,\"pid\":%u,\"tgid\":%u,\"uid\":%u,\"comm\":\"%s\",\"bytes\":%llu,\"writes\":%u,\"samples\":%u,\"unique_inodes\":%u,\"unique_capped\":%s,\"escalated\":%s,\"entropy_max\":%u.%03u,\"entropy_mean\":%u.%03u}",
+		 "{\"kind\":\"window\",\"ktime_ns\":%llu,\"window_ns\":%llu,\"pid\":%u,\"tgid\":%u,\"uid\":%u,\"comm\":\"%s\",\"bytes\":%llu,\"writes\":%u,\"samples\":%u,\"unique_inodes\":%u,\"unique_capped\":%s,\"escalated\":%s,\"entropy_max\":%u.%03u,\"entropy_mean\":%u.%03u}",
 		 (unsigned long long)e->ktime_ns,
 		 (unsigned long long)e->window_ns, e->pid, e->tgid, e->uid,
 		 comm, (unsigned long long)e->bytes, e->writes, e->samples,
@@ -179,6 +441,7 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 				e->entropy_mean_mbit, NULL);
 	}
 
+	on_window_score(e);
 	return 0;
 }
 
@@ -186,7 +449,8 @@ static void usage(const char *argv0)
 {
 	fprintf(stderr,
 		"Usage: %s [options]\n"
-		"  Log-only write-entropy probe. LSM is observe-only unless --lsm-deny.\n\n"
+		"  Entropy windows + LSM observe by default. Scoring is userspace.\n"
+		"  Freeze/deny stay off until --freeze / --freeze-deny / --lsm-deny.\n\n"
 		"  -j, --jsonl PATH         JSONL path ('-' = JSONL on stdout). Default: <log-dir>/events.jsonl\n"
 		"  -d, --log-dir PATH       File logs directory (default %s)\n"
 		"  -F, --no-file            Do not write under --log-dir\n"
@@ -204,6 +468,25 @@ static void usage(const char *argv0)
 		"      --lsm-every          Log every file_permission MAY_WRITE (default: 1s/tgid)\n"
 		"      --lsm-deny           Return -EPERM (off by default; requires --lsm-deny-tgid)\n"
 		"      --lsm-deny-tgid PID  Kernel tgid to deny (from logs; blanket deny refused)\n"
+		"      --score-warn N       Rolling-score warn threshold (default 40)\n"
+		"      --score-action N     Rolling-score action threshold (default 80)\n"
+		"      --entropy-max-bits X Window entropy_max hot threshold (default 7.0)\n"
+		"      --entropy-mean-bits X Window entropy_mean hot threshold (default 5.5)\n"
+		"      --writes-hot N       Writes/window treated as high rate (default 8)\n"
+		"      --inodes-hot N       Unique inodes/window treated as high rate (default 4)\n"
+		"      --weight-entropy N   Points if max+mean hot (default 30)\n"
+		"      --weight-write-rate N  (default 15)\n"
+		"      --weight-inode-rate N  (default 15)\n"
+		"      --weight-rewrite N   LSM MAY_WRITE points (default 6)\n"
+		"      --weight-rename N    Same-ext rename (default 4)\n"
+		"      --weight-rename-ext N Extension-changing rename (default 18)\n"
+		"      --weight-unlink N    Unlink (default 8)\n"
+		"      --weight-unlink-hot N Unlink after high-entropy (default 22)\n"
+		"      --canary-dir PATH    Plant decoy canaries (repeatable; not real files)\n"
+		"      --canary-count N     Canaries per --canary-dir (default 2)\n"
+		"      --freeze             SIGSTOP tgid on action/canary (default: log would-freeze)\n"
+		"      --cgroup-freeze      Also cgroup v2 freezer (best-effort; with --freeze)\n"
+		"      --freeze-deny        On action/canary, scoped LSM -EPERM for that tgid\n"
 		"  -h, --help               Show this help\n",
 		argv0, DEFAULT_LOG_DIR);
 }
@@ -228,6 +511,25 @@ int main(int argc, char **argv)
 		{ "sample-every", required_argument, NULL, OPT_SAMPLE_EVERY },
 		{ "escalate-bits", required_argument, NULL, OPT_ESCALATE_BITS },
 		{ "sample-all", no_argument, NULL, OPT_SAMPLE_ALL },
+		{ "score-warn", required_argument, NULL, OPT_SCORE_WARN },
+		{ "score-action", required_argument, NULL, OPT_SCORE_ACTION },
+		{ "entropy-max-bits", required_argument, NULL, OPT_ENTROPY_MAX_BITS },
+		{ "entropy-mean-bits", required_argument, NULL, OPT_ENTROPY_MEAN_BITS },
+		{ "writes-hot", required_argument, NULL, OPT_WRITES_HOT },
+		{ "inodes-hot", required_argument, NULL, OPT_INODES_HOT },
+		{ "weight-entropy", required_argument, NULL, OPT_WEIGHT_ENTROPY },
+		{ "weight-write-rate", required_argument, NULL, OPT_WEIGHT_WRITE_RATE },
+		{ "weight-inode-rate", required_argument, NULL, OPT_WEIGHT_INODE_RATE },
+		{ "weight-rewrite", required_argument, NULL, OPT_WEIGHT_REWRITE },
+		{ "weight-rename", required_argument, NULL, OPT_WEIGHT_RENAME },
+		{ "weight-rename-ext", required_argument, NULL, OPT_WEIGHT_RENAME_EXT },
+		{ "weight-unlink", required_argument, NULL, OPT_WEIGHT_UNLINK },
+		{ "weight-unlink-hot", required_argument, NULL, OPT_WEIGHT_UNLINK_HOT },
+		{ "canary-dir", required_argument, NULL, OPT_CANARY_DIR },
+		{ "canary-count", required_argument, NULL, OPT_CANARY_COUNT },
+		{ "freeze", no_argument, NULL, OPT_FREEZE },
+		{ "cgroup-freeze", no_argument, NULL, OPT_CGROUP_FREEZE },
+		{ "freeze-deny", no_argument, NULL, OPT_FREEZE_DENY },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
@@ -260,10 +562,18 @@ int main(int argc, char **argv)
 	char path[512];
 	int err = 0;
 	int opt;
+
+	const char *canary_dirs[MAX_CANARY_DIRS];
+	int n_canary_dirs = 0;
+	unsigned canary_count = CANARY_DEFAULT_COUNT;
 	int i;
 
 	memset(links, 0, sizeof(links));
 	memset(&lsm, 0, sizeof(lsm));
+	memset(&g_ctx, 0, sizeof(g_ctx));
+	g_ctx.score = score_cfg_default();
+	score_table_init(&g_ctx.table);
+	canary_set_init(&g_ctx.canaries);
 
 	while ((opt = getopt_long(argc, argv, "j:d:Fw:n:qh", long_opts, NULL)) != -1) {
 		switch (opt) {
@@ -338,6 +648,76 @@ int main(int argc, char **argv)
 		case OPT_SAMPLE_ALL:
 			have_all = 1;
 			break;
+		case OPT_SCORE_WARN:
+			g_ctx.score.warn = (__u32)strtoul(optarg, NULL, 10);
+			break;
+		case OPT_SCORE_ACTION:
+			g_ctx.score.action = (__u32)strtoul(optarg, NULL, 10);
+			break;
+		case OPT_ENTROPY_MAX_BITS:
+			if (parse_bits_opt(optarg, &g_ctx.score.entropy_max_mbit) != 0) {
+				fprintf(stderr, "entropy-max-bits must be 0..8\n");
+				return 1;
+			}
+			break;
+		case OPT_ENTROPY_MEAN_BITS:
+			if (parse_bits_opt(optarg, &g_ctx.score.entropy_mean_mbit) != 0) {
+				fprintf(stderr, "entropy-mean-bits must be 0..8\n");
+				return 1;
+			}
+			break;
+		case OPT_WRITES_HOT:
+			g_ctx.score.writes_hot = (__u32)strtoul(optarg, NULL, 10);
+			break;
+		case OPT_INODES_HOT:
+			g_ctx.score.inodes_hot = (__u32)strtoul(optarg, NULL, 10);
+			break;
+		case OPT_WEIGHT_ENTROPY:
+			g_ctx.score.w_entropy = (__u32)strtoul(optarg, NULL, 10);
+			break;
+		case OPT_WEIGHT_WRITE_RATE:
+			g_ctx.score.w_write_rate = (__u32)strtoul(optarg, NULL, 10);
+			break;
+		case OPT_WEIGHT_INODE_RATE:
+			g_ctx.score.w_inode_rate = (__u32)strtoul(optarg, NULL, 10);
+			break;
+		case OPT_WEIGHT_REWRITE:
+			g_ctx.score.w_rewrite = (__u32)strtoul(optarg, NULL, 10);
+			break;
+		case OPT_WEIGHT_RENAME:
+			g_ctx.score.w_rename = (__u32)strtoul(optarg, NULL, 10);
+			break;
+		case OPT_WEIGHT_RENAME_EXT:
+			g_ctx.score.w_rename_ext = (__u32)strtoul(optarg, NULL, 10);
+			break;
+		case OPT_WEIGHT_UNLINK:
+			g_ctx.score.w_unlink = (__u32)strtoul(optarg, NULL, 10);
+			break;
+		case OPT_WEIGHT_UNLINK_HOT:
+			g_ctx.score.w_unlink_hot = (__u32)strtoul(optarg, NULL, 10);
+			break;
+		case OPT_CANARY_DIR:
+			if (n_canary_dirs >= MAX_CANARY_DIRS) {
+				fprintf(stderr, "too many --canary-dir (max %d)\n",
+					MAX_CANARY_DIRS);
+				return 1;
+			}
+			canary_dirs[n_canary_dirs++] = optarg;
+			break;
+		case OPT_CANARY_COUNT:
+			canary_count = (unsigned)strtoul(optarg, NULL, 10);
+			if (canary_count == 0)
+				canary_count = 1;
+			break;
+		case OPT_FREEZE:
+			g_ctx.freeze.enable = true;
+			break;
+		case OPT_CGROUP_FREEZE:
+			g_ctx.freeze.cgroup = true;
+			break;
+		case OPT_FREEZE_DENY:
+			g_ctx.freeze_deny = true;
+			break;
 		case 'h':
 			usage(argv[0]);
 			return 0;
@@ -359,6 +739,18 @@ int main(int argc, char **argv)
 	}
 	if (lsm_opts.deny && !lsm_opts.enable) {
 		fprintf(stderr, "--lsm-deny cannot be combined with --no-lsm\n");
+		return 1;
+	}
+	if (g_ctx.freeze_deny && !lsm_opts.enable) {
+		fprintf(stderr, "--freeze-deny cannot be combined with --no-lsm\n");
+		return 1;
+	}
+	if (g_ctx.score.action == 0) {
+		fprintf(stderr, "score-action must be > 0\n");
+		return 1;
+	}
+	if (g_ctx.score.warn > g_ctx.score.action) {
+		fprintf(stderr, "score-warn must be <= score-action\n");
 		return 1;
 	}
 
@@ -543,20 +935,38 @@ int main(int argc, char **argv)
 	lsm_opts.skip_tgid = self_tgid;
 	lsm_opts.text_out = text_out;
 	lsm_opts.jsonl_fp = jsonl_fp;
+	lsm_opts.on_event = on_lsm_score;
+	lsm_opts.on_event_user = &g_ctx;
 	err = lsm_setup(&lsm, &lsm_opts);
 	if (err)
 		goto out;
+	g_ctx.lsm = &lsm;
+	g_ctx.freeze.skip_tgid = self_tgid;
+
+	for (i = 0; i < n_canary_dirs; i++) {
+		if (canary_add_dir(&g_ctx.canaries, canary_dirs[i],
+				   canary_count) != 0) {
+			err = -errno;
+			goto out;
+		}
+	}
 
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 
 	fprintf(stderr,
-		"entropy-guard: log-only, 256-byte samples, %lums windows, profile=%s first_k=%u inode_cap=%u every=%u escalate=%u.%03u sample_all=%u (skip tgid=%u). Ctrl-C to stop.\n",
+		"entropy-guard: 256-byte samples, %lums windows, profile=%s first_k=%u inode_cap=%u every=%u escalate=%u.%03u sample_all=%u score warn=%u action=%u freeze=%s cgroup=%s freeze_deny=%s canaries=%u (skip tgid=%u). Default is observe/log; --freeze to SIGSTOP. Ctrl-C to stop.\n",
 		window_ms, profile, sample.first_k, sample.inode_cap,
 		sample.every_n, sample.escalate_mbit / 1000,
-		sample.escalate_mbit % 1000, sample.sample_all, self_tgid);
+		sample.escalate_mbit % 1000, sample.sample_all,
+		g_ctx.score.warn, g_ctx.score.action,
+		g_ctx.freeze.enable ? "on" : "dry-run",
+		g_ctx.freeze.cgroup ? "on" : "off",
+		g_ctx.freeze_deny ? "on" : "off", g_ctx.canaries.n, self_tgid);
 
 	while (!exiting) {
+		struct canary *hit;
+
 		err = ring_buffer__poll(rb, 50);
 		if (err == -EINTR) {
 			err = 0;
@@ -576,10 +986,13 @@ int main(int argc, char **argv)
 				strerror(-err));
 			break;
 		}
+		while ((hit = canary_poll_path(&g_ctx.canaries)) != NULL)
+			trip_canary(hit, hit->last_tgid, "", "path");
 		err = 0;
 	}
 
 out:
+	canary_teardown(&g_ctx.canaries);
 	lsm_teardown(&lsm);
 	ring_buffer__free(rb);
 	for (i = 0; i < nlinks; i++)

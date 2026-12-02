@@ -4,4 +4,8 @@
 *.jsonl
 /tests/test_shannon
 /tests/test_window
+/tests/test_sample
 /tests/test_bpf_load
+/tests/test_score
+/tests/test_canary
+/tests/test_freeze

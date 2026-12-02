@@ -15,6 +15,7 @@ typedef unsigned long long __u64;
 #endif
 
 #define LSM_COMM_LEN 16
+#define LSM_NAME_LEN 32
 
 enum lsm_op {
 	LSM_OP_FILE_PERMISSION = 1,
@@ -42,6 +43,8 @@ struct lsm_event {
 	__u16 op;     /* enum lsm_op */
 	__u16 denied; /* 1 if the program returned -EPERM */
 	char comm[LSM_COMM_LEN];
+	char name[LSM_NAME_LEN];  /* rename old basename; empty otherwise */
+	char name2[LSM_NAME_LEN]; /* rename new basename */
 };
 
 #endif /* ENTROPY_GUARD_LSM_H */

@@ -18,6 +18,8 @@ struct ring_buffer;
 
 #define LSM_MAX_LINKS 8
 
+typedef void (*lsm_event_fn)(void *user, const struct lsm_event *e);
+
 struct lsm_opts {
 	__u32 skip_tgid;
 	bool enable;	 /* false = --no-lsm */
@@ -26,6 +28,8 @@ struct lsm_opts {
 	bool log_every;	 /* --lsm-every */
 	bool text_out;
 	FILE *jsonl_fp;
+	lsm_event_fn on_event; /* optional userspace scoring hook */
+	void *on_event_user;
 };
 
 struct lsm_state {
@@ -36,10 +40,16 @@ struct lsm_state {
 	bool text_out;
 	FILE *jsonl_fp;
 	int attached; /* 1 if at least one LSM hook attached */
+	int cfg_fd;
+	__u32 skip_tgid;
+	lsm_event_fn on_event;
+	void *on_event_user;
 };
 
 int lsm_setup(struct lsm_state *st, const struct lsm_opts *opts);
 int lsm_poll(struct lsm_state *st, int timeout_ms);
 void lsm_teardown(struct lsm_state *st);
+/* Scoped -EPERM for one kernel tgid (same map as --lsm-deny). tgid 0 refused. */
+int lsm_set_deny_tgid(struct lsm_state *st, __u32 tgid);
 
 #endif /* ENTROPY_GUARD_LSM_ATTACH_H */
