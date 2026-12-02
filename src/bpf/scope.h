@@ -3,10 +3,10 @@
  * Path and process scope. Pure comparisons shared by the probe and tests.
  *
  * Path rules are directory prefixes on '/' components (so /tmp does not
- * match /tmp2). A canary prefix wins over an ignore of a parent. The walk
- * is at most EG_SCOPE_DEPTH components; a deeper path is not a proven
- * prefix (from_root=0) and fails open when nothing is watched, closed
- * when a watch list is set.
+ * match /tmp2). A canary prefix wins over an ignore of a parent. The
+ * probe resolves an absolute path (mount-aware) and caches the verdict
+ * per inode. A path that is not anchored at the root, or that runs past
+ * EG_SCOPE_DEPTH components, fails open: the write is kept.
  *
  * Process rules are comm (15 characters plus NUL), full exe path, or
  * cgroup id. IGNORE beats NOFREEZE.

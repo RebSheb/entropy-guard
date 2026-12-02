@@ -3,6 +3,7 @@
  * Freeze planner: self-skip and dry-run. Does not SIGSTOP other processes.
  */
 
+#include <string.h>
 #include <unistd.h>
 
 #include "freeze.h"
@@ -16,13 +17,16 @@ static void test_skip_self(void)
 
 	o.enable = true;
 	o.skip_tgid = self;
-	CHECK_EQ_U(freeze_tgid(&o, self, "dd", &r), 0);
+	CHECK_EQ_U(freeze_tgid(&o, self, "dd", 0, &r), 0);
 	CHECK(r.skipped_self, "skip_tgid");
 	CHECK(!r.dry_run, "not a dry-run skip");
 
+	/* comm is not a skip. enable stays off so this does not signal anyone. */
+	o.enable = false;
 	o.skip_tgid = self + 1;
-	CHECK_EQ_U(freeze_tgid(&o, self + 2, "entropy-guard", &r), 0);
-	CHECK(r.skipped_self, "skip comm");
+	CHECK_EQ_U(freeze_tgid(&o, self + 2, "entropy-guard", 0, &r), 0);
+	CHECK(!r.skipped_self, "comm is not a self-skip");
+	CHECK(r.dry_run, "observe-only");
 }
 
 static void test_dry_run(void)
@@ -32,15 +36,66 @@ static void test_dry_run(void)
 
 	o.enable = false;
 	o.skip_tgid = 1;
-	CHECK_EQ_U(freeze_tgid(&o, 999999, "dd", &r), 0);
+	CHECK_EQ_U(freeze_tgid(&o, 999999, "dd", 0, &r), 0);
 	CHECK(r.dry_run, "observe-only freeze is dry-run");
 	CHECK(!r.skipped_self, "foreign tgid");
+	CHECK(!r.refused, "dd is not protected");
 	CHECK_EQ_U(r.sigstop_err, 0);
+}
+
+static void test_protected_and_pidns(void)
+{
+	struct freeze_opts o = { 0 };
+	struct freeze_result r;
+	__u32 self = (__u32)getpid();
+	__u64 ticks, again;
+
+	o.enable = true;
+	o.init_pidns = true;
+	o.skip_tgid = self;
+	CHECK_EQ_U(freeze_tgid(&o, 1, "init", 0, &r), 0);
+	CHECK(r.refused, "pid 1 refused");
+	CHECK(r.why && strcmp(r.why, "protected") == 0, "pid 1 why");
+	CHECK_EQ_U(r.sigstop_err, 0);
+
+	o.enable = false;
+	CHECK_EQ_U(freeze_tgid(&o, 999999, "sshd", 0, &r), 0);
+	CHECK(r.refused, "sshd refused even in dry-run");
+	CHECK(r.why && strcmp(r.why, "protected") == 0, "sshd why");
+	CHECK(freeze_comm_protected("systemd-logind"), "systemd prefix");
+	CHECK(!freeze_comm_protected("dd"), "dd is not protected");
+
+	o.enable = true;
+	o.init_pidns = false;
+	CHECK_EQ_U(freeze_tgid(&o, 999999, "dd", 0, &r), 0);
+	CHECK(r.refused, "freeze outside init pidns");
+	CHECK(r.why && strcmp(r.why, "pidns") == 0, "pidns why");
+
+	ticks = freeze_start_ticks(self);
+	CHECK(ticks != 0, "own starttime");
+	again = freeze_start_ticks(self);
+	CHECK_EQ_U(again, ticks);
+	o.init_pidns = true;
+	o.skip_tgid = 2; /* not self; do not signal — starttime will not match */
+	{
+		__u64 stale = ticks ^ 1ULL;
+
+		if (!stale)
+			stale = 2;
+		CHECK_EQ_U(freeze_tgid(&o, self, "dd", stale, &r), 0);
+	}
+	CHECK(r.refused, "stale starttime");
+	CHECK(r.why && strcmp(r.why, "reused") == 0, "reused why");
+	CHECK_EQ_U(r.sigstop_err, 0);
+
+	CHECK(freeze_nstgid_line_is_init("NStgid:\t1\n"), "init pidns line");
+	CHECK(!freeze_nstgid_line_is_init("NStgid:\t10\t1\n"), "nested pidns line");
 }
 
 int main(void)
 {
 	test_skip_self();
 	test_dry_run();
+	test_protected_and_pidns();
 	return check_finish("test_freeze");
 }

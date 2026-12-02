@@ -68,7 +68,7 @@ sudo ./entropy-guard --lsm-every     # log every file_permission MAY_WRITE (defa
 sudo ./entropy-guard --lsm-deny --lsm-deny-tgid 12345
 ```
 
-`--lsm-deny` without `--lsm-deny-tgid` is rejected. Even with both, only that tgid is denied; everyone else stays observe-only. Use the **kernel tgid from entropy-guard logs**, which can differ from `getpid()` in a PID namespace. `--freeze-deny` uses the same map: on an action/canary trip it sets `deny_tgid` to the offending tgid (still one tgid, never blanket).
+`--lsm-deny` without `--lsm-deny-tgid` is rejected. Even with both, only that tgid is denied; everyone else stays observe-only. Use the **kernel tgid from entropy-guard logs**, which can differ from `getpid()` in a PID namespace. Denial is a map of tgids (`deny_tgids`), not one slot. `--lsm-deny-tgid` stays until you clear it. `--freeze-deny` inserts the offending tgid with a 60 second expiry. An empty map denies nobody.
 
 LSM attach is best-effort. If the kernel lacks BPF LSM, the daemon prints a hint and keeps `vfs_write` entropy:
 
@@ -192,7 +192,7 @@ sudo ./entropy-guard --profile detect
 
 `--jsonl PATH` appends one JSON object per record (`--jsonl -` writes JSONL to stdout and skips text). Window lines have `"kind":"window"`; magic flips `"kind":"magic"`; LSM lines `"kind":"lsm"`; score crossings `"kind":"score"`; canary trips `"kind":"canary"`; freeze decisions `"kind":"freeze"`. `--max-events N` exits after N **windows** (other kinds not counted). `--window-ms N` changes the per-tgid interval (default 1000). `--no-file` skips `/var/log` (or `--log-dir`). `--no-journal` skips sd-journal. `--no-lsm` skips BPF LSM attach. `--profile` / `--sample-*` / `--escalate-bits` set Shannon density (see Aggregation).
 
-JSONL and journald are the record of what happened. The daemon also listens on **127.0.0.1:9108** (loopback only) for a scrape and a short status dump. `--metrics 127.0.0.1:PORT` moves it; `--no-metrics` turns it off. A bind failure is a warning; entropy logging continues.
+JSONL and journald are the record of what happened. The daemon also listens on **127.0.0.1:9108** (loopback only) for a scrape and a short status dump, on a thread that does not share the ring-buffer poll. `--metrics 127.0.0.1:PORT` moves it; `--no-metrics` turns it off. A bind failure is a warning; entropy logging continues. A client that does not read is closed after a short deadline.
 
 ```bash
 curl -s http://127.0.0.1:9108/metrics    # Prometheus text
@@ -251,13 +251,15 @@ sudo ./entropy-guard --watch /home --watch /etc --ignore /tmp --ignore /var/log 
 | `--watch PATH` | With any watch rule, only those trees are scored. Paths outside them are dropped. |
 | `--ignore PATH` | Drop writes under PATH. `/tmp` does not match `/tmp2` (component prefix, not a string prefix). |
 | `--canary-dir PATH` | Forced on even when a parent is ignored. A canary trip still logs. |
-| `--allow-comm NAME=ignore` | Drop that `comm` before the window and before Shannon. Canary log only; no score, no freeze. `comm` is 15 bytes and spoofable — prefer exe or cgroup for anything you trust. |
+| `--allow-comm NAME=ignore` | Drop that `comm` before the window and before Shannon. A canary hit still scores and can freeze: comm-only ignore is overridden. Exe and cgroup ignore are not. `comm` is 15 bytes and spoofable — prefer `--allow-exe` or `--allow-cgroup` for anything you trust. |
 | `--allow-comm NAME=nofreeze` | Score and alarm, never `SIGSTOP` / cgroup-freeze / scoped deny. Freeze log says `mode=allowlist`. |
 | `--allow-exe PATH=MODE` | Full executable path (not a prefix). |
 | `--allow-cgroup ID\|PATH=MODE` | cgroup v2 id, or a cgroup directory (its inode, which is what the kernel reports). |
 | `--scope workstation` | Same rules as `examples/workstation.conf`. |
 
-`ignore` wins over `nofreeze` if both could match. Each rule sets one of comm, exe, or cgroup. Paths must be absolute, at most 8 components, 31 bytes each, 24 path rules and 16 process rules. A path deeper than 8 components is not matched: it is kept when there is no watch list, and dropped when there is one.
+`ignore` wins over `nofreeze` if both could match, except a canary trip: comm-only ignore does not hide it, and a matching `nofreeze` rule still blocks the freeze. Each rule sets one of comm, exe, or cgroup. Paths must be absolute, at most 8 components, 31 bytes each, 24 path rules and 16 process rules.
+
+Path filtering is mount-aware. `security_file_permission` calls `bpf_d_path` and caches a keep/drop verdict per inode and device. `bpf_d_path` is not allowed on `fentry/vfs_write`, so the write probe only consults that cache. A cache miss is kept (the first write of an inode can race the permission hook, and files touched before attach are kept until the next permission check). A path deeper than 8 components, or one that does not resolve from `/`, is kept even when a watch list is set. The executable allowlist still walks the mount-relative dentry chain, so `--allow-exe` can miss a binary that lives on another mount.
 
 Workstation preset (not loaded unless you ask): watch `/home`, `/root`, `/etc`, `/opt`, `/srv`, `/var/lib`; ignore `/tmp`, `/var/tmp`, `/run`, `/dev/shm`, `/var/cache`, `/var/log`; nofreeze `firefox`, `firefox-esr`, `chrome`, `chromium`, `systemd-journal`; ignore `updatedb`, `apt`, `dpkg`. Config file lines are `watch|ignore|canary PATH` and `allow-comm|allow-exe|allow-cgroup SPEC ignore|nofreeze`. Apply order: preset, then `--config`, then the CLI flags, then canary directories.
 
@@ -265,39 +267,44 @@ Workstation preset (not loaded unless you ask): watch `/home`, `/root`, `/etc`, 
 
 JSONL and journald stay the source of truth (one object per window, magic flip, score, canary, freeze). The in-memory view is for a human or a scraper on the same machine, and it is not written to disk on the write path:
 
-- counters: windows, canary trips, freezes dry-run vs real vs allowlisted, magic flips, warns, actions
+- counters: windows, canary trips, freezes dry-run vs real vs allowlisted, magic flips, warns, actions, ring-buffer drops, unread ring bytes
 - top hot tgids (entropy max, then bytes): comm, latest entropy, warn and action counts, magic-flip count
 - up to 8 recent windows per tgid (`idx` 0 is newest): entropy max, bytes, writes, magic flips
 - last few magic-flip examples (tgid, inode, from, to)
 
-Prometheus names look like `entropy_guard_windows_total`, `entropy_guard_freezes_dry_run_total`, `entropy_guard_freezes_real_total`, `entropy_guard_freezes_allowlisted_total`, `entropy_guard_magic_flips_total`, and `entropy_guard_tgid_series_entropy_max_mbit{tgid,comm,idx}`. The ring keeps 32 tgids. A second emit of the same window (the escalate re-emit) updates that series point instead of counting it twice.
+Prometheus names look like `entropy_guard_windows_total`, `entropy_guard_freezes_dry_run_total`, `entropy_guard_freezes_real_total`, `entropy_guard_freezes_allowlisted_total`, `entropy_guard_magic_flips_total`, `entropy_guard_ringbuf_drops_total`, `entropy_guard_ringbuf_lag_bytes`, and `entropy_guard_tgid_series_entropy_max_mbit{tgid,comm,idx}`. The ring keeps 32 tgids. A second emit of the same window (the escalate re-emit) updates that series point instead of counting it twice, and the score for that window is replaced rather than added. `/metrics` is served on its own thread with short read and write deadlines, so a client that stops reading cannot stall the ring-buffer loop.
 
 ## Canary files (decoys)
 
 `--canary-dir PATH` (repeatable) plants distinctive decoys, not documents:
 
-- Name: `.eg-canary-<hex>-DO-NOT-TOUCH.egcanary`
-- Body starts with `EGCANARY1` and a “not a real document” line
+- Names: `Invoice-<8–16 hex>.pdf`, `Meeting-notes-<hex>.docx`, `IMG_<hex>.jpg`, plus the older `.eg-canary-<hex>-DO-NOT-TOUCH.egcanary`
+- Bodies start like the type they pretend to be (`%PDF-1.4`, a zip local header, or a JPEG SOI)
+- Mode `0644`, owned by the directory owner
 - `--canary-count N` per directory (default **2**)
 
-entropy-guard records inode+dev and watches with inotify + stat (size/mtime/nlink). Any LSM `file_permission` / `unlink` / `rename` on that inode, or a path-side modify/move/delete, is an immediate trip (highest confidence). Files are removed on process exit.
+entropy-guard records inode and the kernel device id (`major << 20 | minor`, not the glibc `st_dev` encoding). A hit is the same inode and either the same device or the same basename. When the process may use fanotify, a close or modify also records the writer tgid. Otherwise inotify and stat still trip the path, and the tgid may be 0 until an LSM event names it. A path trip with a tgid scores that tgid. Files are removed on process exit.
 
-Put canaries in directories Rob actually cares about (home, documents), not only `/tmp`, so a real encryptor would hit them. They are **world-writable decoys**; do not store secrets in them. Indexers that rewrite files in those dirs can false-trip — start without `--freeze`.
+A canary overrides a comm-only ignore. An exe or cgroup ignore still suppresses the trip, and `nofreeze` still means no `SIGSTOP`.
+
+Put canaries in directories Rob actually cares about (home, documents), not only `/tmp`, so a real encryptor would hit them. They are decoys; do not store secrets in them. Indexers that rewrite files in those dirs can false-trip — start without `--freeze`.
 
 ```bash
 sudo ./entropy-guard --canary-dir /home/rob/Documents --canary-dir /tmp
-# benign trip check (other shell):  echo x >> /home/rob/Documents/.eg-canary-*-DO-NOT-TOUCH.egcanary
+# benign trip check (other shell):  echo x >> /home/rob/Documents/Invoice-*.pdf
 ```
 
 ## Freeze / scoped deny
 
-Without `--freeze`, an action or canary logs `freeze mode=dry_run` (what *would* have been stopped). With `--freeze`:
+Without `--freeze`, an action or canary logs `freeze mode=dry_run` (what *would* have been stopped). `--freeze` is refused unless this process is in the init PID namespace. With `--freeze`:
 
-- `SIGSTOP` the kernel **tgid** from the logs (same PID-namespace caveat as `--lsm-deny-tgid`)
+- `SIGSTOP` via a pidfd, after checking `/proc/<tgid>/stat` starttime before and after the open. A mismatch means the pid was reused and is not signaled.
+- Never stop pid 1, the daemon, its parents, `sshd`, `systemd*`, or a display server (`Xorg`, `gnome-shell`, `kwin_wayland`, and the same short list). Those log `mode=protected` and are not counted as a freeze.
 - `--cgroup-freeze`: best-effort cgroup v2 freezer (`/sys/fs/cgroup/entropy-guard-freeze/<tgid>`). No extra libraries. Fails open to SIGSTOP if the hierarchy will not take the task.
-- `--freeze-deny`: enable existing scoped LSM `-EPERM` for **that** tgid (`lsm_cfg.deny_tgid`). Still not blanket deny.
+- `--freeze-deny`: insert that tgid into the deny map for 60 seconds. Not blanket deny, and not a single slot.
+- `entropy-guard thaw TGID` sends `SIGCONT` the same way (pidfd + starttime). On exit the daemon thaws every tgid it actually stopped. A reused pid is left alone. Task exit, or a starttime change on the same tgid, clears the score and the deny entry.
 
-entropy-guard never freezes its own tgid or `comm=entropy-guard` (same self-skip as the probes). A process allowlisted as `ignore` or `nofreeze` logs `freeze mode=allowlist` and is not stopped. That counter is `freezes_allowlisted`, separate from dry-run.
+The daemon skips its own tgid only. `comm=entropy-guard` is not a skip. A process allowlisted as `ignore` or `nofreeze` logs `freeze mode=allowlist` and is not stopped. That counter is `freezes_allowlisted`, separate from dry-run.
 
 ## Safe tuning workflow
 
@@ -306,7 +313,7 @@ entropy-guard never freezes its own tgid or `comm=entropy-guard` (same self-skip
 3. **Thresholds.** Raise `--score-warn` / `--score-action`, or drop `--weight-magic` / other weights, until benign jobs stay below action. A single re-encode should log `kind=magic` and stay under action. Confirm a canary write logs `kind=canary` and a dry-run freeze.
 4. **`--freeze`.** Only after dry-run looks right. Optionally `--cgroup-freeze` and/or `--freeze-deny`. Still never run ransomware samples; benign checks are `dd`, a canary touch, `mv file file.enc` for `rename_ext`, and overwriting a small PDF with high-entropy bytes at offset 0 for a magic flip.
 
-The daemon skips its own `tgid` **and** the `entropy-guard` comm in both eBPF and userspace, so logging JSONL to a regular file does not recurse.
+The daemon skips its own `tgid` in both eBPF and userspace, so logging JSONL to a regular file does not recurse. A process that sets its `comm` to `entropy-guard` is not skipped.
 
 Ctrl-C detaches and exits. Nothing is pinned to bpffs.
 

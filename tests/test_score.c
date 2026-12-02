@@ -147,6 +147,35 @@ static void test_rolling_and_thresholds(void)
 	s->last_ns = 1;
 	score_decay(s, &cfg, 1 + 4 * SCORE_NS_PER_DECAY);
 	CHECK(s->score < 2 * pts, "decay reduces score");
+
+	/* An older timestamp must not rewind the decay clock. */
+	s->last_ns = 9000;
+	score_add(s, &cfg, 1, 0, 1000, 0, "dd");
+	CHECK_EQ_U(s->last_ns, 9000);
+}
+
+static void test_window_replace(void)
+{
+	struct score_cfg cfg = score_cfg_default();
+	struct score_table tab;
+	struct tgid_score *s;
+	struct entropy_event hot = fake_window(99, 20, 10, 10, 7900, 7000, 1);
+	__u32 sigs = 0;
+	__u32 pts, once;
+
+	score_table_init(&tab);
+	s = score_get(&tab, 99);
+	pts = score_from_window(&hot, &cfg, &sigs);
+	score_apply_window(s, &cfg, pts, sigs, 1000, 0, "dd");
+	once = s->score;
+	score_apply_window(s, &cfg, pts + 5, sigs, 1000, 0, "dd");
+	CHECK_EQ_U(s->score, pts + 5);
+	CHECK_EQ_U(s->score, once + 5);
+	CHECK_EQ_U(s->window_ktime, 1000);
+	score_apply_window(s, &cfg, pts, sigs, 2000, 0, "dd");
+	CHECK(s->score > pts + 5, "a later window adds");
+	score_forget(&tab, 99);
+	CHECK(score_lookup(&tab, 99) == NULL, "forget clears the slot");
 }
 
 static void test_canary_always_action(void)
@@ -198,6 +227,7 @@ int main(void)
 	test_max_only();
 	test_lsm_signals();
 	test_rolling_and_thresholds();
+	test_window_replace();
 	test_canary_always_action();
 	test_magic_weight();
 	test_sigs_format();

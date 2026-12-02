@@ -71,6 +71,8 @@ struct telemetry {
 	__u64 magic_flips;
 	__u64 warns;
 	__u64 actions;
+	__u64 ringbuf_drops; /* BPF reserves that failed (entropy + LSM) */
+	__u64 ringbuf_lag_bytes; /* unread bytes in the entropy ring */
 };
 
 static inline void telemetry_init(struct telemetry *t)
@@ -451,6 +453,11 @@ static inline size_t telemetry_render_metrics(const struct telemetry *t, char *b
 	TELEM_COUNTER("magic_flips_total", "Magic-type flips", magic_flips);
 	TELEM_COUNTER("warns_total", "Score warn crossings", warns);
 	TELEM_COUNTER("actions_total", "Score action crossings", actions);
+	TELEM_COUNTER("ringbuf_drops_total",
+		      "Ring buffer reserves that failed", ringbuf_drops);
+	TELEM_COUNTER("ringbuf_lag_bytes",
+		      "Unread bytes in the entropy ring buffer",
+		      ringbuf_lag_bytes);
 #undef TELEM_COUNTER
 
 	telem_rank(t, order, &n);

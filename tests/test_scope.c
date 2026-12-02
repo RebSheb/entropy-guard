@@ -34,6 +34,9 @@ static void test_prefix_and_canary(void)
 	CHECK(!scope_path_keep(&s, &tmp2), "watch list drops paths outside /home");
 	CHECK(scope_path_keep(&s, &canary), "canary under ignored parent stays");
 	CHECK(!scope_path_keep(&s, &etc), "watch list drops other roots");
+	memset(&home, 0, sizeof(home));
+	CHECK(scope_path_keep(&s, &home), "unresolved path fails open");
+	CHECK(scope_path_keep(&s, NULL), "missing walk fails open");
 }
 
 static void test_ignore_only_keeps_rest(void)
@@ -75,6 +78,13 @@ static void test_proc(void)
 	CHECK_EQ_U(scope_proc_kind(&s, "bash", NULL, 0, 42, 1), EG_PROC_NOFREEZE);
 	/* ignore wins when both could match */
 	CHECK_EQ_U(scope_proc_kind(&s, "updatedb", NULL, 0, 42, 1), EG_PROC_IGNORE);
+	CHECK(scope_ignore_is_comm_only(&s, "updatedb", NULL, 0, 0, 0),
+	      "comm-only ignore");
+	CHECK(!scope_ignore_is_comm_only(&s, "rsync", &exe, 1, 0, 0),
+	      "exe ignore is not comm-only");
+	CHECK(scope_nofreeze_applies(&s, "firefox", NULL, 0, 0, 0), "firefox nofreeze");
+	CHECK(scope_nofreeze_applies(&s, "updatedb", NULL, 0, 42, 1),
+	      "nofreeze still visible beside ignore");
 }
 
 static void test_workstation_and_config(void)

@@ -249,6 +249,9 @@ static inline int scope_path_keep(const struct scope_set *s,
 
 	if (!s || !s->cfg.path_filter)
 		return 1;
+	/* Unresolved or past the component cap: fail open. */
+	if (!w || !w->from_root)
+		return 1;
 	for (i = 0; i < s->cfg.npath && i < EG_SCOPE_RULES; i++) {
 		const struct eg_path_rule *r = &s->paths[i];
 
@@ -283,6 +286,54 @@ static inline int scope_proc_kind(const struct scope_set *s, const char *comm,
 			return kind;
 	}
 	return kind;
+}
+
+/* 1 when an IGNORE decision is produced only by comm rules. Exe or cgroup
+ * IGNORE is not overridden. 0 when nothing is ignored or a harder rule matches.
+ * allow-comm is spoofable; callers that must not be silenced (canaries) use this.
+ */
+static inline int scope_ignore_is_comm_only(const struct scope_set *s,
+					    const char *comm,
+					    const struct eg_walk *exe,
+					    int have_exe, __u64 cg, int have_cg)
+{
+	int saw = 0;
+	__u32 i;
+
+	if (!s)
+		return 0;
+	for (i = 0; i < s->cfg.nproc && i < EG_PROC_RULES; i++) {
+		const struct eg_proc_rule *r = &s->procs[i];
+		int add = eg_proc_rule_applies(r, comm, exe, have_exe, cg,
+					       have_cg);
+
+		if (add != EG_PROC_IGNORE)
+			continue;
+		saw = 1;
+		if (!r->has_comm || r->has_exe || r->has_cgroup)
+			return 0;
+	}
+	return saw;
+}
+
+/* 1 if any matching rule is nofreeze, even when ignore also matches.
+ * Canary handling overrides comm-only ignore and still honors nofreeze.
+ */
+static inline int scope_nofreeze_applies(const struct scope_set *s,
+					 const char *comm,
+					 const struct eg_walk *exe,
+					 int have_exe, __u64 cg, int have_cg)
+{
+	__u32 i;
+
+	if (!s)
+		return 0;
+	for (i = 0; i < s->cfg.nproc && i < EG_PROC_RULES; i++) {
+		if (eg_proc_rule_applies(&s->procs[i], comm, exe, have_exe, cg,
+					 have_cg) == EG_PROC_NOFREEZE)
+			return 1;
+	}
+	return 0;
 }
 
 static inline int scope_parse_mode(const char *mode, __u8 *kind)

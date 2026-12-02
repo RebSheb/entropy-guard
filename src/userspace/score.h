@@ -66,14 +66,18 @@ struct tgid_score {
 	__u32 last_delta;
 	__u32 last_sigs;
 	__u32 peak;
-	__u64 last_ns;
+	__u64 last_ns; /* bpf/monotonic ktime; decay never moves this backward */
+	__u64 window_ktime; /* last window ktime_ns whose points are in score */
+	__u32 window_pts;
 	__u32 hot_ttl;
+	__u64 start_ticks; /* /proc stat starttime; 0 if not yet known */
 	char comm[ENTROPY_COMM_LEN];
 	__u8 in_use;
 	__u8 warned;
 	__u8 actioned;
 	__u8 frozen;
 	__u8 nofreeze; /* allowlist: score, never SIGSTOP / deny */
+	__u8 have_window;
 };
 
 struct score_table {
@@ -248,7 +252,14 @@ static inline void score_add(struct tgid_score *s, const struct score_cfg *cfg,
 {
 	if (!s || !cfg)
 		return;
-	score_decay(s, cfg, now_ns);
+	/* One clock: event ktime (bpf_ktime / CLOCK_MONOTONIC). A late or
+	 * zero timestamp must not rewind the decay base. */
+	if (!s->last_ns) {
+		s->last_ns = now_ns;
+	} else if (now_ns > s->last_ns) {
+		score_decay(s, cfg, now_ns);
+		s->last_ns = now_ns;
+	}
 	s->last_delta = delta;
 	s->last_sigs = sigs;
 	s->score += delta;
@@ -259,12 +270,61 @@ static inline void score_add(struct tgid_score *s, const struct score_cfg *cfg,
 	s->uid = uid;
 	if (comm && comm[0])
 		score_copy_comm(s->comm, comm, sizeof(s->comm));
-	if (now_ns)
-		s->last_ns = now_ns;
 	if (s->score < cfg->warn)
 		s->warned = 0;
 	if (s->score < cfg->action / 2)
 		s->actioned = 0;
+}
+
+/* Window points for (tgid, ktime) replace a previous emit of that window
+ * instead of being added again. Escalate re-emits share ktime_ns.
+ */
+static inline void score_apply_window(struct tgid_score *s,
+				      const struct score_cfg *cfg, __u32 pts,
+				      __u32 sigs, __u64 ktime, __u32 uid,
+				      const char *comm)
+{
+	int replace;
+
+	if (!s || !cfg)
+		return;
+	replace = s->have_window && ktime && s->window_ktime == ktime;
+	if (replace) {
+		if (s->score >= s->window_pts)
+			s->score -= s->window_pts;
+		else
+			s->score = 0;
+	} else if (!s->last_ns) {
+		s->last_ns = ktime;
+	} else if (ktime > s->last_ns) {
+		score_decay(s, cfg, ktime);
+		s->last_ns = ktime;
+	}
+	s->last_delta = pts;
+	s->last_sigs = sigs;
+	s->score += pts;
+	if (s->score > 100000)
+		s->score = 100000;
+	if (s->score > s->peak)
+		s->peak = s->score;
+	s->uid = uid;
+	if (comm && comm[0])
+		score_copy_comm(s->comm, comm, sizeof(s->comm));
+	s->window_ktime = ktime;
+	s->window_pts = pts;
+	s->have_window = 1;
+	if (s->score < cfg->warn)
+		s->warned = 0;
+	if (s->score < cfg->action / 2)
+		s->actioned = 0;
+}
+
+static inline void score_forget(struct score_table *t, __u32 tgid)
+{
+	struct tgid_score *s = score_lookup(t, tgid);
+
+	if (s)
+		memset(s, 0, sizeof(*s));
 }
 
 static inline __u32 score_from_window(const struct entropy_event *e,

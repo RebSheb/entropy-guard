@@ -7,13 +7,16 @@
 
 #define _GNU_SOURCE
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/fanotify.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -25,6 +28,28 @@ void canary_set_init(struct canary_set *set)
 		return;
 	memset(set, 0, sizeof(*set));
 	set->inotify_fd = -1;
+	set->fan_fd = -1;
+}
+
+__u32 canary_kdev(unsigned long long dev)
+{
+	return ((__u32)major((dev_t)dev) << 20) | (__u32)minor((dev_t)dev);
+}
+
+static int hex_span(const char *s, const char *end)
+{
+	size_t n;
+
+	if (!s || !end || end < s)
+		return 0;
+	n = (size_t)(end - s);
+	if (n < 8 || n > 16)
+		return 0;
+	for (; s < end; s++) {
+		if (!isxdigit((unsigned char)*s))
+			return 0;
+	}
+	return 1;
 }
 
 int canary_name_is_ours(const char *path)
@@ -37,15 +62,26 @@ int canary_name_is_ours(const char *path)
 	base = base ? base + 1 : path;
 	if (base[0] == '.')
 		base++;
-	if (!strstr(base, CANARY_NAME_MARK))
-		return 0;
-	if (!strstr(base, CANARY_SUFFIX))
-		return 0;
-	return 1;
+	if (strstr(base, CANARY_NAME_MARK) && strstr(base, CANARY_SUFFIX))
+		return 1;
+	{
+		const char *dot = strrchr(base, '.');
+
+		if (!dot)
+			return 0;
+		if (strncmp(base, "Invoice-", 8) == 0 && strcmp(dot, ".pdf") == 0)
+			return hex_span(base + 8, dot);
+		if (strncmp(base, "Meeting-notes-", 14) == 0 &&
+		    strcmp(dot, ".docx") == 0)
+			return hex_span(base + 14, dot);
+		if (strncmp(base, "IMG_", 4) == 0 && strcmp(dot, ".jpg") == 0)
+			return hex_span(base + 4, dot);
+	}
+	return 0;
 }
 
 struct canary *canary_match_inode(struct canary_set *set, __u64 ino, __u32 dev,
-				  __u32 tgid)
+				  __u32 tgid, const char *basename)
 {
 	unsigned i;
 
@@ -53,12 +89,19 @@ struct canary *canary_match_inode(struct canary_set *set, __u64 ino, __u32 dev,
 		return NULL;
 	for (i = 0; i < set->n; i++) {
 		struct canary *c = &set->items[i];
+		const char *base;
+		int dev_ok, name_ok = 0;
 
 		if (!c->live)
 			continue;
 		if (c->ino != ino)
 			continue;
-		if (c->dev != 0 && dev != 0 && c->dev != dev)
+		dev_ok = (c->dev == 0 || dev == 0 || c->dev == dev);
+		base = strrchr(c->path, '/');
+		base = base ? base + 1 : c->path;
+		if (basename && basename[0] && strcmp(base, basename) == 0)
+			name_ok = 1;
+		if (!dev_ok && !name_ok)
 			continue;
 		if (tgid)
 			c->last_tgid = tgid;
@@ -79,7 +122,7 @@ static int snapshot(struct canary *c)
 	if (stat(c->path, &st) != 0)
 		return -1;
 	c->ino = st.st_ino;
-	c->dev = (__u32)st.st_dev;
+	c->dev = canary_kdev((unsigned long long)st.st_dev);
 	c->size = (__u64)st.st_size;
 	c->nlink = (__u32)st.st_nlink;
 	c->mtime_ns = timespec_ns(&st.st_mtim);
@@ -87,35 +130,49 @@ static int snapshot(struct canary *c)
 	return 0;
 }
 
-static int write_canary_file(const char *path)
+static int write_canary_body(int fd, int kind, const char *id)
 {
-	unsigned char rnd[16];
-	char hex[33];
-	int fd, i, n;
-	FILE *ur;
+	int n = 0;
 
-	fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0666);
+	if (kind == 0) {
+		n = dprintf(fd,
+			    "%%PDF-1.4\n"
+			    "%% %s decoy %s\n"
+			    "1 0 obj\n<< /Type /Catalog >>\nendobj\n",
+			    CANARY_MAGIC, id);
+	} else if (kind == 2) {
+		static const unsigned char jpg[] = {
+			0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F',
+			0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00
+		};
+
+		if (write(fd, jpg, sizeof(jpg)) == (ssize_t)sizeof(jpg))
+			n = dprintf(fd, "%s %s\n", CANARY_MAGIC, id);
+	} else {
+		if (write(fd, "PK\x03\x04", 4) == 4)
+			n = dprintf(fd, "%s %s\nMeeting notes\n", CANARY_MAGIC,
+				    id);
+	}
+	return n > 0 ? 0 : -1;
+}
+
+static int write_canary_file(const char *path, int kind, uid_t uid, gid_t gid)
+{
+	int fd, n;
+
+	fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0644);
 	if (fd < 0)
 		return -1;
-	memset(rnd, 0, sizeof(rnd));
-	ur = fopen("/dev/urandom", "re");
-	if (ur) {
-		(void)fread(rnd, 1, sizeof(rnd), ur);
-		fclose(ur);
-	} else {
-		for (i = 0; i < (int)sizeof(rnd); i++)
-			rnd[i] = (__u8)(getpid() ^ (i * 17) ^ (int)time(NULL));
+	n = write_canary_body(fd, kind, "decoy");
+	if (n == 0) {
+		/* Directory owner. Non-root may not be allowed to chown. */
+		(void)fchown(fd, uid, gid);
+		(void)fchmod(fd, 0644);
 	}
-	for (i = 0; i < (int)sizeof(rnd); i++)
-		snprintf(hex + i * 2, 3, "%02x", rnd[i]);
-	hex[32] = '\0';
-	n = dprintf(fd,
-		    "%s\n"
-		    "entropy-guard decoy canary. Not a real document. Do not encrypt.\n"
-		    "id=%s\n",
-		    CANARY_MAGIC, hex);
 	close(fd);
-	return n > 0 ? 0 : -1;
+	if (n != 0)
+		unlink(path);
+	return n;
 }
 
 static int ensure_inotify(struct canary_set *set)
@@ -127,6 +184,31 @@ static int ensure_inotify(struct canary_set *set)
 		fprintf(stderr,
 			"warning: inotify_init failed (%s); canary path watch uses stat only\n",
 			strerror(errno));
+		return -1;
+	}
+	return 0;
+}
+
+static int ensure_fanotify(struct canary_set *set, const char *dir)
+{
+	if (set->fan_fd >= 0) {
+		if (fanotify_mark(set->fan_fd, FAN_MARK_ADD,
+				  FAN_CLOSE_WRITE | FAN_MODIFY | FAN_EVENT_ON_CHILD,
+				  AT_FDCWD, dir) != 0)
+			return -1;
+		return 0;
+	}
+	set->fan_fd = fanotify_init(FAN_CLOEXEC | FAN_NONBLOCK | FAN_CLASS_NOTIF,
+				    O_RDONLY | O_CLOEXEC);
+	if (set->fan_fd < 0) {
+		set->fan_fd = -1;
+		return -1;
+	}
+	if (fanotify_mark(set->fan_fd, FAN_MARK_ADD,
+			  FAN_CLOSE_WRITE | FAN_MODIFY | FAN_EVENT_ON_CHILD,
+			  AT_FDCWD, dir) != 0) {
+		close(set->fan_fd);
+		set->fan_fd = -1;
 		return -1;
 	}
 	return 0;
@@ -158,6 +240,7 @@ int canary_add_dir(struct canary_set *set, const char *dir, unsigned count)
 		return -1;
 	}
 	(void)ensure_inotify(set);
+	(void)ensure_fanotify(set, dir);
 
 	for (i = 0; i < count; i++) {
 		struct canary *c;
@@ -190,16 +273,25 @@ int canary_add_dir(struct canary_set *set, const char *dir, unsigned count)
 		c->wd = -1;
 		tries = 0;
 		do {
-			snprintf(c->path, sizeof(c->path),
-				 "%s/.%s-%s-DO-NOT-TOUCH%s", dir,
-				 CANARY_NAME_MARK, hex, CANARY_SUFFIX);
-			if (tries) {
-				snprintf(c->path, sizeof(c->path),
-					 "%s/.%s-%s-%u-DO-NOT-TOUCH%s", dir,
-					 CANARY_NAME_MARK, hex, tries,
-					 CANARY_SUFFIX);
+			int kind = (int)((i + (unsigned)tries) % 3);
+			const char *prefix = "Invoice-";
+			const char *ext = ".pdf";
+
+			if (kind == 1) {
+				prefix = "Meeting-notes-";
+				ext = ".docx";
+			} else if (kind == 2) {
+				prefix = "IMG_";
+				ext = ".jpg";
 			}
-			if (write_canary_file(c->path) == 0)
+			if (tries)
+				snprintf(c->path, sizeof(c->path), "%s/%s%s%x%s",
+					 dir, prefix, hex, tries, ext);
+			else
+				snprintf(c->path, sizeof(c->path), "%s/%s%s%s", dir,
+					 prefix, hex, ext);
+			if (write_canary_file(c->path, kind, st.st_uid,
+					      st.st_gid) == 0)
 				break;
 			tries++;
 		} while (tries < 8 && errno == EEXIST);
@@ -245,6 +337,10 @@ void canary_teardown(struct canary_set *set)
 		close(set->inotify_fd);
 		set->inotify_fd = -1;
 	}
+	if (set->fan_fd >= 0) {
+		close(set->fan_fd);
+		set->fan_fd = -1;
+	}
 	set->n = 0;
 }
 
@@ -283,6 +379,39 @@ struct canary *canary_poll_path(struct canary_set *set)
 
 	if (!set)
 		return NULL;
+
+	if (set->fan_fd >= 0) {
+		char fbuf[4096];
+		ssize_t n = read(set->fan_fd, fbuf, sizeof(fbuf));
+
+		if (n > 0) {
+			struct fanotify_event_metadata *meta =
+				(struct fanotify_event_metadata *)fbuf;
+
+			while (FAN_EVENT_OK(meta, n)) {
+				if (meta->fd >= 0) {
+					struct stat st;
+
+					if (fstat(meta->fd, &st) == 0) {
+						struct canary *c = canary_match_inode(
+							set, (__u64)st.st_ino,
+							canary_kdev((unsigned long long)
+									    st.st_dev),
+							(__u32)meta->pid, NULL);
+
+						if (c) {
+							close(meta->fd);
+							hit = mark_tripped(c, "fanotify");
+							if (hit)
+								return hit;
+						}
+					}
+					close(meta->fd);
+				}
+				meta = FAN_EVENT_NEXT(meta, n);
+			}
+		}
+	}
 
 	if (set->inotify_fd >= 0) {
 		char buf[4096];

@@ -23,11 +23,14 @@ enum lsm_op {
 	LSM_OP_INODE_RENAME = 3,
 };
 
-/* Userspace config written into the lsm_cfg array (key 0). */
+/* Userspace config written into the lsm_cfg array (key 0).
+ * Scoped deny is the deny_tgids map (tgid -> expiry ktime, 0 = until
+ * removed), not a single deny_tgid slot. deny_tgid is unused.
+ */
 struct lsm_cfg {
 	__u32 skip_tgid;
-	__u32 deny;	  /* 0 = observe-only (default). 1 = -EPERM for deny_tgid. */
-	__u32 deny_tgid;  /* 0 = match nobody, even if deny=1. Blanket deny is refused. */
+	__u32 deny;	  /* 0 = observe-only (default). 1 = consult deny_tgids. */
+	__u32 deny_tgid;  /* legacy, ignored. Blanket deny is refused. */
 	__u32 log_every;  /* 0 = 1s cooldown on file_permission logs. 1 = every event. */
 };
 

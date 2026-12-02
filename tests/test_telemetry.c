@@ -57,6 +57,8 @@ static void test_series_and_counters(void)
 	CHECK_EQ_U(t.canary_trips, 1);
 	CHECK_EQ_U(t.freezes_dry_run, 1);
 	CHECK_EQ_U(t.freezes_real, 1);
+	t.ringbuf_drops = 4;
+	t.ringbuf_lag_bytes = 128;
 
 	telemetry_render_status(&t, status, sizeof(status));
 	telemetry_render_metrics(&t, metrics, sizeof(metrics));
@@ -74,6 +76,8 @@ static void test_series_and_counters(void)
 	CHECK(strstr(metrics, "entropy_guard_magic_flips_total 1") != NULL, "flips");
 	CHECK(strstr(metrics, "entropy_guard_freezes_dry_run_total 1") != NULL, "dry-run");
 	CHECK(strstr(metrics, "entropy_guard_freezes_real_total 1") != NULL, "real freeze");
+	CHECK(strstr(metrics, "entropy_guard_ringbuf_drops_total 4") != NULL, "drops");
+	CHECK(strstr(metrics, "entropy_guard_ringbuf_lag_bytes 128") != NULL, "lag");
 	CHECK(strstr(metrics,
 		     "entropy_guard_tgid_series_entropy_max_mbit{tgid=\"9\",comm=\"dd\",idx=\"0\"} 7984") !=
 		      NULL,

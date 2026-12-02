@@ -12,11 +12,14 @@
 
 #define METRICS_DEFAULT_ADDR "127.0.0.1:9108"
 
-/* Bind 127.0.0.1 only. Returns a non-blocking listen fd, or -1. */
-int metrics_listen(const char *hostport);
+/* Copy telemetry for a scrape. Called from the metrics thread. */
+typedef void (*metrics_snap_fn)(struct telemetry *dst, void *user);
 
-/* Accept at most one pending client and answer /metrics or /status. */
-void metrics_service(int listen_fd, const struct telemetry *t);
+/* Bind 127.0.0.1 and serve /metrics and /status on a separate thread so a
+ * hung client cannot stall the ring-buffer loop. Returns 0, or -errno.
+ */
+int metrics_start(const char *hostport, metrics_snap_fn snap, void *user);
+void metrics_stop(void);
 
 /* Print the body of GET /status. Returns 0 on success. */
 int metrics_fetch_status(const char *hostport);

@@ -41,6 +41,8 @@ struct lsm_state {
 	FILE *jsonl_fp;
 	int attached; /* 1 if at least one LSM hook attached */
 	int cfg_fd;
+	int deny_fd;
+	int drops_fd;
 	__u32 skip_tgid;
 	lsm_event_fn on_event;
 	void *on_event_user;
@@ -49,7 +51,12 @@ struct lsm_state {
 int lsm_setup(struct lsm_state *st, const struct lsm_opts *opts);
 int lsm_poll(struct lsm_state *st, int timeout_ms);
 void lsm_teardown(struct lsm_state *st);
-/* Scoped -EPERM for one kernel tgid (same map as --lsm-deny). tgid 0 refused. */
-int lsm_set_deny_tgid(struct lsm_state *st, __u32 tgid);
+/* Insert tgid into deny_tgids. expiry_ns 0 stays until lsm_deny_del.
+ * Also sets lsm_cfg.deny. tgid 0 and the daemon tgid are refused.
+ */
+int lsm_deny_add(struct lsm_state *st, __u32 tgid, __u64 expiry_ns);
+int lsm_deny_del(struct lsm_state *st, __u32 tgid);
+/* Cumulative ringbuf reserves that failed. */
+int lsm_drops_read(struct lsm_state *st, __u64 *out);
 
 #endif /* ENTROPY_GUARD_LSM_ATTACH_H */

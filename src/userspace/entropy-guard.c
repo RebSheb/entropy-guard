@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <getopt.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -17,6 +18,7 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <bpf/libbpf.h>
@@ -112,13 +114,44 @@ struct eg_ctx {
 static struct eg_ctx g_ctx;
 static struct scope_set g_scope;
 static struct telemetry g_telem;
-static int metrics_fd = -1;
 static const char *metrics_addr = METRICS_DEFAULT_ADDR;
 static int metrics_on = 1;
+static pthread_mutex_t telem_mu = PTHREAD_MUTEX_INITIALIZER;
+static int drops_fd = -1;
+static struct ring_buffer *g_rb;
+
+static __u64 mono_ns(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		return 0;
+	return (__u64)ts.tv_sec * 1000000000ULL + (__u64)ts.tv_nsec;
+}
+
+static void telem_lock(void)
+{
+	pthread_mutex_lock(&telem_mu);
+}
+
+static void telem_unlock(void)
+{
+	pthread_mutex_unlock(&telem_mu);
+}
+
+static void telem_snap(struct telemetry *dst, void *user)
+{
+	(void)user;
+	telem_lock();
+	if (dst)
+		*dst = g_telem;
+	telem_unlock();
+}
 
 /* Comm is checked every time. Exe and cgroup are read from /proc when those
  * rules exist. IGNORE drops scoring; NOFREEZE still scores. */
-static int scope_kind_for(__u32 tgid, const char *comm)
+static int scope_kind_for(__u32 tgid, const char *comm, int *comm_only,
+			  int *nofreeze)
 {
 	char exe_path[512];
 	char proc[64];
@@ -128,8 +161,13 @@ static int scope_kind_for(__u32 tgid, const char *comm)
 	int have_cg = 0;
 	ssize_t n;
 
-	if (g_scope.cfg.nproc == 0)
+	if (g_scope.cfg.nproc == 0) {
+		if (comm_only)
+			*comm_only = 0;
+		if (nofreeze)
+			*nofreeze = 0;
 		return EG_PROC_TRACK;
+	}
 	if (g_scope.cfg.check_exe && tgid) {
 		snprintf(proc, sizeof(proc), "/proc/%u/exe", tgid);
 		n = readlink(proc, exe_path, sizeof(exe_path) - 1);
@@ -170,13 +208,21 @@ static int scope_kind_for(__u32 tgid, const char *comm)
 			fclose(fp);
 		}
 	}
+	if (comm_only)
+		*comm_only = scope_ignore_is_comm_only(
+			&g_scope, comm ? comm : "", have_exe ? &exe : NULL,
+			have_exe, cg, have_cg);
+	if (nofreeze)
+		*nofreeze = scope_nofreeze_applies(
+			&g_scope, comm ? comm : "", have_exe ? &exe : NULL,
+			have_exe, cg, have_cg);
 	return scope_proc_kind(&g_scope, comm ? comm : "",
 			       have_exe ? &exe : NULL, have_exe, cg, have_cg);
 }
 
 static int scope_kind_event(__u32 tgid, const char *comm, int nofreeze)
 {
-	int kind = scope_kind_for(tgid, comm);
+	int kind = scope_kind_for(tgid, comm, NULL, NULL);
 
 	if (nofreeze)
 		kind = eg_proc_combine(kind, EG_PROC_NOFREEZE);
@@ -286,6 +332,8 @@ static void emit_freeze(const struct tgid_score *s, const struct freeze_result *
 	json_escape(s->comm, comm, sizeof(comm));
 	if (r->skipped_self)
 		mode = "skipped_self";
+	else if (r->refused)
+		mode = r->why ? r->why : "refused";
 	else if (r->dry_run)
 		mode = "dry_run";
 	else
@@ -301,17 +349,45 @@ static void emit_freeze(const struct tgid_score *s, const struct freeze_result *
 	emit_record(text, json, 3);
 }
 
-static void act_on_tgid(struct tgid_score *s, const char *reason)
+/* Reused tgid: drop score, deny, and any freeze tracking. Returns 1 if
+ * the slot was cleared (caller must look it up again).
+ */
+static int note_identity(struct tgid_score *s, __u32 tgid)
+{
+	__u64 ticks;
+
+	if (!s || tgid == 0)
+		return 0;
+	ticks = freeze_start_ticks(tgid);
+	if (!ticks)
+		return 0;
+	if (s->start_ticks && s->start_ticks != ticks) {
+		score_forget(&g_ctx.table, tgid);
+		if (g_ctx.lsm)
+			(void)lsm_deny_del(g_ctx.lsm, tgid);
+		freeze_forget(tgid);
+		return 1;
+	}
+	s->start_ticks = ticks;
+	return 0;
+}
+
+static void act_on_tgid(struct tgid_score *s, const char *reason,
+			int override_comm_ignore)
 {
 	struct freeze_result fr;
 	int err;
+	int kind;
 
 	if (!s || s->tgid == 0 || s->tgid == self_tgid)
 		return;
 	if (s->frozen)
 		return;
 
-	if (scope_kind_event(s->tgid, s->comm, s->nofreeze) != EG_PROC_TRACK) {
+	kind = scope_kind_event(s->tgid, s->comm, s->nofreeze);
+	if (override_comm_ignore && kind == EG_PROC_IGNORE)
+		kind = s->nofreeze ? EG_PROC_NOFREEZE : EG_PROC_TRACK;
+	if (kind != EG_PROC_TRACK) {
 		char comm[ENTROPY_COMM_LEN * 2];
 		char text[512];
 		char json[640];
@@ -324,39 +400,48 @@ static void act_on_tgid(struct tgid_score *s, const char *reason)
 			 "{\"kind\":\"freeze\",\"mode\":\"allowlist\",\"reason\":\"%s\",\"tgid\":%u,\"comm\":\"%s\",\"score\":%u}",
 			 reason, s->tgid, comm, s->score);
 		emit_record(text, json, 4);
+		telem_lock();
 		telemetry_on_freeze(&g_telem, 2);
+		telem_unlock();
 		return;
 	}
 
-	freeze_tgid(&g_ctx.freeze, s->tgid, s->comm, &fr);
+	freeze_tgid(&g_ctx.freeze, s->tgid, s->comm, s->start_ticks, &fr);
 	emit_freeze(s, &fr, reason);
-	if (!fr.skipped_self) {
+	if (!fr.skipped_self && !fr.refused) {
+		telem_lock();
 		if (fr.dry_run)
 			telemetry_on_freeze(&g_telem, 0);
 		else
 			telemetry_on_freeze(&g_telem, 1);
+		telem_unlock();
 	}
-	if (!fr.skipped_self && !fr.dry_run && fr.sigstop_err == 0)
+	if (!fr.skipped_self && !fr.refused && !fr.dry_run && fr.sigstop_err == 0)
 		s->frozen = 1;
-	if (fr.dry_run)
+	if (fr.dry_run || fr.refused)
 		s->frozen = 0;
 
-	if (g_ctx.freeze_deny && g_ctx.lsm && g_ctx.lsm->attached) {
+	if (g_ctx.freeze_deny && g_ctx.lsm && g_ctx.lsm->attached &&
+	    !fr.skipped_self && !fr.refused) {
 		if (!g_ctx.freeze.enable) {
 			char text[256], json[320];
 
 			snprintf(text, sizeof(text),
-				 "freeze-deny dry_run tgid=%u (would enable scoped LSM -EPERM)",
-				 s->tgid);
+				 "freeze-deny dry_run tgid=%u (would enable scoped LSM -EPERM for %ds)",
+				 s->tgid, FREEZE_DENY_SEC);
 			snprintf(json, sizeof(json),
-				 "{\"kind\":\"lsm_deny\",\"mode\":\"dry_run\",\"tgid\":%u}",
-				 s->tgid);
+				 "{\"kind\":\"lsm_deny\",\"mode\":\"dry_run\",\"tgid\":%u,\"sec\":%d}",
+				 s->tgid, FREEZE_DENY_SEC);
 			emit_record(text, json, 4);
 		} else {
-			err = lsm_set_deny_tgid(g_ctx.lsm, s->tgid);
+			__u64 exp = mono_ns() +
+				    (unsigned long long)FREEZE_DENY_SEC *
+					    1000000000ULL;
+
+			err = lsm_deny_add(g_ctx.lsm, s->tgid, exp);
 			if (err) {
 				fprintf(stderr,
-					"lsm_set_deny_tgid(%u) failed: %s\n",
+					"lsm_deny_add(%u) failed: %s\n",
 					s->tgid, strerror(-err));
 			}
 		}
@@ -369,14 +454,18 @@ static void after_score(struct tgid_score *s)
 
 	if (lvl >= SCORE_LEVEL_WARN && !s->warned) {
 		s->warned = 1;
+		telem_lock();
 		telemetry_on_warn(&g_telem, s->tgid);
+		telem_unlock();
 		emit_score(s, "warn", s->last_sigs);
 	}
 	if (lvl >= SCORE_LEVEL_ACTION && !s->actioned) {
 		s->actioned = 1;
+		telem_lock();
 		telemetry_on_action(&g_telem, s->tgid);
+		telem_unlock();
 		emit_score(s, "action", s->last_sigs);
-		act_on_tgid(s, "score");
+		act_on_tgid(s, "score", 0);
 	}
 }
 
@@ -390,14 +479,23 @@ static void on_window_score(const struct entropy_event *e)
 	kind = scope_kind_event(e->tgid, e->comm, e->nofreeze);
 	if (kind == EG_PROC_IGNORE)
 		return;
+	telem_lock();
 	telemetry_on_window(&g_telem, e);
+	telem_unlock();
 	s = score_get(&g_ctx.table, e->tgid);
 	if (!s)
 		return;
+	if (note_identity(s, e->tgid)) {
+		s = score_get(&g_ctx.table, e->tgid);
+		if (!s)
+			return;
+		(void)note_identity(s, e->tgid);
+	}
 	if (kind == EG_PROC_NOFREEZE)
 		s->nofreeze = 1;
 	pts = score_from_window(e, &g_ctx.score, &sigs);
-	score_add(s, &g_ctx.score, pts, sigs, e->ktime_ns, e->uid, e->comm);
+	score_apply_window(s, &g_ctx.score, pts, sigs, e->ktime_ns, e->uid,
+			   e->comm);
 	if (sigs & (SCORE_SIG_ENTROPY_MAX | SCORE_SIG_ENTROPY_MEAN |
 		    SCORE_SIG_ESCALATED))
 		s->hot_ttl = SCORE_HOT_TTL;
@@ -416,23 +514,42 @@ static void trip_canary(struct canary *c, __u32 tgid, const char *comm,
 		return;
 	c->acted = 1;
 	emit_canary(c, id, comm, via);
+	telem_lock();
 	telemetry_on_canary(&g_telem);
+	telem_unlock();
 	if (!id || id == self_tgid)
 		return;
-	if (scope_kind_for(id, comm) == EG_PROC_IGNORE)
-		return;
-	s = score_get(&g_ctx.table, id);
-	if (!s)
-		return;
-	score_add(s, &g_ctx.score, g_ctx.score.w_canary, SCORE_SIG_CANARY, 0,
-		  s->uid, comm);
-	if (scope_kind_for(id, comm) == EG_PROC_NOFREEZE)
-		s->nofreeze = 1;
-	s->actioned = 1;
-	s->warned = 1;
-	telemetry_on_action(&g_telem, id);
-	emit_score(s, "action", SCORE_SIG_CANARY);
-	act_on_tgid(s, "canary");
+	{
+		int comm_only = 0;
+		int nofreeze = 0;
+		int kind = scope_kind_for(id, comm, &comm_only, &nofreeze);
+
+		/* Hard ignore (exe or cgroup) still suppresses the trip.
+		 * A comm-only ignore is spoofable and must not hide a canary.
+		 */
+		if (kind == EG_PROC_IGNORE && !comm_only)
+			return;
+		s = score_get(&g_ctx.table, id);
+		if (!s)
+			return;
+		if (note_identity(s, id)) {
+			s = score_get(&g_ctx.table, id);
+			if (!s)
+				return;
+			(void)note_identity(s, id);
+		}
+		score_add(s, &g_ctx.score, g_ctx.score.w_canary, SCORE_SIG_CANARY,
+			  mono_ns(), s->uid, comm);
+		if (kind == EG_PROC_NOFREEZE || nofreeze)
+			s->nofreeze = 1;
+		s->actioned = 1;
+		s->warned = 1;
+		telem_lock();
+		telemetry_on_action(&g_telem, id);
+		telem_unlock();
+		emit_score(s, "action", SCORE_SIG_CANARY);
+		act_on_tgid(s, "canary", comm_only);
+	}
 }
 
 static void on_lsm_score(void *user, const struct lsm_event *e)
@@ -445,14 +562,13 @@ static void on_lsm_score(void *user, const struct lsm_event *e)
 	(void)user;
 	if (!e || e->tgid == self_tgid)
 		return;
-	if (strncmp(e->comm, "entropy-guard", LSM_COMM_LEN) == 0)
-		return;
 
-	c = canary_match_inode(&g_ctx.canaries, e->inode, e->dev, e->tgid);
+	c = canary_match_inode(&g_ctx.canaries, e->inode, e->dev, e->tgid,
+			       e->name[0] ? e->name : NULL);
 	if (c)
 		trip_canary(c, e->tgid, e->comm, "lsm");
 
-	if (scope_kind_for(e->tgid, e->comm) == EG_PROC_IGNORE)
+	if (scope_kind_for(e->tgid, e->comm, NULL, NULL) == EG_PROC_IGNORE)
 		return;
 
 	prior = score_lookup(&g_ctx.table, e->tgid);
@@ -460,6 +576,12 @@ static void on_lsm_score(void *user, const struct lsm_event *e)
 	s = score_get(&g_ctx.table, e->tgid);
 	if (!s || !pts)
 		return;
+	if (note_identity(s, e->tgid)) {
+		s = score_get(&g_ctx.table, e->tgid);
+		if (!s)
+			return;
+		(void)note_identity(s, e->tgid);
+	}
 	score_add(s, &g_ctx.score, pts, sigs, e->ktime_ns, e->uid, e->comm);
 	after_score(s);
 }
@@ -510,10 +632,19 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 	if (data_sz < sizeof(*e))
 		return 0;
 
-	/* Break a feedback loop if JSONL/text is itself a regular file. */
-	if (e->tgid == self_tgid)
+	/* Leader exit: drop score and scoped deny so a reused tgid starts clean. */
+	if (e->_pad2 == 1 && e->writes == 0) {
+		score_forget(&g_ctx.table, e->tgid);
+		if (g_ctx.lsm)
+			(void)lsm_deny_del(g_ctx.lsm, e->tgid);
+		freeze_forget(e->tgid);
 		return 0;
-	if (strncmp(e->comm, "entropy-guard", ENTROPY_COMM_LEN) == 0)
+	}
+
+	/* Break a feedback loop if JSONL/text is itself a regular file.
+	 * Self-skip is the daemon tgid only. comm is spoofable.
+	 */
+	if (e->tgid == self_tgid)
 		return 0;
 	if (scope_kind_event(e->tgid, e->comm, e->nofreeze) == EG_PROC_IGNORE)
 		return 0;
@@ -656,6 +787,7 @@ static void usage(const char *argv0)
 		"      --metrics ADDR       Localhost Prometheus/status (default %s)\n"
 		"      --no-metrics         Do not listen\n"
 		"  status [--metrics ADDR]  Print hot tgids from a running daemon\n"
+		"  thaw TGID                SIGCONT a tgid this host can see (pidfd + starttime)\n"
 		"  -h, --help               Show this help\n",
 		argv0, DEFAULT_LOG_DIR, METRICS_DEFAULT_ADDR);
 }
@@ -675,6 +807,30 @@ static int status_main(int argc, char **argv)
 		}
 	}
 	return metrics_fetch_status(addr);
+}
+
+static int thaw_main(int argc, char **argv)
+{
+	__u32 tgid;
+	char *end = NULL;
+	int err;
+
+	if (argc != 3) {
+		fprintf(stderr, "usage: %s thaw TGID\n", argv[0]);
+		return 1;
+	}
+	tgid = (__u32)strtoul(argv[2], &end, 10);
+	if (!end || *end || tgid == 0) {
+		fprintf(stderr, "thaw: TGID must be a positive integer\n");
+		return 1;
+	}
+	err = thaw_tgid(tgid, 0);
+	if (err) {
+		fprintf(stderr, "thaw %u: %s\n", tgid, strerror(-err));
+		return 1;
+	}
+	printf("thawed tgid=%u\n", tgid);
+	return 0;
 }
 
 static int parse_allow_spec(const char *spec, char *name, size_t name_sz,
@@ -796,6 +952,8 @@ int main(int argc, char **argv)
 
 	if (argc >= 2 && strcmp(argv[1], "status") == 0)
 		return status_main(argc, argv);
+	if (argc >= 2 && strcmp(argv[1], "thaw") == 0)
+		return thaw_main(argc, argv);
 
 	memset(links, 0, sizeof(links));
 	memset(&lsm, 0, sizeof(lsm));
@@ -1207,6 +1365,14 @@ int main(int argc, char **argv)
 	}
 
 	self_tgid = (__u32)getpid();
+	g_ctx.freeze.skip_tgid = self_tgid;
+	freeze_arm(&g_ctx.freeze);
+	if (g_ctx.freeze.enable && !g_ctx.freeze.init_pidns) {
+		fprintf(stderr,
+			"refusing --freeze: this process is not in the init pid namespace\n");
+		err = -EPERM;
+		goto out;
+	}
 	skip_map = bpf_object__find_map_by_name(obj, "skip_tgid");
 	if (!skip_map) {
 		fprintf(stderr, "skip_tgid map missing\n");
@@ -1294,6 +1460,13 @@ int main(int argc, char **argv)
 		links[nlinks++] = link;
 	}
 
+	{
+		struct bpf_map *dm = bpf_object__find_map_by_name(obj, "event_drops");
+
+		if (dm)
+			drops_fd = bpf_map__fd(dm);
+	}
+
 	events_map = bpf_object__find_map_by_name(obj, "events");
 	if (!events_map) {
 		fprintf(stderr, "events map missing\n");
@@ -1302,6 +1475,7 @@ int main(int argc, char **argv)
 	}
 
 	rb = ring_buffer__new(bpf_map__fd(events_map), handle_event, NULL, NULL);
+	g_rb = rb;
 	if (!rb) {
 		err = -errno;
 		fprintf(stderr, "failed to create ring buffer: %s\n",
@@ -1318,7 +1492,6 @@ int main(int argc, char **argv)
 	if (err)
 		goto out;
 	g_ctx.lsm = &lsm;
-	g_ctx.freeze.skip_tgid = self_tgid;
 
 	for (i = 0; i < n_canary_dirs; i++) {
 		if (canary_add_dir(&g_ctx.canaries, canary_dirs[i],
@@ -1332,12 +1505,13 @@ int main(int argc, char **argv)
 	signal(SIGTERM, on_signal);
 
 	if (metrics_on) {
-		metrics_fd = metrics_listen(metrics_addr);
-		if (metrics_fd < 0) {
+		int merr = metrics_start(metrics_addr, telem_snap, NULL);
+
+		if (merr < 0) {
 			fprintf(stderr,
 				"warning: metrics %s not bound (%s); continuing without /metrics\n",
-				metrics_addr, strerror(-metrics_fd));
-			metrics_fd = -1;
+				metrics_addr, strerror(-merr));
+			metrics_on = 0;
 		}
 	}
 
@@ -1353,7 +1527,7 @@ int main(int argc, char **argv)
 		g_scope.cfg.npath, g_scope.cfg.nproc,
 		g_scope.cfg.magic_high_mbit / 1000,
 		g_scope.cfg.magic_high_mbit % 1000,
-		metrics_fd >= 0 ? metrics_addr : "off", self_tgid);
+		metrics_on ? metrics_addr : "off", self_tgid);
 
 	while (!exiting) {
 		struct canary *hit;
@@ -1379,14 +1553,32 @@ int main(int argc, char **argv)
 		}
 		while ((hit = canary_poll_path(&g_ctx.canaries)) != NULL)
 			trip_canary(hit, hit->last_tgid, "", "path");
-		if (metrics_fd >= 0)
-			metrics_service(metrics_fd, &g_telem);
+		if (drops_fd >= 0 || g_rb) {
+			__u32 dk = 0;
+			__u64 ent = 0, lsm_d = 0;
+
+			if (drops_fd >= 0)
+				(void)bpf_map_lookup_elem(drops_fd, &dk, &ent);
+			if (g_ctx.lsm)
+				(void)lsm_drops_read(g_ctx.lsm, &lsm_d);
+			telem_lock();
+			g_telem.ringbuf_drops = ent + lsm_d;
+			if (g_rb) {
+				struct ring *rg = ring_buffer__ring(g_rb, 0);
+
+				if (rg)
+					g_telem.ringbuf_lag_bytes =
+						ring__avail_data_size(rg);
+			}
+			telem_unlock();
+		}
 		err = 0;
 	}
 
+	freeze_thaw_all();
+	metrics_stop();
+
 out:
-	if (metrics_fd >= 0)
-		close(metrics_fd);
 	canary_teardown(&g_ctx.canaries);
 	lsm_teardown(&lsm);
 	ring_buffer__free(rb);

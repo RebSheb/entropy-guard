@@ -22,7 +22,7 @@ SYSTEMD_LIBS := $(shell $(PKG_CONFIG) --libs libsystemd 2>/dev/null)
 ifeq ($(SYSTEMD_LIBS),)
 SYSTEMD_LIBS := -lsystemd
 endif
-LDFLAGS ?= -lbpf -lelf -lz $(SYSTEMD_LIBS)
+LDFLAGS ?= -lbpf -lelf -lz -pthread $(SYSTEMD_LIBS)
 
 # System headers as -idirafter so they do not override BPF-targeted includes.
 CLANG_BPF_SYS_INCLUDES := $(shell $(CLANG) -v -E - </dev/null 2>&1 \

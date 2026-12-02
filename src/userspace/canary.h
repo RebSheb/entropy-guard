@@ -40,16 +40,23 @@ struct canary_set {
 	struct canary items[CANARY_MAX];
 	unsigned n;
 	int inotify_fd;
+	int fan_fd; /* FAN_CLOSE_WRITE/MODIFY; -1 if unavailable */
 };
 
 void canary_set_init(struct canary_set *set);
 
-/* Distinctive decoy basename: .eg-canary-<hex>-DO-NOT-TOUCH.egcanary */
+/* Legacy .eg-canary-*.egcanary, or Invoice-/Meeting-notes-/IMG_ plus hex. */
 int canary_name_is_ours(const char *path);
 
-/* Match LSM inode+dev. Returns pointer or NULL. Also records last_tgid. */
+/* glibc st_dev -> kernel sb->s_dev (12-bit major, 20-bit minor). */
+__u32 canary_kdev(unsigned long long dev);
+
+/* Match inode. dev 0 is a wildcard. A basename match covers a dev mismatch
+ * (st_dev vs sb->s_dev, or a rename event that carries the name).
+ * Records last_tgid when tgid is non-zero.
+ */
 struct canary *canary_match_inode(struct canary_set *set, __u64 ino, __u32 dev,
-				  __u32 tgid);
+				  __u32 tgid, const char *basename);
 
 int canary_add_dir(struct canary_set *set, const char *dir, unsigned count);
 

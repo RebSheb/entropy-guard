@@ -100,9 +100,6 @@ static int handle_lsm_event(void *ctx, void *data, size_t data_sz)
 	if (data_sz < sizeof(*e))
 		return 0;
 
-	if (strncmp(e->comm, "entropy-guard", LSM_COMM_LEN) == 0)
-		return 0;
-
 	maj = dev_major(e->dev);
 	min = dev_minor(e->dev);
 	json_escape(e->comm, comm, sizeof(comm));
@@ -160,6 +157,8 @@ int lsm_setup(struct lsm_state *st, const struct lsm_opts *opts)
 
 	memset(st, 0, sizeof(*st));
 	st->cfg_fd = -1;
+	st->deny_fd = -1;
+	st->drops_fd = -1;
 	if (!opts->enable)
 		return 0;
 
@@ -189,7 +188,7 @@ int lsm_setup(struct lsm_state *st, const struct lsm_opts *opts)
 
 	cfg.skip_tgid = opts->skip_tgid;
 	cfg.deny = opts->deny ? 1 : 0;
-	cfg.deny_tgid = opts->deny_tgid;
+	cfg.deny_tgid = 0;
 	cfg.log_every = opts->log_every ? 1 : 0;
 
 	cfg_map = bpf_object__find_map_by_name(st->obj, "lsm_cfg");
@@ -210,11 +209,10 @@ int lsm_setup(struct lsm_state *st, const struct lsm_opts *opts)
 
 		err = bpf_map__lookup_elem(cfg_map, &key, sizeof(key), &got,
 					   sizeof(got), 0);
-		if (err || got.deny != cfg.deny || got.deny_tgid != cfg.deny_tgid) {
+		if (err || got.deny != cfg.deny) {
 			fprintf(stderr,
-				"lsm_cfg readback failed (err=%d deny=%u/%u tgid=%u/%u)\n",
-				err, got.deny, cfg.deny, got.deny_tgid,
-				cfg.deny_tgid);
+				"lsm_cfg readback failed (err=%d deny=%u/%u)\n",
+				err, got.deny, cfg.deny);
 			err = err ? err : -EIO;
 			goto fail;
 		}
@@ -258,14 +256,33 @@ int lsm_setup(struct lsm_state *st, const struct lsm_opts *opts)
 		goto fail;
 	}
 
+	{
+		struct bpf_map *deny_map =
+			bpf_object__find_map_by_name(st->obj, "deny_tgids");
+		struct bpf_map *drop_map =
+			bpf_object__find_map_by_name(st->obj, "lsm_drops");
+
+		if (deny_map)
+			st->deny_fd = bpf_map__fd(deny_map);
+		if (drop_map)
+			st->drops_fd = bpf_map__fd(drop_map);
+	}
+
 	st->attached = 1;
-	if (opts->deny)
+	if (opts->deny && opts->deny_tgid) {
+		err = lsm_deny_add(st, opts->deny_tgid, 0);
+		if (err) {
+			fprintf(stderr, "lsm deny map for tgid %u: %s\n",
+				opts->deny_tgid, strerror(-err));
+			goto fail;
+		}
 		fprintf(stderr,
-			"entropy-guard LSM: attached file_permission, inode_unlink, inode_rename; -EPERM for tgid %u only\n",
+			"entropy-guard LSM: attached file_permission, inode_unlink, inode_rename; -EPERM for tgid %u until cleared\n",
 			opts->deny_tgid);
-	else
+	} else {
 		fprintf(stderr,
 			"entropy-guard LSM: attached file_permission, inode_unlink, inode_rename (observe-only, no -EPERM)\n");
+	}
 	return 0;
 
 fail:
@@ -273,13 +290,13 @@ fail:
 	return err;
 }
 
-int lsm_set_deny_tgid(struct lsm_state *st, __u32 tgid)
+int lsm_deny_add(struct lsm_state *st, __u32 tgid, __u64 expiry_ns)
 {
 	struct lsm_cfg cfg = { 0 };
 	__u32 key = 0;
 	int err;
 
-	if (!st || st->cfg_fd < 0 || !st->attached)
+	if (!st || st->cfg_fd < 0 || st->deny_fd < 0 || !st->attached)
 		return -ENODEV;
 	if (tgid == 0)
 		return -EINVAL;
@@ -290,12 +307,51 @@ int lsm_set_deny_tgid(struct lsm_state *st, __u32 tgid)
 	if (err)
 		return err;
 	cfg.deny = 1;
-	cfg.deny_tgid = tgid;
+	cfg.deny_tgid = 0;
 	err = bpf_map_update_elem(st->cfg_fd, &key, &cfg, BPF_ANY);
 	if (err)
 		return err;
-	fprintf(stderr,
-		"entropy-guard LSM: scoped -EPERM enabled for tgid %u\n", tgid);
+	err = bpf_map_update_elem(st->deny_fd, &tgid, &expiry_ns, BPF_ANY);
+	if (err)
+		return err;
+	if (expiry_ns)
+		fprintf(stderr,
+			"entropy-guard LSM: scoped -EPERM for tgid %u until ktime %llu\n",
+			tgid, (unsigned long long)expiry_ns);
+	else
+		fprintf(stderr,
+			"entropy-guard LSM: scoped -EPERM for tgid %u until cleared\n",
+			tgid);
+	return 0;
+}
+
+int lsm_deny_del(struct lsm_state *st, __u32 tgid)
+{
+	int err;
+
+	if (!st || st->deny_fd < 0 || tgid == 0)
+		return -EINVAL;
+	err = bpf_map_delete_elem(st->deny_fd, &tgid);
+	if (err == -ENOENT)
+		return 0;
+	return err;
+}
+
+int lsm_drops_read(struct lsm_state *st, __u64 *out)
+{
+	__u32 key = 0;
+	__u64 v = 0;
+	int err;
+
+	if (!out)
+		return -EINVAL;
+	*out = 0;
+	if (!st || st->drops_fd < 0)
+		return 0;
+	err = bpf_map_lookup_elem(st->drops_fd, &key, &v);
+	if (err)
+		return err;
+	*out = v;
 	return 0;
 }
 
