@@ -19,6 +19,8 @@
 
 #include "shannon.h"
 #include "sample.h"
+#include "magic.h"
+#include "scope.h"
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
@@ -31,16 +33,116 @@ typedef __s64 loff_t;
 
 /* Minimal CO-RE views of kernel types we actually touch. Field offsets
  * are relocated from the running kernel's BTF at load time. */
+struct super_block___eg {
+	__u32 s_dev;
+} __attribute__((preserve_access_index));
+
 struct inode___eg {
 	umode_t i_mode;
 	unsigned long i_ino;
+	struct super_block___eg *i_sb;
+} __attribute__((preserve_access_index));
+
+struct qstr___eg {
+	const unsigned char *name;
+} __attribute__((preserve_access_index));
+
+struct dentry___eg {
+	struct inode___eg *d_inode;
+	struct qstr___eg d_name;
+	struct dentry___eg *d_parent;
+} __attribute__((preserve_access_index));
+
+struct path___eg {
+	struct dentry___eg *dentry;
 } __attribute__((preserve_access_index));
 
 struct file___eg {
 	struct inode___eg *f_inode;
+	struct path___eg f_path;
 } __attribute__((preserve_access_index));
 
-struct file;
+struct mm_struct___eg {
+	struct file___eg *exe_file;
+} __attribute__((preserve_access_index));
+
+struct user_namespace___eg {
+	struct user_namespace___eg *parent;
+} __attribute__((preserve_access_index));
+
+struct cred___eg {
+	struct user_namespace___eg *user_ns;
+} __attribute__((preserve_access_index));
+
+struct task_struct___eg {
+	struct mm_struct___eg *mm;
+	struct cred___eg *real_cred;
+} __attribute__((preserve_access_index));
+
+struct iovec___eg {
+	void *iov_base;
+	__u64 iov_len;
+} __attribute__((preserve_access_index));
+
+struct iov_iter___eg {
+	__u8 iter_type;
+	__u64 iov_offset;
+	struct iovec___eg *__iov;
+	void *ubuf;
+	__u64 count;
+} __attribute__((preserve_access_index));
+
+struct iov_iter;
+
+enum iter_type {
+	ITER_UBUF = 0,
+	ITER_IOVEC = 1,
+	ITER_BVEC = 2,
+	ITER_KVEC = 3,
+	ITER_FOLIOQ = 4,
+	ITER_XARRAY = 5,
+	ITER_DISCARD = 6,
+};
+
+static __always_inline __u8 eg_in_userns(void)
+{
+	struct task_struct___eg *t = (void *)bpf_get_current_task_btf();
+	struct user_namespace___eg *ns;
+
+	if (!t)
+		return 0;
+	if (!bpf_core_field_exists(t->real_cred))
+		return 0;
+	ns = BPF_CORE_READ(t, real_cred, user_ns);
+	if (!ns)
+		return 0;
+	return BPF_CORE_READ(ns, parent) ? 1 : 0;
+}
+
+struct eg_walk_scratch {
+	struct eg_walk leaf;
+	struct eg_walk root;
+	char name[EG_SCOPE_COMP_LEN];
+};
+
+struct vfsmount;
+
+struct path {
+	struct vfsmount *mnt;
+	struct dentry *dentry;
+} __attribute__((preserve_access_index));
+
+struct file {
+	struct inode___eg *f_inode;
+	struct path f_path;
+} __attribute__((preserve_access_index));
+
+#ifndef MAY_WRITE
+#define MAY_WRITE 0x00000002
+#endif
+#ifndef MAY_APPEND
+#define MAY_APPEND 0x00000008
+#endif
 
 #ifndef S_IFMT
 #define S_IFMT 00170000
@@ -71,6 +173,15 @@ struct tgid_window {
 	__u8 escalated;
 	__u8 emitted_hot;
 	__u8 escalate_windows_left;
+	__u8 nofreeze;
+	__u8 magic_from;
+	__u8 magic_to;
+	__u8 _pad_w;
+	__u32 magic_flips;
+	__u64 magic_ino;
+	__u64 cgroup_id;
+	__u8 in_userns;
+	__u8 _pad_id[7];
 	char comm[ENTROPY_COMM_LEN];
 };
 
@@ -114,6 +225,92 @@ struct {
 } sample_cfg SEC(".maps");
 
 struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct eg_scope_cfg);
+} scope_cfg SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, EG_INO_RULES);
+	__type(key, struct eg_ino_key);
+	__type(value, __u8);
+} ino_rules SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 128);
+	__type(key, struct eg_ino_key);
+	__type(value, __u32);
+} canary_writer SEC(".maps");
+
+/* pid_tgid while inside fentry/vfs_write, so a nested vfs_iter_write is not counted twice. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u64);
+} vfs_write_owner SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, EG_PROC_RULES);
+	__type(key, __u32);
+	__type(value, struct eg_proc_rule);
+} proc_rules SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 8192);
+	__type(key, struct eg_magic_key);
+	__type(value, struct eg_magic_val);
+} magic_cache SEC(".maps");
+
+/* Exe-path decision per tgid (comm and cgroup are rechecked). */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 1024);
+	__type(key, __u32);
+	__type(value, __u32);
+} proc_exe_cache SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct eg_walk_scratch);
+} walk_scratch SEC(".maps");
+
+/* parent_* changes on rename, so a cached keep/drop is not reused after a move. */
+struct eg_verdict_key {
+	__u64 ino;
+	__u64 parent_ino;
+	__u32 dev;
+	__u32 parent_dev;
+};
+
+struct eg_verdict {
+	__u8 keep; /* 1 = score the write, 0 = drop */
+	__u8 capped; /* 1 = past EG_SCOPE_DEPTH, failed open */
+	__u8 _pad[6];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 8192);
+	__type(key, struct eg_verdict_key);
+	__type(value, struct eg_verdict);
+} path_verdict SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u64);
+} event_drops SEC(".maps");
+
+struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 4096);
 	__type(key, __u32);
@@ -144,6 +341,886 @@ static __always_inline const struct entropy_sample_cfg *get_sample_cfg(void)
 	return bpf_map_lookup_elem(&sample_cfg, &key);
 }
 
+static __always_inline const struct eg_scope_cfg *get_scope_cfg(void)
+{
+	__u32 key = 0;
+
+	return bpf_map_lookup_elem(&scope_cfg, &key);
+}
+
+__attribute__((noinline)) static void eg_copy_comp(char *dst, const char *src)
+{
+	__u8 k;
+
+#pragma unroll
+	for (k = 0; k < EG_SCOPE_COMP_LEN; k++)
+		dst[k] = src[k];
+}
+
+/* Leaf-first in scratch->leaf, then root-first in scratch->root. */
+__attribute__((noinline)) static void eg_fill_walk(struct dentry___eg *dentry,
+						  struct eg_walk_scratch *sc)
+{
+	struct dentry___eg *cur = dentry;
+	struct eg_walk *leaf;
+	__u8 i;
+
+	if (!sc)
+		return;
+	__builtin_memset(sc, 0, sizeof(*sc));
+	leaf = &sc->leaf;
+	if (!cur)
+		return;
+
+#pragma unroll
+	for (i = 0; i < EG_SCOPE_DEPTH; i++) {
+		const unsigned char *name_ptr;
+		struct dentry___eg *parent;
+		int nread;
+		__u8 len;
+
+		if (!cur)
+			break;
+		parent = BPF_CORE_READ(cur, d_parent);
+		name_ptr = BPF_CORE_READ(cur, d_name.name);
+		if (!name_ptr || !parent) {
+			leaf->from_root = 0;
+			break;
+		}
+		nread = bpf_probe_read_kernel_str(sc->name, EG_SCOPE_COMP_LEN,
+						  name_ptr);
+		if (nread <= 1) {
+			leaf->from_root = 0;
+			break;
+		}
+		len = (__u8)(nread - 1);
+		if ((len == 1 && sc->name[0] == '/') || parent == cur) {
+			leaf->from_root = 1;
+			break;
+		}
+		eg_copy_comp(leaf->comp[i], sc->name);
+		leaf->len[i] = len;
+		leaf->n = (__u8)(i + 1);
+		cur = parent;
+	}
+	if (!leaf->from_root && leaf->n == EG_SCOPE_DEPTH && cur) {
+		struct dentry___eg *parent = BPF_CORE_READ(cur, d_parent);
+
+		if (parent && parent == cur)
+			leaf->from_root = 1;
+	}
+
+	sc->root.n = leaf->n;
+	sc->root.from_root = leaf->from_root;
+#pragma unroll
+	for (i = 0; i < EG_SCOPE_DEPTH; i++) {
+		__u8 j;
+
+#pragma unroll
+		for (j = 0; j < EG_SCOPE_DEPTH; j++) {
+			if ((__u8)(i + j + 1) != leaf->n)
+				continue;
+			eg_copy_comp(sc->root.comp[j], leaf->comp[i]);
+			sc->root.len[j] = leaf->len[i];
+		}
+	}
+}
+
+struct eg_apply_args {
+	const struct eg_proc_rule *r;
+	const char *comm;
+	const struct eg_walk *exe;
+	__u64 cg;
+	__u8 have_exe;
+	__u8 have_cg;
+};
+
+__attribute__((noinline)) static int eg_proc_applies(struct eg_apply_args *a)
+{
+	if (!a)
+		return EG_PROC_TRACK;
+	return eg_proc_rule_applies(a->r, a->comm, a->exe, a->have_exe, a->cg,
+				    a->have_cg);
+}
+
+
+static __always_inline void eg_note_drop(void)
+{
+	__u32 key = 0;
+	__u64 *p = bpf_map_lookup_elem(&event_drops, &key);
+
+	if (p)
+		__sync_fetch_and_add(p, 1);
+}
+
+struct eg_step {
+	struct dentry___eg *cur;
+	__u64 ino0;
+	__u32 dev0;
+	int canary;
+	int ignored;
+	int watched;
+	__u64 stop_ino;
+	__u32 stop_dev;
+	__u8 stopped; /* d_parent == dentry: superblock or mount root */
+	__u8 file_canary;
+};
+
+/* One ancestor per bpf_loop trip. The body is verified once, so clang 18–21
+ * stay under the 1M instruction budget that the unrolled path-rule checks blew.
+ * A walk that stops before a root with no match fails open.
+ */
+static long eg_anc_step(__u32 idx, void *ctx)
+{
+	struct eg_step *s = ctx;
+	struct dentry___eg *cur, *parent;
+	struct inode___eg *inode;
+	struct eg_ino_key key = {};
+	__u8 *kind;
+
+	if (!s || !s->cur)
+		return 1;
+	cur = s->cur;
+	inode = BPF_CORE_READ(cur, d_inode);
+	if (inode) {
+		key.ino = BPF_CORE_READ(inode, i_ino);
+		key.dev = (__u32)BPF_CORE_READ(inode, i_sb, s_dev);
+		if (idx == 0) {
+			s->ino0 = key.ino;
+			s->dev0 = key.dev;
+		}
+		kind = bpf_map_lookup_elem(&ino_rules, &key);
+		if (kind) {
+			if (*kind == EG_PATH_CANARY) {
+				s->canary = 1;
+				if (idx == 0)
+					s->file_canary = 1;
+			} else if (*kind == EG_PATH_IGNORE)
+				s->ignored = 1;
+			else if (*kind == EG_PATH_WATCH)
+				s->watched = 1;
+		}
+	}
+	parent = BPF_CORE_READ(cur, d_parent);
+	if (!parent || parent == cur) {
+		s->stopped = 1;
+		s->stop_ino = key.ino;
+		s->stop_dev = key.dev;
+		s->cur = NULL;
+		return 1;
+	}
+	s->cur = parent;
+	return 0;
+}
+
+static __always_inline void eg_fill_verdict_key(struct file___eg *f,
+						struct eg_verdict_key *vk)
+{
+	struct dentry___eg *dent, *par;
+	struct inode___eg *inode, *pi;
+	struct super_block___eg *sb;
+
+	if (!f || !vk)
+		return;
+	inode = BPF_CORE_READ(f, f_inode);
+	if (inode) {
+		vk->ino = BPF_CORE_READ(inode, i_ino);
+		sb = BPF_CORE_READ(inode, i_sb);
+		if (sb)
+			vk->dev = (__u32)BPF_CORE_READ(sb, s_dev);
+	}
+	dent = BPF_CORE_READ(f, f_path.dentry);
+	par = dent ? BPF_CORE_READ(dent, d_parent) : NULL;
+	pi = par ? BPF_CORE_READ(par, d_inode) : NULL;
+	if (!pi)
+		return;
+	vk->parent_ino = BPF_CORE_READ(pi, i_ino);
+	sb = BPF_CORE_READ(pi, i_sb);
+	if (sb)
+		vk->parent_dev = (__u32)BPF_CORE_READ(sb, s_dev);
+}
+
+/* Host dev+inode scope. bpf_d_path is writer-root-relative and is not used.
+ * A miss, or a walk that does not reach the host `/` inode, fails open.
+ * The cache key includes the parent inode, so a rename is walked again.
+ */
+SEC("fentry/security_file_permission")
+int BPF_PROG(eg_file_permission, struct file *file, int mask)
+{
+	const struct eg_scope_cfg *scope;
+	struct file___eg *f = (struct file___eg *)file;
+	struct inode___eg *inode;
+	struct eg_verdict_key vk = {};
+	struct eg_verdict vv = {};
+	struct eg_step step = {};
+	int real_root;
+	umode_t mode;
+
+	scope = get_scope_cfg();
+	if (!scope || !scope->ino_filter)
+		return 0;
+	if (!f || !(mask & (MAY_WRITE | MAY_APPEND)))
+		return 0;
+	inode = BPF_CORE_READ(f, f_inode);
+	if (!inode)
+		return 0;
+	mode = BPF_CORE_READ(inode, i_mode);
+	if ((mode & S_IFMT) != S_IFREG)
+		return 0;
+	eg_fill_verdict_key(f, &vk);
+	if (bpf_map_lookup_elem(&path_verdict, &vk))
+		return 0;
+
+	step.cur = BPF_CORE_READ(f, f_path.dentry);
+	bpf_loop(EG_WALK_DEPTH, eg_anc_step, &step, 0);
+	if (step.file_canary) {
+		struct eg_ino_key ck = {};
+		__u32 tgid = bpf_get_current_pid_tgid() >> 32;
+
+		ck.ino = step.ino0;
+		ck.dev = step.dev0;
+		bpf_map_update_elem(&canary_writer, &ck, &tgid, BPF_ANY);
+	}
+	real_root = step.stopped && scope->host_root_ino &&
+		    step.stop_ino == scope->host_root_ino &&
+		    step.stop_dev == scope->host_root_dev;
+	if (!real_root && !step.canary && !step.ignored && !step.watched) {
+		vv.keep = 1;
+		vv.capped = 1;
+	} else {
+		vv.keep = eg_scope_decide(step.canary, step.ignored, step.watched,
+					 scope->nwatch_ino, 1) ?
+				  1 :
+				  0;
+	}
+	bpf_map_update_elem(&path_verdict, &vk, &vv, BPF_ANY);
+	return 0;
+}
+
+
+/* IGNORE drops the write. NOFREEZE is reported via *nofreeze_out. */
+__attribute__((noinline)) static int eg_proc_decide(__u32 tgid, __u8 *nofreeze_out)
+{
+	const struct eg_scope_cfg *cfg;
+	char comm[EG_COMM_LEN];
+	__u32 zero = 0;
+	int kind = EG_PROC_TRACK;
+	__u32 exe_kind = EG_PROC_TRACK;
+	__u64 cg = 0;
+	int have_cg = 0;
+
+	if (nofreeze_out)
+		*nofreeze_out = 0;
+	cfg = bpf_map_lookup_elem(&scope_cfg, &zero);
+	if (!cfg || cfg->nproc == 0)
+		return EG_PROC_TRACK;
+
+	bpf_get_current_comm(&comm, sizeof(comm));
+	if (cfg->check_cgroup) {
+		cg = bpf_get_current_cgroup_id();
+		have_cg = 1;
+	}
+
+	if (cfg->check_exe) {
+		__u32 *cached = bpf_map_lookup_elem(&proc_exe_cache, &tgid);
+
+		if (cached) {
+			exe_kind = *cached;
+		} else {
+			struct eg_walk_scratch *sc;
+			struct task_struct___eg *task;
+			struct mm_struct___eg *mm;
+			struct file___eg *exe;
+			struct dentry___eg *edent;
+			__u32 store = EG_PROC_TRACK;
+
+			sc = bpf_map_lookup_elem(&walk_scratch, &zero);
+			task = (struct task_struct___eg *)bpf_get_current_task();
+			mm = task ? BPF_CORE_READ(task, mm) : NULL;
+			exe = mm ? BPF_CORE_READ(mm, exe_file) : NULL;
+			edent = exe ? BPF_CORE_READ(exe, f_path.dentry) : NULL;
+			if (sc && edent) {
+				eg_fill_walk(edent, sc);
+				eg_walk_hash(&sc->root);
+{
+				__u32 rk;
+				rk = 0;
+				if (cfg->nproc > 0) {
+					struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+					struct eg_apply_args aa;
+					int add;
+
+					if (r && r->has_exe) {
+						__builtin_memset(&aa, 0, sizeof(aa));
+						aa.r = r;
+						aa.comm = comm;
+						aa.exe = &sc->root;
+						aa.have_exe = 1;
+						add = eg_proc_applies(&aa);
+						store = (__u32)eg_proc_combine(store, add);
+					}
+				}
+				rk = 1;
+				if (cfg->nproc > 1) {
+					struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+					struct eg_apply_args aa;
+					int add;
+
+					if (r && r->has_exe) {
+						__builtin_memset(&aa, 0, sizeof(aa));
+						aa.r = r;
+						aa.comm = comm;
+						aa.exe = &sc->root;
+						aa.have_exe = 1;
+						add = eg_proc_applies(&aa);
+						store = (__u32)eg_proc_combine(store, add);
+					}
+				}
+				rk = 2;
+				if (cfg->nproc > 2) {
+					struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+					struct eg_apply_args aa;
+					int add;
+
+					if (r && r->has_exe) {
+						__builtin_memset(&aa, 0, sizeof(aa));
+						aa.r = r;
+						aa.comm = comm;
+						aa.exe = &sc->root;
+						aa.have_exe = 1;
+						add = eg_proc_applies(&aa);
+						store = (__u32)eg_proc_combine(store, add);
+					}
+				}
+				rk = 3;
+				if (cfg->nproc > 3) {
+					struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+					struct eg_apply_args aa;
+					int add;
+
+					if (r && r->has_exe) {
+						__builtin_memset(&aa, 0, sizeof(aa));
+						aa.r = r;
+						aa.comm = comm;
+						aa.exe = &sc->root;
+						aa.have_exe = 1;
+						add = eg_proc_applies(&aa);
+						store = (__u32)eg_proc_combine(store, add);
+					}
+				}
+				rk = 4;
+				if (cfg->nproc > 4) {
+					struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+					struct eg_apply_args aa;
+					int add;
+
+					if (r && r->has_exe) {
+						__builtin_memset(&aa, 0, sizeof(aa));
+						aa.r = r;
+						aa.comm = comm;
+						aa.exe = &sc->root;
+						aa.have_exe = 1;
+						add = eg_proc_applies(&aa);
+						store = (__u32)eg_proc_combine(store, add);
+					}
+				}
+				rk = 5;
+				if (cfg->nproc > 5) {
+					struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+					struct eg_apply_args aa;
+					int add;
+
+					if (r && r->has_exe) {
+						__builtin_memset(&aa, 0, sizeof(aa));
+						aa.r = r;
+						aa.comm = comm;
+						aa.exe = &sc->root;
+						aa.have_exe = 1;
+						add = eg_proc_applies(&aa);
+						store = (__u32)eg_proc_combine(store, add);
+					}
+				}
+				rk = 6;
+				if (cfg->nproc > 6) {
+					struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+					struct eg_apply_args aa;
+					int add;
+
+					if (r && r->has_exe) {
+						__builtin_memset(&aa, 0, sizeof(aa));
+						aa.r = r;
+						aa.comm = comm;
+						aa.exe = &sc->root;
+						aa.have_exe = 1;
+						add = eg_proc_applies(&aa);
+						store = (__u32)eg_proc_combine(store, add);
+					}
+				}
+				rk = 7;
+				if (cfg->nproc > 7) {
+					struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+					struct eg_apply_args aa;
+					int add;
+
+					if (r && r->has_exe) {
+						__builtin_memset(&aa, 0, sizeof(aa));
+						aa.r = r;
+						aa.comm = comm;
+						aa.exe = &sc->root;
+						aa.have_exe = 1;
+						add = eg_proc_applies(&aa);
+						store = (__u32)eg_proc_combine(store, add);
+					}
+				}
+				rk = 8;
+				if (cfg->nproc > 8) {
+					struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+					struct eg_apply_args aa;
+					int add;
+
+					if (r && r->has_exe) {
+						__builtin_memset(&aa, 0, sizeof(aa));
+						aa.r = r;
+						aa.comm = comm;
+						aa.exe = &sc->root;
+						aa.have_exe = 1;
+						add = eg_proc_applies(&aa);
+						store = (__u32)eg_proc_combine(store, add);
+					}
+				}
+				rk = 9;
+				if (cfg->nproc > 9) {
+					struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+					struct eg_apply_args aa;
+					int add;
+
+					if (r && r->has_exe) {
+						__builtin_memset(&aa, 0, sizeof(aa));
+						aa.r = r;
+						aa.comm = comm;
+						aa.exe = &sc->root;
+						aa.have_exe = 1;
+						add = eg_proc_applies(&aa);
+						store = (__u32)eg_proc_combine(store, add);
+					}
+				}
+				rk = 10;
+				if (cfg->nproc > 10) {
+					struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+					struct eg_apply_args aa;
+					int add;
+
+					if (r && r->has_exe) {
+						__builtin_memset(&aa, 0, sizeof(aa));
+						aa.r = r;
+						aa.comm = comm;
+						aa.exe = &sc->root;
+						aa.have_exe = 1;
+						add = eg_proc_applies(&aa);
+						store = (__u32)eg_proc_combine(store, add);
+					}
+				}
+				rk = 11;
+				if (cfg->nproc > 11) {
+					struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+					struct eg_apply_args aa;
+					int add;
+
+					if (r && r->has_exe) {
+						__builtin_memset(&aa, 0, sizeof(aa));
+						aa.r = r;
+						aa.comm = comm;
+						aa.exe = &sc->root;
+						aa.have_exe = 1;
+						add = eg_proc_applies(&aa);
+						store = (__u32)eg_proc_combine(store, add);
+					}
+				}
+				rk = 12;
+				if (cfg->nproc > 12) {
+					struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+					struct eg_apply_args aa;
+					int add;
+
+					if (r && r->has_exe) {
+						__builtin_memset(&aa, 0, sizeof(aa));
+						aa.r = r;
+						aa.comm = comm;
+						aa.exe = &sc->root;
+						aa.have_exe = 1;
+						add = eg_proc_applies(&aa);
+						store = (__u32)eg_proc_combine(store, add);
+					}
+				}
+				rk = 13;
+				if (cfg->nproc > 13) {
+					struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+					struct eg_apply_args aa;
+					int add;
+
+					if (r && r->has_exe) {
+						__builtin_memset(&aa, 0, sizeof(aa));
+						aa.r = r;
+						aa.comm = comm;
+						aa.exe = &sc->root;
+						aa.have_exe = 1;
+						add = eg_proc_applies(&aa);
+						store = (__u32)eg_proc_combine(store, add);
+					}
+				}
+				rk = 14;
+				if (cfg->nproc > 14) {
+					struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+					struct eg_apply_args aa;
+					int add;
+
+					if (r && r->has_exe) {
+						__builtin_memset(&aa, 0, sizeof(aa));
+						aa.r = r;
+						aa.comm = comm;
+						aa.exe = &sc->root;
+						aa.have_exe = 1;
+						add = eg_proc_applies(&aa);
+						store = (__u32)eg_proc_combine(store, add);
+					}
+				}
+				rk = 15;
+				if (cfg->nproc > 15) {
+					struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+					struct eg_apply_args aa;
+					int add;
+
+					if (r && r->has_exe) {
+						__builtin_memset(&aa, 0, sizeof(aa));
+						aa.r = r;
+						aa.comm = comm;
+						aa.exe = &sc->root;
+						aa.have_exe = 1;
+						add = eg_proc_applies(&aa);
+						store = (__u32)eg_proc_combine(store, add);
+					}
+				}
+				}
+
+			}
+			bpf_map_update_elem(&proc_exe_cache, &tgid, &store,
+					    BPF_ANY);
+			exe_kind = store;
+		}
+	}
+
+	kind = eg_proc_combine(kind, (int)exe_kind);
+{
+		__u32 rk;
+		rk = 0;
+		if (cfg->nproc > 0) {
+			struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+			struct eg_apply_args aa;
+			int add;
+
+			if (r && !r->has_exe) {
+				__builtin_memset(&aa, 0, sizeof(aa));
+				aa.r = r;
+				aa.comm = comm;
+				aa.cg = cg;
+				aa.have_cg = have_cg ? 1 : 0;
+				add = eg_proc_applies(&aa);
+				kind = eg_proc_combine(kind, add);
+			}
+		}
+		rk = 1;
+		if (cfg->nproc > 1) {
+			struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+			struct eg_apply_args aa;
+			int add;
+
+			if (r && !r->has_exe) {
+				__builtin_memset(&aa, 0, sizeof(aa));
+				aa.r = r;
+				aa.comm = comm;
+				aa.cg = cg;
+				aa.have_cg = have_cg ? 1 : 0;
+				add = eg_proc_applies(&aa);
+				kind = eg_proc_combine(kind, add);
+			}
+		}
+		rk = 2;
+		if (cfg->nproc > 2) {
+			struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+			struct eg_apply_args aa;
+			int add;
+
+			if (r && !r->has_exe) {
+				__builtin_memset(&aa, 0, sizeof(aa));
+				aa.r = r;
+				aa.comm = comm;
+				aa.cg = cg;
+				aa.have_cg = have_cg ? 1 : 0;
+				add = eg_proc_applies(&aa);
+				kind = eg_proc_combine(kind, add);
+			}
+		}
+		rk = 3;
+		if (cfg->nproc > 3) {
+			struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+			struct eg_apply_args aa;
+			int add;
+
+			if (r && !r->has_exe) {
+				__builtin_memset(&aa, 0, sizeof(aa));
+				aa.r = r;
+				aa.comm = comm;
+				aa.cg = cg;
+				aa.have_cg = have_cg ? 1 : 0;
+				add = eg_proc_applies(&aa);
+				kind = eg_proc_combine(kind, add);
+			}
+		}
+		rk = 4;
+		if (cfg->nproc > 4) {
+			struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+			struct eg_apply_args aa;
+			int add;
+
+			if (r && !r->has_exe) {
+				__builtin_memset(&aa, 0, sizeof(aa));
+				aa.r = r;
+				aa.comm = comm;
+				aa.cg = cg;
+				aa.have_cg = have_cg ? 1 : 0;
+				add = eg_proc_applies(&aa);
+				kind = eg_proc_combine(kind, add);
+			}
+		}
+		rk = 5;
+		if (cfg->nproc > 5) {
+			struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+			struct eg_apply_args aa;
+			int add;
+
+			if (r && !r->has_exe) {
+				__builtin_memset(&aa, 0, sizeof(aa));
+				aa.r = r;
+				aa.comm = comm;
+				aa.cg = cg;
+				aa.have_cg = have_cg ? 1 : 0;
+				add = eg_proc_applies(&aa);
+				kind = eg_proc_combine(kind, add);
+			}
+		}
+		rk = 6;
+		if (cfg->nproc > 6) {
+			struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+			struct eg_apply_args aa;
+			int add;
+
+			if (r && !r->has_exe) {
+				__builtin_memset(&aa, 0, sizeof(aa));
+				aa.r = r;
+				aa.comm = comm;
+				aa.cg = cg;
+				aa.have_cg = have_cg ? 1 : 0;
+				add = eg_proc_applies(&aa);
+				kind = eg_proc_combine(kind, add);
+			}
+		}
+		rk = 7;
+		if (cfg->nproc > 7) {
+			struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+			struct eg_apply_args aa;
+			int add;
+
+			if (r && !r->has_exe) {
+				__builtin_memset(&aa, 0, sizeof(aa));
+				aa.r = r;
+				aa.comm = comm;
+				aa.cg = cg;
+				aa.have_cg = have_cg ? 1 : 0;
+				add = eg_proc_applies(&aa);
+				kind = eg_proc_combine(kind, add);
+			}
+		}
+		rk = 8;
+		if (cfg->nproc > 8) {
+			struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+			struct eg_apply_args aa;
+			int add;
+
+			if (r && !r->has_exe) {
+				__builtin_memset(&aa, 0, sizeof(aa));
+				aa.r = r;
+				aa.comm = comm;
+				aa.cg = cg;
+				aa.have_cg = have_cg ? 1 : 0;
+				add = eg_proc_applies(&aa);
+				kind = eg_proc_combine(kind, add);
+			}
+		}
+		rk = 9;
+		if (cfg->nproc > 9) {
+			struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+			struct eg_apply_args aa;
+			int add;
+
+			if (r && !r->has_exe) {
+				__builtin_memset(&aa, 0, sizeof(aa));
+				aa.r = r;
+				aa.comm = comm;
+				aa.cg = cg;
+				aa.have_cg = have_cg ? 1 : 0;
+				add = eg_proc_applies(&aa);
+				kind = eg_proc_combine(kind, add);
+			}
+		}
+		rk = 10;
+		if (cfg->nproc > 10) {
+			struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+			struct eg_apply_args aa;
+			int add;
+
+			if (r && !r->has_exe) {
+				__builtin_memset(&aa, 0, sizeof(aa));
+				aa.r = r;
+				aa.comm = comm;
+				aa.cg = cg;
+				aa.have_cg = have_cg ? 1 : 0;
+				add = eg_proc_applies(&aa);
+				kind = eg_proc_combine(kind, add);
+			}
+		}
+		rk = 11;
+		if (cfg->nproc > 11) {
+			struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+			struct eg_apply_args aa;
+			int add;
+
+			if (r && !r->has_exe) {
+				__builtin_memset(&aa, 0, sizeof(aa));
+				aa.r = r;
+				aa.comm = comm;
+				aa.cg = cg;
+				aa.have_cg = have_cg ? 1 : 0;
+				add = eg_proc_applies(&aa);
+				kind = eg_proc_combine(kind, add);
+			}
+		}
+		rk = 12;
+		if (cfg->nproc > 12) {
+			struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+			struct eg_apply_args aa;
+			int add;
+
+			if (r && !r->has_exe) {
+				__builtin_memset(&aa, 0, sizeof(aa));
+				aa.r = r;
+				aa.comm = comm;
+				aa.cg = cg;
+				aa.have_cg = have_cg ? 1 : 0;
+				add = eg_proc_applies(&aa);
+				kind = eg_proc_combine(kind, add);
+			}
+		}
+		rk = 13;
+		if (cfg->nproc > 13) {
+			struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+			struct eg_apply_args aa;
+			int add;
+
+			if (r && !r->has_exe) {
+				__builtin_memset(&aa, 0, sizeof(aa));
+				aa.r = r;
+				aa.comm = comm;
+				aa.cg = cg;
+				aa.have_cg = have_cg ? 1 : 0;
+				add = eg_proc_applies(&aa);
+				kind = eg_proc_combine(kind, add);
+			}
+		}
+		rk = 14;
+		if (cfg->nproc > 14) {
+			struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+			struct eg_apply_args aa;
+			int add;
+
+			if (r && !r->has_exe) {
+				__builtin_memset(&aa, 0, sizeof(aa));
+				aa.r = r;
+				aa.comm = comm;
+				aa.cg = cg;
+				aa.have_cg = have_cg ? 1 : 0;
+				add = eg_proc_applies(&aa);
+				kind = eg_proc_combine(kind, add);
+			}
+		}
+		rk = 15;
+		if (cfg->nproc > 15) {
+			struct eg_proc_rule *r = bpf_map_lookup_elem(&proc_rules, &rk);
+			struct eg_apply_args aa;
+			int add;
+
+			if (r && !r->has_exe) {
+				__builtin_memset(&aa, 0, sizeof(aa));
+				aa.r = r;
+				aa.comm = comm;
+				aa.cg = cg;
+				aa.have_cg = have_cg ? 1 : 0;
+				add = eg_proc_applies(&aa);
+				kind = eg_proc_combine(kind, add);
+			}
+		}
+	}
+
+	if (nofreeze_out && kind == EG_PROC_NOFREEZE)
+		*nofreeze_out = 1;
+	return kind;
+}
+
+struct eg_note_args {
+	struct tgid_window *w;
+	const __u8 *sample;
+	__u64 ino;
+	__u32 dev;
+	__u32 n;
+	__u16 mbit;
+};
+
+__attribute__((noinline)) static void eg_note_magic(struct eg_note_args *a)
+{
+	struct eg_magic_key key = {};
+	struct eg_magic_val *v;
+	struct eg_magic_val nv = {};
+	struct eg_magic_decision d;
+	const struct eg_scope_cfg *cfg;
+	__u32 zero = 0;
+	__u16 high = EG_MAGIC_HIGH_MBIT;
+	__u8 prev = 0;
+	int have = 0;
+
+	if (!a || !a->w || !a->sample)
+		return;
+	cfg = bpf_map_lookup_elem(&scope_cfg, &zero);
+	if (cfg && cfg->magic_high_mbit)
+		high = cfg->magic_high_mbit;
+	key.ino = a->ino;
+	key.dev = a->dev;
+	v = bpf_map_lookup_elem(&magic_cache, &key);
+	if (v) {
+		prev = v->type;
+		have = 1;
+	}
+	eg_magic_decide(prev, have, a->sample, a->n, a->mbit, high, &d);
+	if (d.flip) {
+		a->w->magic_flips++;
+		a->w->magic_from = prev;
+		a->w->magic_to = d.now;
+		a->w->magic_ino = a->ino;
+	}
+	if (d.update) {
+		nv.type = d.new_type;
+		bpf_map_update_elem(&magic_cache, &key, &nv, BPF_ANY);
+	}
+}
+
 static __always_inline void emit_window(struct tgid_window *w)
 {
 	struct entropy_event *e;
@@ -153,8 +1230,10 @@ static __always_inline void emit_window(struct tgid_window *w)
 		return;
 
 	e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
-	if (!e)
+	if (!e) {
+		eg_note_drop();
 		return;
+	}
 
 	e->ktime_ns = w->start_ns;
 	e->window_ns = get_window_ns();
@@ -173,8 +1252,17 @@ static __always_inline void emit_window(struct tgid_window *w)
 	e->escalated = w->escalated;
 	e->_pad = 0;
 	e->samples = w->samples;
+	e->magic_ino = w->magic_ino;
+	e->magic_flips = w->magic_flips;
+	e->magic_from = w->magic_from;
+	e->magic_to = w->magic_to;
+	e->nofreeze = w->nofreeze;
+	e->_pad2 = 0;
 	bpf_for(i, 0, ENTROPY_COMM_LEN)
 		e->comm[i] = w->comm[i];
+	e->cgroup_id = w->cgroup_id;
+	e->uid_ns = 0;
+	e->in_userns = w->in_userns;
 
 	bpf_ringbuf_submit(e, 0);
 }
@@ -196,6 +1284,11 @@ static __always_inline void window_reset(struct tgid_window *w, __u64 now)
 	w->emitted_hot = 0;
 	w->escalate_windows_left = left;
 	w->escalated = left > 0;
+	w->nofreeze = 0;
+	w->magic_flips = 0;
+	w->magic_ino = 0;
+	w->magic_from = 0;
+	w->magic_to = 0;
 	w->gen++;
 	if (w->gen == 0)
 		w->gen = 1;
@@ -284,9 +1377,9 @@ static __always_inline void accumulate(struct tgid_window *w, __u32 pid,
 		bpf_get_current_comm(&w->comm, sizeof(w->comm));
 }
 
-SEC("fentry/vfs_write")
-int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
-	     unsigned long count, loff_t *pos)
+static __attribute__((always_inline)) int
+eg_write_account(struct file *file, const char *buf, unsigned long count,
+		 unsigned long sample_len, loff_t *pos)
 {
 	struct file___eg *f = (struct file___eg *)file;
 	struct inode___eg *inode;
@@ -304,13 +1397,14 @@ int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
 	__u32 write_len;
 	__u16 mbit = 0;
 	__u16 escalate_mbit;
+	__u32 dev = 0;
 	int new_inode;
 	int sampled;
 	umode_t mode;
+	const struct eg_scope_cfg *scope;
+	__u8 nofreeze = 0;
 
-	(void)pos;
-
-	if (!f || !buf || count == 0)
+	if (!f || count == 0)
 		return 0;
 
 	pid_tgid = bpf_get_current_pid_tgid();
@@ -318,11 +1412,10 @@ int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
 	skip = bpf_map_lookup_elem(&skip_tgid, &key);
 	if (skip && *skip != 0 && *skip == tgid)
 		return 0;
-	{
-		char comm[ENTROPY_COMM_LEN];
 
-		bpf_get_current_comm(&comm, sizeof(comm));
-		if (bpf_strncmp(comm, ENTROPY_COMM_LEN, "entropy-guard") == 0)
+	scope = get_scope_cfg();
+	if (scope && scope->nproc) {
+		if (eg_proc_decide(tgid, &nofreeze) == EG_PROC_IGNORE)
 			return 0;
 	}
 
@@ -335,12 +1428,30 @@ int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
 
 	write_len = count > 0xffffffffUL ? 0xffffffffU : (__u32)count;
 	ino = BPF_CORE_READ(inode, i_ino);
+	{
+		struct super_block___eg *sb = BPF_CORE_READ(inode, i_sb);
+
+		if (sb)
+			dev = BPF_CORE_READ(sb, s_dev);
+	}
+	if (scope && scope->ino_filter) {
+		struct eg_verdict_key vk = {};
+		struct eg_verdict *vv;
+
+		eg_fill_verdict_key(f, &vk);
+		vv = bpf_map_lookup_elem(&path_verdict, &vk);
+		/* Miss: not yet resolved (open raced the write). Fail open. */
+		if (vv && !vv->keep)
+			return 0;
+	}
 	now = bpf_ktime_get_ns();
 	wns = get_window_ns();
 
 	w = window_get(tgid, now);
 	if (!w)
 		return 0;
+	if (nofreeze)
+		w->nofreeze = 1;
 
 	if (w->writes && now > w->start_ns && now - w->start_ns >= wns) {
 		emit_window(w);
@@ -355,21 +1466,52 @@ int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
 
 	if (sampled) {
 		s = bpf_map_lookup_elem(&scratch_map, &key);
-		n = count > ENTROPY_SAMPLE_SIZE ? ENTROPY_SAMPLE_SIZE :
-						  (__u32)count;
-		if (!s || n == 0 || n > ENTROPY_SAMPLE_SIZE) {
+		n = sample_len > ENTROPY_SAMPLE_SIZE ? ENTROPY_SAMPLE_SIZE :
+							    (__u32)sample_len;
+		if (!s || !buf || n == 0 || n > ENTROPY_SAMPLE_SIZE) {
 			sampled = 0;
 		} else {
 			shannon_hist_clear(s->count);
 			if (bpf_probe_read_user(s->sample, n, buf))
 				sampled = 0;
 			else {
+				__s64 off = -1;
+
 				shannon_hist_add(s->count, s->sample, n);
 				mbit = shannon_mbit(s->count, n);
+				/* Header only, and only bytes this sample already copied. */
+				if (pos && n >= EG_MAGIC_MIN_LEN &&
+				    bpf_probe_read_kernel(&off, sizeof(off), pos) == 0 &&
+				    off == 0) {
+					struct eg_note_args ma = {};
+
+					ma.w = w;
+					ma.sample = s->sample;
+					ma.ino = ino;
+					ma.dev = dev;
+					ma.n = n;
+					ma.mbit = mbit;
+					eg_note_magic(&ma);
+				}
 			}
 		}
 	}
 
+	w->cgroup_id = bpf_get_current_cgroup_id();
+	w->in_userns = eg_in_userns();
+	{
+		struct eg_ino_key ck = {};
+		__u8 *ckind;
+
+		ck.ino = ino;
+		ck.dev = dev;
+		ckind = bpf_map_lookup_elem(&ino_rules, &ck);
+		if (ckind && *ckind == EG_PATH_CANARY) {
+			__u32 tw = tgid;
+
+			bpf_map_update_elem(&canary_writer, &ck, &tw, BPF_ANY);
+		}
+	}
 	accumulate(w, (__u32)pid_tgid, (__u32)bpf_get_current_uid_gid(),
 		   write_len, sampled, mbit);
 
@@ -387,6 +1529,84 @@ int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
 	return 0;
 }
 
+SEC("fentry/vfs_write")
+int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
+	     unsigned long count, loff_t *pos)
+{
+	__u32 key = 0;
+	__u64 id = bpf_get_current_pid_tgid();
+
+	bpf_map_update_elem(&vfs_write_owner, &key, &id, BPF_ANY);
+	return eg_write_account(file, buf, count, count, pos);
+}
+
+SEC("fexit/vfs_write")
+int BPF_PROG(entropy_vfs_write_exit, struct file *file, const char *buf,
+	     unsigned long count, loff_t *pos, long ret)
+{
+	__u32 key = 0;
+	__u64 zero = 0;
+
+	(void)file;
+	(void)buf;
+	(void)count;
+	(void)pos;
+	(void)ret;
+	bpf_map_update_elem(&vfs_write_owner, &key, &zero, BPF_ANY);
+	return 0;
+}
+
+SEC("fentry/vfs_iter_write")
+int BPF_PROG(entropy_vfs_iter_write, struct file *file, struct iov_iter *iter,
+	     loff_t *ppos, int flags)
+{
+	struct iov_iter___eg *it = (struct iov_iter___eg *)iter;
+	__u32 key = 0;
+	__u64 *owner;
+	__u64 id = bpf_get_current_pid_tgid();
+	__u8 typ;
+	__u64 count, off, iov_len = 0;
+	void *base = NULL;
+	unsigned long total, sample_len = 0;
+	__u64 avail = 0;
+
+	(void)flags;
+	owner = bpf_map_lookup_elem(&vfs_write_owner, &key);
+	if (owner && *owner == id)
+		return 0;
+	if (!it)
+		return 0;
+	typ = BPF_CORE_READ(it, iter_type);
+	count = BPF_CORE_READ(it, count);
+	off = BPF_CORE_READ(it, iov_offset);
+	if (!count)
+		return 0;
+	if (typ == bpf_core_enum_value(enum iter_type, ITER_IOVEC)) {
+		struct iovec___eg *iov = BPF_CORE_READ(it, __iov);
+
+		if (iov) {
+			base = BPF_CORE_READ(iov, iov_base);
+			iov_len = BPF_CORE_READ(iov, iov_len);
+			if (base && off < iov_len) {
+				base = (char *)base + off;
+				avail = iov_len - off;
+			} else
+				base = NULL;
+		}
+	} else if (typ == bpf_core_enum_value(enum iter_type, ITER_UBUF)) {
+		base = BPF_CORE_READ(it, ubuf);
+		if (base) {
+			base = (char *)base + off;
+			avail = count;
+		}
+	}
+	total = count > 0xffffffffULL ? 0xffffffffUL : (unsigned long)count;
+	if (base && avail)
+		sample_len = avail > 0xffffffffULL ? 0xffffffffUL :
+						     (unsigned long)avail;
+	return eg_write_account(file, base, total, sample_len, ppos);
+}
+
 /* Flush the last window when the thread-group leader exits so short-lived
  * writers (dd, tests) do not wait for the timer. */
 SEC("tp_btf/sched_process_exit")
@@ -401,9 +1621,25 @@ int BPF_PROG(entropy_task_exit, void *p)
 	if (pid != tgid)
 		return 0;
 	w = bpf_map_lookup_elem(&windows, &tgid);
-	if (!w)
-		return 0;
-	emit_window(w);
-	bpf_map_delete_elem(&windows, &tgid);
+	if (w) {
+		emit_window(w);
+		bpf_map_delete_elem(&windows, &tgid);
+	}
+	/* Userspace clears score and deny state. writes==0 and _pad2==1. */
+	{
+		struct entropy_event *e;
+
+		e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+		if (!e) {
+			eg_note_drop();
+			return 0;
+		}
+		__builtin_memset(e, 0, sizeof(*e));
+		e->ktime_ns = bpf_ktime_get_ns();
+		e->tgid = tgid;
+		e->pid = pid;
+		e->_pad2 = 1;
+		bpf_ringbuf_submit(e, 0);
+	}
 	return 0;
 }

@@ -1,0 +1,116 @@
+/* SPDX-License-Identifier: Dual BSD/GPL */
+
+#include <string.h>
+
+#include "telemetry.h"
+#include "check.h"
+
+static struct entropy_event window_of(__u32 tgid, __u64 kt, __u16 max_mbit,
+				      __u32 flips)
+{
+	struct entropy_event e;
+
+	memset(&e, 0, sizeof(e));
+	e.tgid = tgid;
+	e.ktime_ns = kt;
+	e.bytes = 4096;
+	e.writes = 2;
+	e.entropy_max_mbit = max_mbit;
+	e.entropy_mean_mbit = max_mbit > 100 ? max_mbit - 100 : 0;
+	e.magic_flips = flips;
+	e.magic_from = EG_MAGIC_PDF;
+	e.magic_to = EG_MAGIC_UNKNOWN;
+	e.magic_ino = 42;
+	memcpy(e.comm, "dd", 3);
+	return e;
+}
+
+static void test_series_and_counters(void)
+{
+	struct telemetry t;
+	struct entropy_event a, b, again, cold;
+	char status[4096];
+	char metrics[8192];
+	char *hot;
+	char *cold_at;
+
+	telemetry_init(&t);
+	a = window_of(9, 1000, 7984, 1);
+	b = window_of(9, 2000, 1100, 0);
+	again = window_of(9, 2000, 1200, 0); /* same window re-emitted */
+	cold = window_of(3, 1500, 100, 0);
+
+	telemetry_on_window(&t, &a);
+	telemetry_on_window(&t, &b);
+	telemetry_on_window(&t, &again);
+	telemetry_on_window(&t, &cold);
+	telemetry_on_warn(&t, 9);
+	telemetry_on_action(&t, 9);
+	telemetry_on_canary(&t);
+	telemetry_on_freeze(&t, 0);
+	telemetry_on_freeze(&t, 1);
+
+	CHECK_EQ_U(t.windows, 3); /* two for tgid 9, one for 3; re-emit merged */
+	CHECK_EQ_U(t.magic_flips, 1);
+	CHECK_EQ_U(t.warns, 1);
+	CHECK_EQ_U(t.actions, 1);
+	CHECK_EQ_U(t.canary_trips, 1);
+	CHECK_EQ_U(t.freezes_dry_run, 1);
+	CHECK_EQ_U(t.freezes_real, 1);
+	t.ringbuf_drops = 4;
+	t.ringbuf_lag_bytes = 128;
+
+	telemetry_render_status(&t, status, sizeof(status));
+	telemetry_render_metrics(&t, metrics, sizeof(metrics));
+
+	CHECK(strstr(status, "series idx=0 tgid=9") != NULL, "older sample kept");
+	CHECK(strstr(status, "series idx=1 tgid=9") != NULL, "newer sample kept");
+	CHECK(strstr(status, "entropy_max=7.984") != NULL, "first entropy in series");
+	CHECK(strstr(status, "entropy_max=1.200") != NULL, "updated second point");
+	CHECK(strstr(status, "magic_example") != NULL, "last magic example");
+	hot = strstr(status, "hot tgid=9");
+	cold_at = strstr(status, "hot tgid=3");
+	CHECK(hot && cold_at && hot < cold_at, "hot tgid listed before cold");
+
+	CHECK(strstr(metrics, "entropy_guard_windows_total 3") != NULL, "windows counter");
+	CHECK(strstr(metrics, "entropy_guard_magic_flips_total 1") != NULL, "flips");
+	CHECK(strstr(metrics, "entropy_guard_freezes_dry_run_total 1") != NULL, "dry-run");
+	CHECK(strstr(metrics, "entropy_guard_freezes_real_total 1") != NULL, "real freeze");
+	CHECK(strstr(metrics, "entropy_guard_ringbuf_drops_total 4") != NULL, "drops");
+	CHECK(strstr(metrics, "entropy_guard_ringbuf_lag_bytes 128") != NULL, "lag");
+	CHECK(strstr(metrics,
+		     "entropy_guard_tgid_series_entropy_max_mbit{tgid=\"9\",comm=\"dd\",idx=\"0\"} 7984") !=
+		      NULL,
+	      "series gauge 0");
+	CHECK(strstr(metrics,
+		     "entropy_guard_tgid_series_entropy_max_mbit{tgid=\"9\",comm=\"dd\",idx=\"1\"} 1200") !=
+		      NULL,
+	      "series gauge 1");
+}
+
+static void test_series_cap(void)
+{
+	struct telemetry t;
+	struct telem_proc *p;
+	unsigned i;
+
+	telemetry_init(&t);
+	for (i = 0; i < TELEM_SERIES + 2; i++) {
+		struct entropy_event e = window_of(1, 1000 + i, (__u16)(1000 + i), 0);
+
+		telemetry_on_window(&t, &e);
+	}
+	p = telem_get(&t, 1);
+	CHECK(p != NULL, "proc");
+	CHECK_EQ_U(p->nseries, TELEM_SERIES);
+	CHECK_EQ_U(telem_series_at(p, 0)->ktime_ns, 1002); /* oldest kept */
+	CHECK_EQ_U(telem_series_at(p, TELEM_SERIES - 1)->ktime_ns,
+		   1000 + TELEM_SERIES + 1);
+}
+
+int main(void)
+{
+	test_series_and_counters();
+	test_series_cap();
+	return check_finish("test_telemetry");
+}

@@ -68,15 +68,21 @@ int main(void)
 	}
 
 	prog = bpf_object__find_program_by_name(obj, "entropy_vfs_write");
-	if (!prog) {
-		fprintf(stderr, "FAIL: program entropy_vfs_write missing\n");
+	if (!prog ||
+	    !bpf_object__find_program_by_name(obj, "eg_file_permission") ||
+	    !bpf_object__find_program_by_name(obj, "entropy_vfs_iter_write")) {
+		fprintf(stderr, "FAIL: expected BPF programs missing\n");
 		bpf_object__close(obj);
 		return 1;
 	}
 	if (!bpf_object__find_map_by_name(obj, "events") ||
 	    !bpf_object__find_map_by_name(obj, "skip_tgid") ||
 	    !bpf_object__find_map_by_name(obj, "scratch_map") ||
-	    !bpf_object__find_map_by_name(obj, "sample_cfg")) {
+	    !bpf_object__find_map_by_name(obj, "sample_cfg") ||
+	    !bpf_object__find_map_by_name(obj, "scope_cfg") ||
+	    !bpf_object__find_map_by_name(obj, "magic_cache") ||
+	    !bpf_object__find_map_by_name(obj, "ino_rules") ||
+	    !bpf_object__find_map_by_name(obj, "canary_writer")) {
 		fprintf(stderr, "FAIL: expected maps missing\n");
 		bpf_object__close(obj);
 		return 1;

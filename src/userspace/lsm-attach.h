@@ -18,6 +18,8 @@ struct ring_buffer;
 
 #define LSM_MAX_LINKS 8
 
+typedef void (*lsm_event_fn)(void *user, const struct lsm_event *e);
+
 struct lsm_opts {
 	__u32 skip_tgid;
 	bool enable;	 /* false = --no-lsm */
@@ -26,6 +28,8 @@ struct lsm_opts {
 	bool log_every;	 /* --lsm-every */
 	bool text_out;
 	FILE *jsonl_fp;
+	lsm_event_fn on_event; /* optional userspace scoring hook */
+	void *on_event_user;
 };
 
 struct lsm_state {
@@ -36,10 +40,23 @@ struct lsm_state {
 	bool text_out;
 	FILE *jsonl_fp;
 	int attached; /* 1 if at least one LSM hook attached */
+	int cfg_fd;
+	int deny_fd;
+	int drops_fd;
+	__u32 skip_tgid;
+	lsm_event_fn on_event;
+	void *on_event_user;
 };
 
 int lsm_setup(struct lsm_state *st, const struct lsm_opts *opts);
 int lsm_poll(struct lsm_state *st, int timeout_ms);
 void lsm_teardown(struct lsm_state *st);
+/* Insert tgid into deny_tgids. expiry_ns 0 stays until lsm_deny_del.
+ * Also sets lsm_cfg.deny. tgid 0 and the daemon tgid are refused.
+ */
+int lsm_deny_add(struct lsm_state *st, __u32 tgid, __u64 expiry_ns);
+int lsm_deny_del(struct lsm_state *st, __u32 tgid);
+/* Cumulative ringbuf reserves that failed. */
+int lsm_drops_read(struct lsm_state *st, __u64 *out);
 
 #endif /* ENTROPY_GUARD_LSM_ATTACH_H */
