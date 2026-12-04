@@ -59,6 +59,9 @@ void freeze_arm(struct freeze_opts *opts);
 /* /proc/<tgid>/stat field 22 (starttime ticks). 0 if unreadable. */
 __u64 freeze_start_ticks(__u32 tgid);
 
+/* /proc/<tgid>/stat fields 4 (ppid) and 5 (pgrp). 0 on failure. */
+int freeze_ppid_pgrp(__u32 tgid, __u32 *ppid, __u32 *pgrp);
+
 /* 1 if comm is sshd, systemd*, or a display server. */
 int freeze_comm_protected(const char *comm);
 
