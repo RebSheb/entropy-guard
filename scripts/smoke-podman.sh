@@ -70,13 +70,12 @@ run_one() {
 	$priv podman volume rm -f "$vol" >/dev/null
 }
 
-# Unscoped daemon: canaries, a host-path watch, and an allow-cgroup ignore.
-# Dry-run is the default (no --freeze).
+# Unscoped daemon: canaries and a host-path watch. Dry-run (no --freeze).
+# system.slice is not ignored: that inode would hide a rootful engine.
 "$BIN" --no-metrics --quiet \
 	--jsonl "$LOG" \
 	--canary-dir "$CANARY" \
 	--watch "$WATCH" \
-	--allow-cgroup /system.slice:ignore \
 	>/dev/null 2>"$WORKDIR/daemon.err" &
 PID=$!
 sleep 1
@@ -95,4 +94,8 @@ fi
 kill "$PID" 2>/dev/null || true
 wait "$PID" 2>/dev/null || true
 PID=""
+if ! grep -E '"container_id":"[0-9a-f]{12}' "$LOG" >/dev/null 2>&1; then
+	echo "smoke-podman: nginx/postgres writes had no container_id" >&2
+	exit 1
+fi
 echo "smoke-podman: dry-run finished (log $LOG)"

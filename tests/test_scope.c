@@ -167,10 +167,32 @@ static void test_deep_and_inode(void)
 	CHECK(!scope_ino_keep(&s, miss, 2, 1), "finished walk with watches drops a miss");
 	CHECK(nwatch == 1, "one inode watch");
 	CHECK(scope_ino_keep(&s, NULL, 0, 1), "empty ancestor list fails open");
+	CHECK(scope_ino_keep(&s, miss, 2, 0),
+	      "a mount root that is not the host root fails open");
+
+	scope_set_init(&s);
+	CHECK_EQ_U(scope_add_ino(&s, EG_PATH_IGNORE, 1, 2), 0);
+	CHECK_EQ_U(scope_add_ino(&s, EG_PATH_WATCH, 1, 3), 0);
+	memset(miss, 0, sizeof(miss));
+	miss[0].dev = 1;
+	miss[0].ino = 10;
+	miss[1].dev = 1;
+	miss[1].ino = 2;
+	CHECK(!scope_ino_keep(&s, miss, 2, 1), "rename out of an ignore dir stays ignored");
+	miss[1].ino = 3;
+	CHECK(scope_ino_keep(&s, miss, 2, 1), "rename into a watch dir is kept");
 
 	CHECK_EQ_U(eg_overlay_upper_for(mi, "/var/lib/pg/base/1", upper, sizeof(upper)),
 		   0);
 	CHECK(strcmp(upper, "/h/upper dir/base/1") == 0, "overlay upper plus relative path");
+	{
+		const char *tab =
+			"21 12 0:33 / /var/lib/pg rw - overlay overlay rw,upperdir=/h/a\\011b\\054c\n";
+
+		CHECK_EQ_U(eg_overlay_upper_for(tab, "/var/lib/pg", upper, sizeof(upper)),
+			   0);
+		CHECK(strcmp(upper, "/h/a\tb,c") == 0, "upperdir unescapes tab and comma");
+	}
 }
 
 int main(void)

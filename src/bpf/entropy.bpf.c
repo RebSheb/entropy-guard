@@ -282,10 +282,12 @@ struct {
 	__type(value, struct eg_walk_scratch);
 } walk_scratch SEC(".maps");
 
+/* parent_* changes on rename, so a cached keep/drop is not reused after a move. */
 struct eg_verdict_key {
 	__u64 ino;
+	__u64 parent_ino;
 	__u32 dev;
-	__u32 _pad;
+	__u32 parent_dev;
 };
 
 struct eg_verdict {
@@ -458,7 +460,9 @@ struct eg_step {
 	int canary;
 	int ignored;
 	int watched;
-	__u8 reached_root;
+	__u64 stop_ino;
+	__u32 stop_dev;
+	__u8 stopped; /* d_parent == dentry: superblock or mount root */
 	__u8 file_canary;
 };
 
@@ -499,7 +503,9 @@ static long eg_anc_step(__u32 idx, void *ctx)
 	}
 	parent = BPF_CORE_READ(cur, d_parent);
 	if (!parent || parent == cur) {
-		s->reached_root = 1;
+		s->stopped = 1;
+		s->stop_ino = key.ino;
+		s->stop_dev = key.dev;
 		s->cur = NULL;
 		return 1;
 	}
@@ -507,8 +513,36 @@ static long eg_anc_step(__u32 idx, void *ctx)
 	return 0;
 }
 
+static __always_inline void eg_fill_verdict_key(struct file___eg *f,
+						struct eg_verdict_key *vk)
+{
+	struct dentry___eg *dent, *par;
+	struct inode___eg *inode, *pi;
+	struct super_block___eg *sb;
+
+	if (!f || !vk)
+		return;
+	inode = BPF_CORE_READ(f, f_inode);
+	if (inode) {
+		vk->ino = BPF_CORE_READ(inode, i_ino);
+		sb = BPF_CORE_READ(inode, i_sb);
+		if (sb)
+			vk->dev = (__u32)BPF_CORE_READ(sb, s_dev);
+	}
+	dent = BPF_CORE_READ(f, f_path.dentry);
+	par = dent ? BPF_CORE_READ(dent, d_parent) : NULL;
+	pi = par ? BPF_CORE_READ(par, d_inode) : NULL;
+	if (!pi)
+		return;
+	vk->parent_ino = BPF_CORE_READ(pi, i_ino);
+	sb = BPF_CORE_READ(pi, i_sb);
+	if (sb)
+		vk->parent_dev = (__u32)BPF_CORE_READ(sb, s_dev);
+}
+
 /* Host dev+inode scope. bpf_d_path is writer-root-relative and is not used.
- * A miss, or a walk that does not finish, fails open (keep).
+ * A miss, or a walk that does not reach the host `/` inode, fails open.
+ * The cache key includes the parent inode, so a rename is walked again.
  */
 SEC("fentry/security_file_permission")
 int BPF_PROG(eg_file_permission, struct file *file, int mask)
@@ -516,10 +550,10 @@ int BPF_PROG(eg_file_permission, struct file *file, int mask)
 	const struct eg_scope_cfg *scope;
 	struct file___eg *f = (struct file___eg *)file;
 	struct inode___eg *inode;
-	struct super_block___eg *sb;
 	struct eg_verdict_key vk = {};
 	struct eg_verdict vv = {};
 	struct eg_step step = {};
+	int real_root;
 	umode_t mode;
 
 	scope = get_scope_cfg();
@@ -533,10 +567,7 @@ int BPF_PROG(eg_file_permission, struct file *file, int mask)
 	mode = BPF_CORE_READ(inode, i_mode);
 	if ((mode & S_IFMT) != S_IFREG)
 		return 0;
-	vk.ino = BPF_CORE_READ(inode, i_ino);
-	sb = BPF_CORE_READ(inode, i_sb);
-	if (sb)
-		vk.dev = BPF_CORE_READ(sb, s_dev);
+	eg_fill_verdict_key(f, &vk);
 	if (bpf_map_lookup_elem(&path_verdict, &vk))
 		return 0;
 
@@ -550,7 +581,10 @@ int BPF_PROG(eg_file_permission, struct file *file, int mask)
 		ck.dev = step.dev0;
 		bpf_map_update_elem(&canary_writer, &ck, &tgid, BPF_ANY);
 	}
-	if (!step.reached_root && !step.canary && !step.ignored && !step.watched) {
+	real_root = step.stopped && scope->host_root_ino &&
+		    step.stop_ino == scope->host_root_ino &&
+		    step.stop_dev == scope->host_root_dev;
+	if (!real_root && !step.canary && !step.ignored && !step.watched) {
 		vv.keep = 1;
 		vv.capped = 1;
 	} else {
@@ -1345,7 +1379,7 @@ static __always_inline void accumulate(struct tgid_window *w, __u32 pid,
 
 static __attribute__((always_inline)) int
 eg_write_account(struct file *file, const char *buf, unsigned long count,
-		 loff_t *pos)
+		 unsigned long sample_len, loff_t *pos)
 {
 	struct file___eg *f = (struct file___eg *)file;
 	struct inode___eg *inode;
@@ -1404,8 +1438,7 @@ eg_write_account(struct file *file, const char *buf, unsigned long count,
 		struct eg_verdict_key vk = {};
 		struct eg_verdict *vv;
 
-		vk.ino = ino;
-		vk.dev = dev;
+		eg_fill_verdict_key(f, &vk);
 		vv = bpf_map_lookup_elem(&path_verdict, &vk);
 		/* Miss: not yet resolved (open raced the write). Fail open. */
 		if (vv && !vv->keep)
@@ -1433,8 +1466,8 @@ eg_write_account(struct file *file, const char *buf, unsigned long count,
 
 	if (sampled) {
 		s = bpf_map_lookup_elem(&scratch_map, &key);
-		n = count > ENTROPY_SAMPLE_SIZE ? ENTROPY_SAMPLE_SIZE :
-						  (__u32)count;
+		n = sample_len > ENTROPY_SAMPLE_SIZE ? ENTROPY_SAMPLE_SIZE :
+							    (__u32)sample_len;
 		if (!s || !buf || n == 0 || n > ENTROPY_SAMPLE_SIZE) {
 			sampled = 0;
 		} else {
@@ -1504,7 +1537,7 @@ int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
 	__u64 id = bpf_get_current_pid_tgid();
 
 	bpf_map_update_elem(&vfs_write_owner, &key, &id, BPF_ANY);
-	return eg_write_account(file, buf, count, pos);
+	return eg_write_account(file, buf, count, count, pos);
 }
 
 SEC("fexit/vfs_write")
@@ -1534,7 +1567,8 @@ int BPF_PROG(entropy_vfs_iter_write, struct file *file, struct iov_iter *iter,
 	__u8 typ;
 	__u64 count, off, iov_len = 0;
 	void *base = NULL;
-	unsigned long total;
+	unsigned long total, sample_len = 0;
+	__u64 avail = 0;
 
 	(void)flags;
 	owner = bpf_map_lookup_elem(&vfs_write_owner, &key);
@@ -1553,18 +1587,24 @@ int BPF_PROG(entropy_vfs_iter_write, struct file *file, struct iov_iter *iter,
 		if (iov) {
 			base = BPF_CORE_READ(iov, iov_base);
 			iov_len = BPF_CORE_READ(iov, iov_len);
-			if (base && off < iov_len)
+			if (base && off < iov_len) {
 				base = (char *)base + off;
-			else
+				avail = iov_len - off;
+			} else
 				base = NULL;
 		}
 	} else if (typ == bpf_core_enum_value(enum iter_type, ITER_UBUF)) {
 		base = BPF_CORE_READ(it, ubuf);
-		if (base)
+		if (base) {
 			base = (char *)base + off;
+			avail = count;
+		}
 	}
 	total = count > 0xffffffffULL ? 0xffffffffUL : (unsigned long)count;
-	return eg_write_account(file, base, total, ppos);
+	if (base && avail)
+		sample_len = avail > 0xffffffffULL ? 0xffffffffUL :
+						     (unsigned long)avail;
+	return eg_write_account(file, base, total, sample_len, ppos);
 }
 
 /* Flush the last window when the thread-group leader exits so short-lived

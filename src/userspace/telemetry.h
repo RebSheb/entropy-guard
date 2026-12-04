@@ -156,7 +156,7 @@ static inline void telem_note_magic(struct telemetry *t, const struct entropy_ev
 	t->magic_i = (__u8)((t->magic_i + 1) % TELEM_MAGIC_EX);
 }
 
-/* First eight distinct containers. Later ones are counted only if already present. */
+/* Eight container label slots. A new id replaces the slot with the fewest windows. */
 static inline void telemetry_note_container(struct telemetry *t, const char *id,
 					   const char *name, const char *image)
 {
@@ -176,8 +176,13 @@ static inline void telemetry_note_container(struct telemetry *t, const char *id,
 			return;
 		}
 	}
-	if (free_i == TELEM_CTRS)
-		return;
+	if (free_i == TELEM_CTRS) {
+		free_i = 0;
+		for (i = 1; i < TELEM_CTRS; i++) {
+			if (t->ctrs[i].windows < t->ctrs[free_i].windows)
+				free_i = i;
+		}
+	}
 	memset(&t->ctrs[free_i], 0, sizeof(t->ctrs[free_i]));
 	t->ctrs[free_i].in_use = 1;
 	t->ctrs[free_i].windows = 1;

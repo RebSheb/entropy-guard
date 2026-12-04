@@ -179,11 +179,39 @@ static inline int scope_ino_keep(const struct scope_set *s, const struct eg_ino_
 			   reached_root);
 }
 
+/* Mountinfo octal escapes (\040 space, \011 tab, \012 nl, \054 comma, \134 \\). */
+static inline int eg_unescape_octal(const char *in, const char *end, char *out,
+				   size_t out_sz)
+{
+	size_t o = 0;
+
+	if (!out || out_sz == 0)
+		return -1;
+	out[0] = '\0';
+	if (!in)
+		return -1;
+	if (!end)
+		end = in + strlen(in);
+	while (in < end && o + 1 < out_sz) {
+		if (*in == '\\' && in + 3 < end &&
+		    in[1] >= '0' && in[1] <= '7' &&
+		    in[2] >= '0' && in[2] <= '7' &&
+		    in[3] >= '0' && in[3] <= '7') {
+			out[o++] = (char)(((in[1] - '0') << 6) | ((in[2] - '0') << 3) |
+					  (in[3] - '0'));
+			in += 4;
+			continue;
+		}
+		out[o++] = *in++;
+	}
+	out[o] = '\0';
+	return o ? 0 : -1;
+}
+
 /* Copy upperdir= from a mount option string. Returns 0 when present. */
 static inline int eg_overlay_upperdir(const char *opts, char *out, size_t out_sz)
 {
 	const char *p, *end;
-	size_t o = 0;
 
 	if (!out || out_sz == 0)
 		return -1;
@@ -195,18 +223,19 @@ static inline int eg_overlay_upperdir(const char *opts, char *out, size_t out_sz
 		return -1;
 	p += 9;
 	end = p;
-	while (*end && *end != ',')
-		end++;
-	while (p < end && o + 1 < out_sz) {
-		if (*p == '\\' && p + 3 < end && p[1] == '0' && p[2] == '4' && p[3] == '0') {
-			out[o++] = ' ';
-			p += 4;
+	while (*end) {
+		if (*end == '\\' && end[1] && end[2] && end[3] &&
+		    end[1] >= '0' && end[1] <= '7' &&
+		    end[2] >= '0' && end[2] <= '7' &&
+		    end[3] >= '0' && end[3] <= '7') {
+			end += 4;
 			continue;
 		}
-		out[o++] = *p++;
+		if (*end == ',')
+			break;
+		end++;
 	}
-	out[o] = '\0';
-	return o ? 0 : -1;
+	return eg_unescape_octal(p, end, out, out_sz);
 }
 
 /*
@@ -324,53 +353,154 @@ static inline int scope_rule_path(const struct eg_path_rule *r, char *out, size_
 	return o ? 0 : -EINVAL;
 }
 
-/* Stat each string rule and each deep path. Overlay mounts also record upperdir. */
+static inline int eg_dir_prefix(const char *rule, const char *path)
+{
+	size_t n;
+
+	if (!rule || !path || rule[0] != '/')
+		return 0;
+	if (strcmp(rule, "/") == 0)
+		return 1;
+	n = strlen(rule);
+	if (strncmp(path, rule, n) != 0)
+		return 0;
+	return path[n] == '\0' || path[n] == '/';
+}
+
+static inline int scope_bind_one(struct scope_set *s, __u8 kind, const char *path,
+				const char *mountinfo)
+{
+	char upper[EG_DEEP_PATH_LEN];
+	__u32 dev = 0;
+	__u64 ino = 0;
+	int added = 0;
+
+	if (scope_stat_ino(path, &dev, &ino) == 0) {
+		if (scope_add_ino(s, kind, dev, ino) == 0)
+			added++;
+	} else {
+		fprintf(stderr, "scope: %s did not stat; that rule fails open\n", path);
+	}
+	if (mountinfo &&
+	    eg_overlay_upper_for(mountinfo, path, upper, sizeof(upper)) == 0 &&
+	    scope_stat_ino(upper, &dev, &ino) == 0 &&
+	    scope_add_ino(s, kind, dev, ino) == 0)
+		added++;
+	return added;
+}
+
+/* Stat each rule. Also record overlay upperdir and the inode of every
+ * mountpoint that sits under a rule, so a walk that stops at that mount
+ * still matches. Host `/` is recorded separately and is not a watch.
+ */
 static inline int scope_bind_inos(struct scope_set *s)
 {
-	char text[16384];
 	FILE *fp;
-	size_t nread = 0;
+	char line[1024];
+	char *text = NULL;
+	size_t text_len = 0, text_cap = 0;
 	__u32 i;
 	int added = 0;
+	__u32 dev = 0;
+	__u64 ino = 0;
 
 	if (!s)
 		return -EINVAL;
+	if (scope_stat_ino("/", &dev, &ino) == 0) {
+		s->cfg.host_root_dev = dev;
+		s->cfg.host_root_ino = ino;
+	}
 	fp = fopen("/proc/self/mountinfo", "re");
 	if (fp) {
-		nread = fread(text, 1, sizeof(text) - 1, fp);
+		while (fgets(line, sizeof(line), fp)) {
+			size_t n = strlen(line);
+			char *grown;
+
+			if (text_len + n + 1 > text_cap) {
+				size_t cap = text_cap ? text_cap * 2 : 8192;
+
+				while (cap < text_len + n + 1)
+					cap *= 2;
+				grown = realloc(text, cap);
+				if (!grown)
+					break;
+				text = grown;
+				text_cap = cap;
+			}
+			memcpy(text + text_len, line, n);
+			text_len += n;
+			text[text_len] = '\0';
+		}
 		fclose(fp);
 	}
-	text[nread] = '\0';
 	for (i = 0; i < s->cfg.npath && i < EG_SCOPE_RULES; i++) {
 		char path[EG_DEEP_PATH_LEN];
-		char upper[EG_DEEP_PATH_LEN];
-		__u32 dev = 0;
-		__u64 ino = 0;
 
 		if (scope_rule_path(&s->paths[i], path, sizeof(path)) != 0)
 			continue;
-		if (scope_stat_ino(path, &dev, &ino) == 0 &&
-		    scope_add_ino(s, s->paths[i].kind, dev, ino) == 0)
-			added++;
-		if (nread && eg_overlay_upper_for(text, path, upper, sizeof(upper)) == 0 &&
-		    scope_stat_ino(upper, &dev, &ino) == 0 &&
-		    scope_add_ino(s, s->paths[i].kind, dev, ino) == 0)
-			added++;
+		added += scope_bind_one(s, s->paths[i].kind, path, text);
 	}
-	for (i = 0; i < s->ndeep; i++) {
-		char upper[EG_DEEP_PATH_LEN];
-		__u32 dev = 0;
-		__u64 ino = 0;
+	for (i = 0; i < s->ndeep; i++)
+		added += scope_bind_one(s, s->deep_kind[i], s->deep_path[i], text);
+	if (text) {
+		const char *linep = text;
 
-		if (scope_stat_ino(s->deep_path[i], &dev, &ino) == 0 &&
-		    scope_add_ino(s, s->deep_kind[i], dev, ino) == 0)
-			added++;
-		if (nread &&
-		    eg_overlay_upper_for(text, s->deep_path[i], upper, sizeof(upper)) == 0 &&
-		    scope_stat_ino(upper, &dev, &ino) == 0 &&
-		    scope_add_ino(s, s->deep_kind[i], dev, ino) == 0)
-			added++;
+		while (*linep) {
+			const char *nl = strchr(linep, '\n');
+			char row[1024];
+			size_t len = nl ? (size_t)(nl - linep) : strlen(linep);
+			char *save = NULL;
+			char *tok, *mnt = NULL;
+			int field = 0;
+			char mnt_path[EG_DEEP_PATH_LEN];
+			size_t best = 0;
+			__u8 best_kind = 0;
+
+			if (len >= sizeof(row))
+				len = sizeof(row) - 1;
+			memcpy(row, linep, len);
+			row[len] = '\0';
+			linep = nl ? nl + 1 : linep + len;
+			for (tok = strtok_r(row, " ", &save); tok;
+			     tok = strtok_r(NULL, " ", &save)) {
+				if (strcmp(tok, "-") == 0)
+					break;
+				field++;
+				if (field == 5)
+					mnt = tok;
+			}
+			if (!mnt || eg_unescape_octal(mnt, NULL, mnt_path, sizeof(mnt_path)) != 0)
+				continue;
+			if (strcmp(mnt_path, "/") == 0)
+				continue;
+			for (i = 0; i < s->cfg.npath && i < EG_SCOPE_RULES; i++) {
+				char path[EG_DEEP_PATH_LEN];
+
+				if (scope_rule_path(&s->paths[i], path, sizeof(path)) != 0)
+					continue;
+				if (!eg_dir_prefix(path, mnt_path))
+					continue;
+				if (strlen(path) >= best) {
+					best = strlen(path);
+					best_kind = s->paths[i].kind;
+				}
+			}
+			for (i = 0; i < s->ndeep; i++) {
+				if (!eg_dir_prefix(s->deep_path[i], mnt_path))
+					continue;
+				if (strlen(s->deep_path[i]) >= best) {
+					best = strlen(s->deep_path[i]);
+					best_kind = s->deep_kind[i];
+				}
+			}
+			if (!best)
+				continue;
+			if (scope_stat_ino(mnt_path, &dev, &ino) == 0 &&
+			    scope_add_ino(s, best_kind, dev, ino) == 0)
+				added++;
+		}
 	}
+	free(text);
 	return added;
 }
 

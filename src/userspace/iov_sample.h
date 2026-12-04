@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: Dual BSD/GPL
  *
- * First-segment sample of a vectored write. The probe copies the same
- * prefix from the first iovec of an iov_iter (pwritev2 / writev) and
- * counts the full iter length toward the window.
+ * First-segment sample of a vectored write. The probe copies at most the
+ * remainder of the first iovec (never the next segment) and still counts
+ * the full iter length toward the window. A NULL base accounts bytes
+ * and skips Shannon.
  *
  * Copyright (c) 2026. All rights reserved. Personal project; not open source.
  */

@@ -115,6 +115,49 @@ static inline int eg_container_leaf(const char *leaf, char *runtime, size_t rt_s
 	return 0;
 }
 
+static inline int eg_has_component(const char *path, const char *name)
+{
+	size_t n;
+	const char *p;
+
+	if (!path || !name || !name[0])
+		return 0;
+	n = strlen(name);
+	p = path;
+	while ((p = strstr(p, name)) != NULL) {
+		int left = (p == path) || p[-1] == '/';
+		char after = p[n];
+
+		if (left && (after == '/' || after == '\0'))
+			return 1;
+		p += n;
+	}
+	return 0;
+}
+
+/* cgroupfs leaves are a bare 64-hex id under docker/, kubepods/, or crio/. */
+static inline int eg_cgroupfs_leaf(const char *path, const char *leaf,
+				  char *runtime, size_t rt_sz, char *id, size_t id_sz)
+{
+	const char *rt = NULL;
+
+	if (!leaf || strlen(leaf) != 64 || !eg_hex_span(leaf, leaf + 64))
+		return 0;
+	if (eg_has_component(path, "docker"))
+		rt = "docker";
+	else if (eg_has_component(path, "kubepods"))
+		rt = "containerd";
+	else if (eg_has_component(path, "crio"))
+		rt = "crio";
+	else
+		return 0;
+	if (runtime && rt_sz)
+		eg_copy_cap(runtime, rt_sz, rt, strlen(rt));
+	if (id && id_sz)
+		eg_copy_cap(id, id_sz, leaf, 64);
+	return 1;
+}
+
 /* 0 when a container id was found. The path is still filled otherwise. */
 static inline int eg_cgroup_parse(const char *raw, struct eg_cg_info *out)
 {
@@ -144,6 +187,10 @@ static inline int eg_cgroup_parse(const char *raw, struct eg_cg_info *out)
 	leaf = leaf ? leaf + 1 : out->path;
 	out->container = eg_container_leaf(leaf, out->runtime, sizeof(out->runtime),
 					  out->id, sizeof(out->id));
+	if (!out->container)
+		out->container = eg_cgroupfs_leaf(out->path, leaf, out->runtime,
+						 sizeof(out->runtime), out->id,
+						 sizeof(out->id));
 	return out->container ? 0 : -1;
 }
 

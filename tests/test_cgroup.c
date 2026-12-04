@@ -57,6 +57,17 @@ static void test_parse_and_freeze(void)
 	CHECK(eg_cgroup_freeze_refused("/user.slice"), "user.slice refused");
 	CHECK(eg_cgroup_freeze_refused("/user.slice/user-1000.slice"),
 	      "user-UID.slice refused");
+
+	snprintf(docker, sizeof(docker), "/docker/%s", hex64);
+	CHECK_EQ_U(eg_cgroup_parse(docker, &info), 0);
+	CHECK(strcmp(info.runtime, "docker") == 0, "cgroupfs docker");
+	CHECK(strcmp(info.id, hex64) == 0, "cgroupfs docker id");
+	CHECK(!eg_cgroup_freeze_refused(docker), "cgroupfs docker may be frozen");
+
+	snprintf(docker, sizeof(docker), "/kubepods/burstable/poduid/%s", hex64);
+	CHECK_EQ_U(eg_cgroup_parse(docker, &info), 0);
+	CHECK(strcmp(info.runtime, "containerd") == 0, "kubepods leaf");
+	CHECK(strcmp(info.id, hex64) == 0, "kubepods id");
 }
 
 static void test_meta_and_allow(void)
@@ -71,7 +82,6 @@ static void test_meta_and_allow(void)
 	CHECK(strcmp(c.image, "docker.io/library/postgres:16") == 0, "image");
 	CHECK(eg_image_has_name(c.image, "postgres"), "postgres image");
 	CHECK(!eg_image_has_name(c.image, "notpostgres"), "not a prefix of another name");
-	CHECK(score_quiet_container(c.name, c.image), "postgres image is quiet");
 
 	memset(&c, 0, sizeof(c));
 	eg_meta_from_json(&c,
@@ -80,11 +90,22 @@ static void test_meta_and_allow(void)
 	CHECK(strcmp(c.image, "nginx:alpine") == 0, "cri image");
 
 	CHECK_EQ_U(eg_ctr_allow_add(rules, &n, 4, "image=postgres:16:nofreeze"), 0);
-	CHECK_EQ_U(eg_ctr_allow_add(rules, &n, 4, "name=web:ignore"), 0);
+	CHECK(eg_ctr_allow_add(rules, &n, 4, "name=web:ignore") != 0,
+	      "name ignore is rejected");
+	CHECK(eg_ctr_allow_add(rules, &n, 4, "image=postgres:ignore") != 0,
+	      "image ignore is rejected");
+	CHECK_EQ_U(eg_ctr_allow_add(rules, &n, 4, "name=web:nofreeze"), 0);
 	memset(&c, 0, sizeof(c));
 	snprintf(c.image, sizeof(c.image), "docker.io/library/postgres:16");
 	CHECK_EQ_U(eg_ctr_allow_kind(rules, n, &c), EG_PROC_NOFREEZE);
 	snprintf(c.name, sizeof(c.name), "web");
+	CHECK_EQ_U(eg_ctr_allow_kind(rules, n, &c), EG_PROC_NOFREEZE);
+
+	CHECK_EQ_U(eg_ctr_allow_add(rules, &n, 4, "id=0123456789ab:ignore"), 0);
+	memset(&c, 0, sizeof(c));
+	snprintf(c.id, sizeof(c.id), "%s", hex64);
+	CHECK_EQ_U(eg_ctr_allow_kind(rules, n, &c), EG_PROC_TRACK);
+	snprintf(c.id, sizeof(c.id), "0123456789ab");
 	CHECK_EQ_U(eg_ctr_allow_kind(rules, n, &c), EG_PROC_IGNORE);
 }
 

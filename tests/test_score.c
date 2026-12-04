@@ -124,12 +124,13 @@ static void test_lsm_signals(void)
 		   cfg.w_unlink_hot);
 	CHECK_EQ_U(sigs, SCORE_SIG_UNLINK_HOT);
 
-	prior.quiet_meta = 1;
-	CHECK_EQ_U(score_from_lsm(&un, &prior, &cfg, &sigs), 0);
-	CHECK_EQ_U(score_from_lsm(&rn_ext, &prior, &cfg, &sigs), 0);
-	prior.quiet_meta = 0;
+	prior.hot_ttl = 0;
+	memcpy(rn_ext.comm, "postgres", 9);
+	CHECK_EQ_U(score_from_lsm(&rn_ext, &prior, &cfg, &sigs),
+		   cfg.w_rename_ext);
+	CHECK_EQ_U(sigs, SCORE_SIG_RENAME_EXT);
 	memcpy(un.comm, "postgres", 9);
-	CHECK_EQ_U(score_from_lsm(&un, &prior, &cfg, &sigs), 0);
+	CHECK_EQ_U(score_from_lsm(&un, &prior, &cfg, &sigs), cfg.w_unlink);
 }
 
 static void test_rolling_and_thresholds(void)

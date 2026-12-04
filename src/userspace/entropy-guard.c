@@ -371,8 +371,6 @@ static struct eg_container *observe_container(struct tgid_score *s, __u32 tgid,
 		s->cgroup_id = cgid;
 	else if (c && c->cgroup_id)
 		s->cgroup_id = c->cgroup_id;
-	if (c && score_quiet_container(c->name, c->image))
-		s->quiet_meta = 1;
 	return c;
 }
 
@@ -621,13 +619,6 @@ static void on_lsm_score(void *user, const struct lsm_event *e)
 	(void)user;
 	if (!e || e->tgid == self_tgid)
 		return;
-
-	{
-		struct eg_container *ctr = observe_container(NULL, e->tgid, e->cgroup_id);
-
-		if (container_ignored(ctr, NULL))
-			return;
-	}
 
 	c = canary_match_inode(&g_ctx.canaries, e->inode, e->dev, e->tgid,
 			       e->name[0] ? e->name : NULL);
@@ -878,7 +869,7 @@ static void usage(const char *argv0)
 		"      --allow-comm NAME=MODE   MODE is ignore or nofreeze\n"
 		"      --allow-exe PATH=MODE    Full executable path\n"
 		"      --allow-cgroup ID|PATH=MODE  cgroup id, or a cgroup directory\n"
-		"      --allow-container SPEC   id|name|image=VALUE:ignore|nofreeze\n"
+		"      --allow-container SPEC   id=FULL:ignore|nofreeze, or name|image=VALUE:nofreeze\n"
 		"      --config FILE        Scope file (watch/ignore/allow-*; see examples/)\n"
 		"      --scope workstation  Built-in desktop scope (also examples/workstation.conf)\n"
 		"      --magic-high-bits X  Unknown header counts as a flip at/above X (default 7.0)\n"
@@ -1384,10 +1375,15 @@ int main(int argc, char **argv)
 	}
 	for (i = 0; i < n_ctr; i++) {
 		if (eg_ctr_allow_add(g_callow, &n_callow, EG_CTR_ALLOW, cli_ctr[i]) != 0) {
-			fprintf(stderr, "allow-container %s: expected id|name|image=VALUE:ignore|nofreeze\n",
+			fprintf(stderr,
+				"allow-container %s: id=FULL:ignore|nofreeze, or name|image=VALUE:nofreeze\n",
 				cli_ctr[i]);
 			return 1;
 		}
+		if (n_callow > 0 && g_callow[n_callow - 1].which != 1)
+			fprintf(stderr,
+				"allow-container %s: name and image are spoofable; prefer a full id\n",
+				cli_ctr[i]);
 	}
 	for (i = 0; i < n_canary_dirs; i++) {
 		err = scope_add_path(&g_scope, EG_PATH_CANARY, canary_dirs[i]);

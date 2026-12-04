@@ -55,6 +55,25 @@ int main(void)
 	CHECK_EQ_U((unsigned)n, sizeof(sample));
 	CHECK(memcmp(sample, first, sizeof(sample)) == 0,
 	      "sample is the first 256 bytes of the first segment");
+
+	{
+		unsigned char tiny[4] = { 1, 2, 3, 4 };
+		unsigned char big[4096];
+		struct eg_iov_seg short_first[2];
+
+		memset(big, 0xab, sizeof(big));
+		short_first[0].base = tiny;
+		short_first[0].len = sizeof(tiny);
+		short_first[1].base = big;
+		short_first[1].len = sizeof(big);
+		n = (ssize_t)eg_iov_sample(short_first, 2, 0, 5000, sample, sizeof(sample));
+		CHECK_EQ_U((unsigned)n, sizeof(tiny));
+		CHECK(memcmp(sample, tiny, sizeof(tiny)) == 0,
+		      "a 4-byte first iovec is not extended into the next");
+		short_first[0].base = NULL;
+		CHECK_EQ_U(eg_iov_sample(short_first, 2, 0, 5000, sample, sizeof(sample)),
+			   0);
+	}
 	close(fd);
 	unlink(path);
 	return check_finish("test_pwritev2");

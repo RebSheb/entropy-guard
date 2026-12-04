@@ -60,6 +60,10 @@ struct eg_scope_cfg {
 	__u8 _pad[2];
 	__u32 nino;
 	__u32 nwatch_ino; /* watch rules among ino_rules; BPF uses this */
+	/* Host `/` inode. A d_parent walk that stops earlier is a mount root. */
+	__u64 host_root_ino;
+	__u32 host_root_dev;
+	__u32 _pad_root;
 };
 
 struct eg_path_rule {
@@ -353,9 +357,9 @@ static __always_inline int eg_ino_key_eq(const struct eg_ino_key *a,
 	return a && b && a->ino && a->ino == b->ino && a->dev == b->dev;
 }
 
-/* anc[0] is the file. reached_root is 1 only when the walk finished.
- * An unfinished walk with no match fails open (keep). A canary or ignore
- * already seen still applies.
+/* anc[0] is the file. reached_root is 1 only when the walk hit the host
+ * `/` inode. Stopping at a bind or volume mount root is unfinished: a miss
+ * fails open (keep). A canary, ignore, or watch already seen still applies.
  */
 static __always_inline int eg_ino_keep(const struct eg_ino_rule *rules, __u32 nrule,
 				      __u32 nwatch, const struct eg_ino_key *anc,

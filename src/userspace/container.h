@@ -37,6 +37,7 @@ struct eg_container {
 
 struct eg_container_cache {
 	struct eg_container slot[EG_CTR_CACHE];
+	unsigned clock;
 };
 
 struct eg_ctr_allow {
@@ -146,21 +147,6 @@ static inline int eg_image_has_name(const char *image, const char *want)
 	return 0;
 }
 
-static inline int eg_name_is_postgres(const char *name)
-{
-	size_t n;
-
-	if (!name || strncmp(name, "postgres", 8) != 0)
-		return 0;
-	n = strlen(name);
-	return n == 8 || name[8] == '-' || name[8] == ':' || name[8] == '\0';
-}
-
-static inline int score_quiet_container(const char *name, const char *image)
-{
-	return eg_name_is_postgres(name) || eg_image_has_name(image, "postgres");
-}
-
 static inline int eg_ctr_allow_add(struct eg_ctr_allow *rules, int *n, int max,
 				  const char *spec)
 {
@@ -194,6 +180,9 @@ static inline int eg_ctr_allow_add(struct eg_ctr_allow *rules, int *n, int max,
 		kind = EG_PROC_NOFREEZE;
 	else
 		return -1;
+	/* name and image are spoofable; ignore is id-only. */
+	if (kind == EG_PROC_IGNORE && which != 1)
+		return -1;
 	vlen = (size_t)(colon - (eq + 1));
 	if (vlen == 0 || vlen >= EG_CG_ID_LEN)
 		return -1;
@@ -219,7 +208,7 @@ static inline unsigned char eg_ctr_allow_kind(const struct eg_ctr_allow *rules, 
 		int match = 0;
 
 		if (rules[i].which == 1 && c->id[0] &&
-		    strncmp(c->id, rules[i].value, strlen(rules[i].value)) == 0)
+		    strcmp(c->id, rules[i].value) == 0)
 			match = 1;
 		else if (rules[i].which == 2 && c->name[0] &&
 			 strcmp(c->name, rules[i].value) == 0)
@@ -343,13 +332,17 @@ static inline struct eg_container *eg_container_resolve(struct eg_container_cach
 	if (eg_proc_cgroup(tgid, raw, sizeof(raw)) != 0 && !cgid)
 		return NULL;
 	eg_cgroup_parse(raw[0] ? raw : "", &info);
-	if (!info.container && !cgid)
+	if (!info.container)
 		return NULL;
 	for (i = 0; i < EG_CTR_CACHE; i++) {
 		if (!cache->slot[i].in_use) {
 			victim = i;
 			break;
 		}
+	}
+	if (i == EG_CTR_CACHE) {
+		victim = cache->clock % EG_CTR_CACHE;
+		cache->clock++;
 	}
 	slot = &cache->slot[victim];
 	memset(slot, 0, sizeof(*slot));
