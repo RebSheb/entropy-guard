@@ -30,6 +30,7 @@
 #include "magic.h"
 #include "lsm-attach.h"
 #include "score.h"
+#include "agg.h"
 #include "canary.h"
 #include "freeze.h"
 #include "scope_parse.h"
@@ -104,6 +105,7 @@ enum {
 	OPT_METRICS,
 	OPT_NO_METRICS,
 	OPT_ALLOW_CONTAINER,
+	OPT_HIGH_ENTROPY_BITS,
 };
 
 #define MAX_CLI_PATHS 24
@@ -114,6 +116,7 @@ enum {
 struct eg_ctx {
 	struct score_cfg score;
 	struct score_table table;
+	struct agg_table aggs;
 	struct canary_set canaries;
 	struct freeze_opts freeze;
 	bool freeze_deny;
@@ -148,10 +151,65 @@ static void telem_unlock(void)
 	pthread_mutex_unlock(&telem_mu);
 }
 
+static void telem_fill_scores(void)
+{
+	unsigned order[SCORE_SLOTS];
+	unsigned n = 0, i, a, b, shown;
+	unsigned ctr_order[AGG_SLOTS];
+	unsigned nc = 0;
+
+	telemetry_clear_scores(&g_telem);
+	for (i = 0; i < SCORE_SLOTS; i++) {
+		if (g_ctx.table.slots[i].in_use)
+			order[n++] = i;
+	}
+	for (a = 0; a + 1 < n; a++) {
+		for (b = a + 1; b < n; b++) {
+			if (g_ctx.table.slots[order[b]].score >
+			    g_ctx.table.slots[order[a]].score) {
+				unsigned tmp = order[a];
+
+				order[a] = order[b];
+				order[b] = tmp;
+			}
+		}
+	}
+	shown = n > TELEM_TOP ? TELEM_TOP : n;
+	for (i = 0; i < shown; i++) {
+		const struct tgid_score *s = &g_ctx.table.slots[order[i]];
+
+		telemetry_set_tgid_score(&g_telem, i, s->tgid, s->score, s->comm);
+	}
+	for (i = 0; i < AGG_SLOTS; i++) {
+		if (g_ctx.aggs.slots[i].in_use &&
+		    g_ctx.aggs.slots[i].kind == AGG_KIND_CONTAINER)
+			ctr_order[nc++] = i;
+	}
+	for (a = 0; a + 1 < nc; a++) {
+		for (b = a + 1; b < nc; b++) {
+			if (g_ctx.aggs.slots[ctr_order[b]].score >
+			    g_ctx.aggs.slots[ctr_order[a]].score) {
+				unsigned tmp = ctr_order[a];
+
+				ctr_order[a] = ctr_order[b];
+				ctr_order[b] = tmp;
+			}
+		}
+	}
+	shown = nc > TELEM_TOP ? TELEM_TOP : nc;
+	for (i = 0; i < shown; i++) {
+		const struct agg_score *s = &g_ctx.aggs.slots[ctr_order[i]];
+
+		telemetry_set_ctr_score(&g_telem, i, s->score,
+					s->label[0] ? s->label : "-", NULL, NULL);
+	}
+}
+
 static void telem_snap(struct telemetry *dst, void *user)
 {
 	(void)user;
 	telem_lock();
+	g_telem.last_scrape_s = telem_now_s();
 	if (dst)
 		*dst = g_telem;
 	telem_unlock();
@@ -287,6 +345,28 @@ static int parse_bits_opt(const char *optarg, __u16 *out)
 	if (*out > ENTROPY_MAX_MBIT)
 		*out = ENTROPY_MAX_MBIT;
 	return 0;
+}
+
+static void emit_agg_score(const struct agg_score *a, const char *level)
+{
+	char members[AGG_MEMBERS_FMT];
+	char sigbuf[160];
+	char text[896];
+	char json[1024];
+	int prio = (strcmp(level, "action") == 0) ? 3 : 4;
+
+	agg_members_format(a, members, sizeof(members));
+	score_sigs_format(a->last_sigs, sigbuf, sizeof(sigbuf));
+	snprintf(text, sizeof(text),
+		 "score level=%s agg=%s key=%llu members=%s score=%u peak=%u delta=%u signals=%s",
+		 level, agg_kind_name(a->kind), (unsigned long long)a->key,
+		 members[0] ? members : "-", a->score, a->peak, a->last_delta,
+		 sigbuf[0] ? sigbuf : "-");
+	snprintf(json, sizeof(json),
+		 "{\"kind\":\"score\",\"level\":\"%s\",\"agg\":\"%s\",\"key\":%llu,\"members\":\"%s\",\"score\":%u,\"peak\":%u,\"delta\":%u,\"signals\":\"%s\"}",
+		 level, agg_kind_name(a->kind), (unsigned long long)a->key,
+		 members, a->score, a->peak, a->last_delta, sigbuf);
+	emit_record(text, json, prio);
 }
 
 static void emit_score(const struct tgid_score *s, const char *level,
@@ -468,6 +548,11 @@ static void act_on_tgid(struct tgid_score *s, const char *reason,
 	}
 	freeze_tgid(&g_ctx.freeze, s->tgid, s->comm, s->start_ticks, &fr);
 	emit_freeze(s, &fr, reason);
+	if (fr.refused) {
+		telem_lock();
+		telemetry_on_freeze_denied(&g_telem, fr.why ? fr.why : "refused");
+		telem_unlock();
+	}
 	if (!fr.skipped_self && !fr.refused) {
 		telem_lock();
 		if (fr.dry_run)
@@ -527,6 +612,122 @@ static void after_score(struct tgid_score *s)
 		emit_score(s, "action", s->last_sigs);
 		act_on_tgid(s, "score", 0);
 	}
+	telem_lock();
+	telem_fill_scores();
+	telem_unlock();
+}
+
+static void act_on_agg(struct agg_score *a, const char *reason)
+{
+	struct freeze_opts opts;
+	struct freeze_result fr;
+	struct tgid_score tmp;
+	__u32 target = 0;
+
+	if (!a)
+		return;
+	memset(&tmp, 0, sizeof(tmp));
+	opts = g_ctx.freeze;
+	if (a->kind == AGG_KIND_CONTAINER) {
+		if (a->n_members)
+			target = a->members[0];
+		if (a->cgroup_path[0]) {
+			snprintf(opts.cgroup_path, sizeof(opts.cgroup_path), "%s",
+				 a->cgroup_path);
+			if (!opts.enable)
+				opts.cgroup = true;
+		}
+	} else {
+		target = (__u32)a->key;
+		opts.cgroup = false;
+		opts.cgroup_path[0] = '\0';
+	}
+	if (!target || target == self_tgid || target == 1)
+		return;
+	tmp.tgid = target;
+	tmp.score = a->score;
+	score_copy_comm(tmp.comm, agg_kind_name(a->kind), sizeof(tmp.comm));
+	if (scope_kind_event(target, tmp.comm, 0) != EG_PROC_TRACK) {
+		telem_lock();
+		telemetry_on_freeze(&g_telem, 2);
+		telem_unlock();
+		return;
+	}
+	freeze_tgid(&opts, target, tmp.comm, 0, &fr);
+	emit_freeze(&tmp, &fr, reason);
+	if (fr.refused) {
+		telem_lock();
+		telemetry_on_freeze_denied(&g_telem, fr.why ? fr.why : "refused");
+		telem_unlock();
+	} else if (!fr.skipped_self) {
+		telem_lock();
+		telemetry_on_freeze(&g_telem, fr.dry_run ? 0 : 1);
+		telem_unlock();
+	}
+}
+
+static void after_agg(struct agg_score *a)
+{
+	enum score_level lvl;
+
+	if (!a)
+		return;
+	lvl = agg_level_for(a, &g_ctx.score);
+	if (lvl >= SCORE_LEVEL_WARN && !a->warned) {
+		a->warned = 1;
+		telem_lock();
+		g_telem.warns++;
+		telem_unlock();
+		emit_agg_score(a, "warn");
+	}
+	if (lvl >= SCORE_LEVEL_ACTION && !a->actioned) {
+		a->actioned = 1;
+		telem_lock();
+		g_telem.actions++;
+		telem_unlock();
+		emit_agg_score(a, "action");
+		act_on_agg(a, "agg");
+	}
+	telem_lock();
+	telem_fill_scores();
+	telem_unlock();
+}
+
+static void fold_agg(struct tgid_score *s, __u32 pts, __u32 sigs, __u64 now_ns,
+		     const struct eg_container *c)
+{
+	struct agg_score *a;
+
+	if (!s || !pts)
+		return;
+	if (s->cgroup_id) {
+		a = agg_get(&g_ctx.aggs, AGG_KIND_CONTAINER, s->cgroup_id);
+		if (a) {
+			if (c) {
+				if (c->id[0] && !a->label[0])
+					snprintf(a->label, sizeof(a->label), "%s",
+						 c->id);
+				if (c->cgroup[0] && !a->cgroup_path[0])
+					snprintf(a->cgroup_path, sizeof(a->cgroup_path),
+						 "%s", c->cgroup);
+			}
+			agg_add(a, &g_ctx.score, pts, sigs, now_ns, s->tgid);
+			after_agg(a);
+		}
+	}
+	if (s->ppid > 1 && s->ppid != self_tgid) {
+		a = agg_get(&g_ctx.aggs, AGG_KIND_PARENT, s->ppid);
+		if (a) {
+			agg_add(a, &g_ctx.score, pts, sigs, now_ns, s->tgid);
+			after_agg(a);
+		}
+	} else if (s->pgrp && s->pgrp != s->tgid && s->pgrp != self_tgid) {
+		a = agg_get(&g_ctx.aggs, AGG_KIND_PGRP, s->pgrp);
+		if (a) {
+			agg_add(a, &g_ctx.score, pts, sigs, now_ns, s->tgid);
+			after_agg(a);
+		}
+	}
 }
 
 static void on_window_score(const struct entropy_event *e)
@@ -553,6 +754,8 @@ static void on_window_score(const struct entropy_event *e)
 	}
 	if (kind == EG_PROC_NOFREEZE)
 		s->nofreeze = 1;
+	if (!s->ppid && !s->pgrp)
+		(void)freeze_ppid_pgrp(e->tgid, &s->ppid, &s->pgrp);
 	{
 		struct eg_container *c = observe_container(s, e->tgid, e->cgroup_id);
 
@@ -563,15 +766,16 @@ static void on_window_score(const struct entropy_event *e)
 		}
 		if (container_ignored(c, s))
 			return;
+		pts = score_from_window(e, &g_ctx.score, &sigs);
+		score_apply_window(s, &g_ctx.score, pts, sigs, e->ktime_ns, e->uid,
+				   e->comm);
+		if (sigs & (SCORE_SIG_ENTROPY_MAX | SCORE_SIG_ENTROPY_MEAN |
+			    SCORE_SIG_ESCALATED))
+			s->hot_ttl = SCORE_HOT_TTL;
+		if (pts || e->magic_flips)
+			after_score(s);
+		fold_agg(s, pts, sigs, e->ktime_ns, c);
 	}
-	pts = score_from_window(e, &g_ctx.score, &sigs);
-	score_apply_window(s, &g_ctx.score, pts, sigs, e->ktime_ns, e->uid,
-			   e->comm);
-	if (sigs & (SCORE_SIG_ENTROPY_MAX | SCORE_SIG_ENTROPY_MEAN |
-		    SCORE_SIG_ESCALATED))
-		s->hot_ttl = SCORE_HOT_TTL;
-	if (pts || e->magic_flips)
-		after_score(s);
 }
 
 static void trip_canary(struct canary *c, __u32 tgid, const char *comm,
@@ -580,6 +784,8 @@ static void trip_canary(struct canary *c, __u32 tgid, const char *comm,
 	struct tgid_score *s;
 	__u32 id = tgid ? tgid : c->last_tgid;
 
+	if (id && id == self_tgid)
+		return;
 	c->tripped = 1;
 	if (c->acted)
 		return;
@@ -588,7 +794,7 @@ static void trip_canary(struct canary *c, __u32 tgid, const char *comm,
 	telem_lock();
 	telemetry_on_canary(&g_telem);
 	telem_unlock();
-	if (!id || id == self_tgid)
+	if (!id)
 		return;
 	{
 		int comm_only = 0;
@@ -620,6 +826,8 @@ static void trip_canary(struct canary *c, __u32 tgid, const char *comm,
 		telem_unlock();
 		emit_score(s, "action", SCORE_SIG_CANARY);
 		act_on_tgid(s, "canary", comm_only);
+		fold_agg(s, g_ctx.score.w_canary, SCORE_SIG_CANARY, mono_ns(),
+			 observe_container(s, id, s->cgroup_id));
 	}
 }
 
@@ -663,6 +871,9 @@ static void on_lsm_score(void *user, const struct lsm_event *e)
 		return;
 	score_add(s, &g_ctx.score, pts, sigs, e->ktime_ns, e->uid, e->comm);
 	after_score(s);
+	if (!s->ppid && !s->pgrp)
+		(void)freeze_ppid_pgrp(e->tgid, &s->ppid, &s->pgrp);
+	fold_agg(s, pts, sigs, e->ktime_ns, observe_container(s, e->tgid, e->cgroup_id));
 }
 
 static void json_escape(const char *in, char *out, size_t out_sz)
@@ -881,11 +1092,12 @@ static void usage(const char *argv0)
 		"      --watch PATH         Score only these directory trees (repeatable)\n"
 		"      --ignore PATH        Drop writes under PATH (canary dirs still count)\n"
 		"      --allow-comm NAME=MODE   MODE is ignore or nofreeze\n"
-		"      --allow-exe PATH=MODE    Full executable path\n"
+		"      --allow-exe PATH=MODE    Full executable path (trailing / is a directory prefix)\n"
 		"      --allow-cgroup ID|PATH=MODE  cgroup id, or a cgroup directory\n"
 		"      --allow-container SPEC   id=FULL:ignore|nofreeze, or name|image=VALUE:nofreeze\n"
 		"      --config FILE        Scope file (watch/ignore/allow-*; see examples/)\n"
-		"      --scope workstation  Built-in desktop scope (also examples/workstation.conf)\n"
+		"      --scope NAME         workstation or server (examples/*.conf)\n"
+		"      --high-entropy-bits X  High-entropy window counter (default 7.0; 256-byte samples rarely exceed ~7.3)\n"
 		"      --magic-high-bits X  Unknown header counts as a flip at/above X (default 7.0)\n"
 		"      --weight-magic N     Points per magic flip, capped at 3/window (default 25)\n"
 		"      --metrics ADDR       Localhost Prometheus/status (default %s)\n"
@@ -1007,6 +1219,7 @@ int main(int argc, char **argv)
 		{ "weight-magic", required_argument, NULL, OPT_WEIGHT_MAGIC },
 		{ "metrics", required_argument, NULL, OPT_METRICS },
 		{ "no-metrics", no_argument, NULL, OPT_NO_METRICS },
+		{ "high-entropy-bits", required_argument, NULL, OPT_HIGH_ENTROPY_BITS },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
@@ -1053,6 +1266,7 @@ int main(int argc, char **argv)
 	int n_ctr = 0;
 	const char *config_path = NULL;
 	int use_workstation = 0;
+	int use_server = 0;
 	int have_magic_high = 0;
 	__u16 magic_high = EG_MAGIC_HIGH_MBIT;
 	int i;
@@ -1067,6 +1281,7 @@ int main(int argc, char **argv)
 	memset(&g_ctx, 0, sizeof(g_ctx));
 	g_ctx.score = score_cfg_default();
 	score_table_init(&g_ctx.table);
+	agg_table_init(&g_ctx.aggs);
 	canary_set_init(&g_ctx.canaries);
 	scope_set_init(&g_scope);
 	telemetry_init(&g_telem);
@@ -1261,12 +1476,22 @@ int main(int argc, char **argv)
 			config_path = optarg;
 			break;
 		case OPT_SCOPE:
-			if (strcmp(optarg, "workstation") != 0) {
-				fprintf(stderr, "unknown --scope %s (use workstation)\n",
+			if (strcmp(optarg, "workstation") == 0) {
+				use_workstation = 1;
+			} else if (strcmp(optarg, "server") == 0) {
+				use_server = 1;
+			} else {
+				fprintf(stderr,
+					"unknown --scope %s (use workstation or server)\n",
 					optarg);
 				return 1;
 			}
-			use_workstation = 1;
+			break;
+		case OPT_HIGH_ENTROPY_BITS:
+			if (parse_bits_opt(optarg, &g_telem.high_entropy_mbit) != 0) {
+				fprintf(stderr, "high-entropy-bits must be 0..8\n");
+				return 1;
+			}
 			break;
 		case OPT_MAGIC_HIGH:
 			if (parse_bits_opt(optarg, &magic_high) != 0) {
@@ -1321,10 +1546,21 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	if (use_workstation && use_server) {
+		fprintf(stderr, "--scope workstation and --scope server are exclusive\n");
+		return 1;
+	}
 	if (use_workstation) {
 		err = scope_apply_workstation(&g_scope);
 		if (err) {
 			fprintf(stderr, "workstation scope: %s\n", strerror(-err));
+			return 1;
+		}
+	}
+	if (use_server) {
+		err = scope_apply_server(&g_scope);
+		if (err) {
+			fprintf(stderr, "server scope: %s\n", strerror(-err));
 			return 1;
 		}
 	}
@@ -1493,6 +1729,7 @@ int main(int argc, char **argv)
 
 	self_tgid = (__u32)getpid();
 	g_ctx.freeze.skip_tgid = self_tgid;
+	g_ctx.canaries.skip_tgid = self_tgid;
 	freeze_arm(&g_ctx.freeze);
 	freeze_thaw_recorded();
 	if (g_ctx.freeze.enable && !g_ctx.freeze.init_pidns) {
@@ -1664,6 +1901,10 @@ int main(int argc, char **argv)
 		if (scope_stat_ino(dir, &dev, &ino) == 0)
 			(void)scope_note_canary(ino_rules_fd, scope_cfg_fd, dev, ino);
 	}
+	if (g_ctx.canaries.n && canary_arm(&g_ctx.canaries) != 0) {
+		fprintf(stderr, "warning: canary watches not armed (%s)\n",
+			strerror(errno));
+	}
 
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
@@ -1722,6 +1963,8 @@ int main(int argc, char **argv)
 			 * when it sampled the canary inode. mmap and splice
 			 * still leave tgid 0: those paths do not enter vfs_write.
 			 */
+			if (tgid == self_tgid)
+				continue;
 			if (!tgid && canary_writer_fd >= 0) {
 				struct eg_ino_key key;
 				__u32 got = 0;
@@ -1730,8 +1973,11 @@ int main(int argc, char **argv)
 				key.ino = hit->ino;
 				key.dev = hit->dev;
 				if (bpf_map_lookup_elem(canary_writer_fd, &key, &got) == 0 &&
-				    got)
+				    got) {
+					if (got == self_tgid)
+						continue;
 					tgid = got;
+				}
 			}
 			trip_canary(hit, tgid, "", "path");
 		}
