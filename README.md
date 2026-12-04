@@ -24,7 +24,7 @@ Measure how noisy **Shannon entropy of writes** looks on a real machine, then (o
 4. **Snapshot-backed undo** on Btrfs/ZFS — later.
 5. **Partial / intermittent encryption** still has to be visible (every Nth 4 KB block, header-only) — sampling policy, later.
 
-This tree samples Shannon (not every write), can escalate one tgid to every-write Shannon after a hot sample, emits **windows**, and folds those windows plus LSM events into a rolling per-tgid **score**.
+This tree samples Shannon (not every write), can escalate one tgid to every-write Shannon after a hot sample, emits **windows**, and folds those windows plus LSM events into a rolling per-tgid **score**. Scores also roll up per **container cgroup** and per **parent/session** so a fork-per-file writer still crosses warn.
 
 ## Phase 1 + behaviour layer
 
@@ -152,12 +152,12 @@ make test
 | `tests/test_shannon` | Shannon sketch vs zeros, repeating byte, unique 0..255 (8.000), 50/50 (1.000), LCG high-entropy fixture vs independent `log2` | no |
 | `tests/test_window` | Per-tgid window math on fake per-write samples: write counts, byte totals, mean/max millibits, tgid isolation | no |
 | `tests/test_sample` | Balanced/detect/perf policy: which writes get Shannon | no |
-| `tests/test_score` | Rolling score math: entropy/rate weights, magic-flip weight (capped), LSM rewrite/rename/unlink, decay, warn vs action, canary | no |
-| `tests/test_canary` | Distinctive name check, inode+dev match, temp-dir create + write trip | no |
+| `tests/test_score` | Rolling score math: entropy/rate weights, rate-only dampening, magic-flip weight (capped), LSM rewrite/rename/unlink, decay, warn vs action, canary, container/parent aggregates | no |
+| `tests/test_canary` | Distinctive name check, inode+dev match, temp-dir create does not self-trip, write trip after arm | no |
 | `tests/test_freeze` | Self-skip and dry-run (does not SIGSTOP other processes) | no |
 | `tests/test_magic` | Header classify (PDF, JPEG, PNG, ZIP, ELF, …) and flip rules: type change, high-entropy unknown, zero-fill does not erase | no |
-| `tests/test_scope` | Watch/ignore prefixes, canary-under-ignore, `/tmp` vs `/tmp2`, deep paths, dev+inode walk (including a 9th ancestor and fail-open), overlay upperdir, process ignore vs nofreeze, workstation preset, config lines | no |
-| `tests/test_cgroup` | Container cgroup parse (podman rootless, docker, containerd), freeze refusal, image/name allow rules, uid_map | no |
+| `tests/test_scope` | Watch/ignore prefixes, canary-under-ignore, `/tmp` vs `/tmp2`, deep paths, dev+inode walk (including a 9th ancestor and fail-open), overlay upperdir, process ignore vs nofreeze, workstation/server presets, motd exe prefix, config lines | no |
+| `tests/test_cgroup` | Container cgroup parse (leaf and nested libpod/docker/containerd/crio, k8s pod nesting), freeze refusal, image/name allow rules, uid_map | no |
 | `tests/test_pwritev2` | `pwritev2` of two iovecs; the sampler keeps the first 256 bytes of the first segment | no |
 | `tests/test_telemetry` | Per-tgid window series, warn/action/magic counts, Prometheus text, same-ktime merge | no |
 | `tests/test_bpf_load` | `bpf_object__load` of the embedded CO-RE object (verifier), including `eg_file_permission` and `entropy_vfs_iter_write`. **No fentry attach.** | BTF + privilege; otherwise **SKIP** (exit 0) |
@@ -215,8 +215,8 @@ Each entropy window and each LSM event updates a per-tgid rolling integer. Decay
 |--------|------|----------------|
 | `entropy_max` + `entropy_mean` | `samples>0` and max ≥ **7.0**, mean ≥ **5.5** bits/byte | `--weight-entropy` **30** |
 | `entropy_max` only | max hot, mean not | 12 (not separately flagged) |
-| `write_rate` | `writes` ≥ `--writes-hot` **8** | **15** |
-| `inode_rate` | `unique_inodes` ≥ `--inodes-hot` **4** | **15** |
+| `write_rate` | `writes` ≥ `--writes-hot` **8** | **15** with entropy in the same window; **¼** of that when the window is rate-only |
+| `inode_rate` | `unique_inodes` ≥ `--inodes-hot` **4** | **15** with entropy; **¼** when rate-only |
 | `rewrite` | LSM `file_permission` MAY_WRITE/APPEND (existing-file rewrite proxy) | **6** |
 | `rename` | LSM rename, same extension | **4** |
 | `rename_ext` | LSM rename, last `.suffix` changed (names copied on the rename hook only) | **18** |
@@ -225,7 +225,9 @@ Each entropy window and each LSM event updates a per-tgid rolling integer. Decay
 | `magic` | recognised header flipped this window (see below); at most **3** flips count | `--weight-magic` **25** each |
 | `canary` | LSM or path touch of a decoy | **1000** (always action) |
 
-Thresholds: `--score-warn` **40** (log `level=warn`), `--score-action` **80** (log `level=action`, then freeze path). **Action requires an entropy signal or a canary.** Rename, unlink, and rewrite add nothing until a window has carried entropy, and a score that is only metadata stays at warn. Process name, container name, and image are not exemptions: a writer whose `comm` is `postgres` still scores rename and unlink once entropy has been seen. To quiet a real database, use `--allow-exe` of that binary or `--allow-container id=<full id>:nofreeze`. JSONL `signals=` lists which bits contributed to the crossing. One magic flip (25) stays under warn; three (75) stay under action unless entropy or rate also add points. Tune weights if warn is too chatty on backups or compiles.
+Thresholds: `--score-warn` **40** (log `level=warn`), `--score-action` **80** (log `level=action`, then freeze path). **Action requires an entropy signal or a canary.** Rename, unlink, and rewrite add nothing until a window has carried entropy, and a score that is only metadata or write-rate stays at warn. Process name, container name, and image are not exemptions: a writer whose `comm` is `postgres` still scores rename and unlink once entropy has been seen. To quiet a real database, use `--allow-exe` of that binary or `--allow-container id=<full id>:nofreeze`. JSONL `signals=` lists which bits contributed to the crossing. One magic flip (25) stays under warn; three (75) stay under action unless entropy or rate also add points. Tune weights if warn is too chatty on backups or compiles.
+
+Per-tgid scores also fold into a **container** aggregate (cgroup id) and a **parent** or **session** aggregate (parent tgid, else pgrp). A fork-per-file job that keeps each tgid under warn still crosses warn/action on the group. Those events set `agg=` and `members=` (member tgids). The freeze target is the container cgroup when `--cgroup-freeze` can name it, otherwise the parent; dry-run by default.
 
 ## Magic flips
 
@@ -246,6 +248,7 @@ Default is unchanged: every regular file is scored, and nothing is frozen until 
 
 ```bash
 sudo ./entropy-guard --scope workstation
+sudo ./entropy-guard --scope server
 sudo ./entropy-guard --config examples/workstation.conf
 sudo ./entropy-guard --watch /home --watch /etc --ignore /tmp --ignore /var/log \
     --allow-comm firefox=nofreeze --allow-comm updatedb=ignore \
@@ -263,24 +266,25 @@ sudo ./entropy-guard --watch /home --watch /etc --ignore /tmp --ignore /var/log 
 | `--allow-exe PATH=MODE` | Full executable path (not a prefix). |
 | `--allow-cgroup ID\|PATH=MODE` | cgroup v2 id, or a cgroup directory (its inode, which is what the kernel reports). |
 | `--scope workstation` | Same rules as `examples/workstation.conf`. |
+| `--scope server` | Same rules as `examples/server.conf`. Persistent trees without `/home`; same extract/motd allowlists. |
 
 `ignore` wins over `nofreeze` if both could match, except a canary trip: comm-only ignore does not hide it, and a matching `nofreeze` rule still blocks the freeze. Each process rule sets one of comm, exe, or cgroup. String path rules are absolute, at most 8 components, 31 bytes each, 24 path rules and 16 process rules. A longer path (a rootless volume is often 9 components, and a 64-hex directory name does not fit in 31 bytes) is kept as a deep path and matched only by dev+inode.
 
 Path filtering uses the host kernel dev+inode of each watch, ignore, and canary directory, the overlay `upperdir` when mountinfo shows an overlay covering that path, and the inode of every mountpoint that sits under a rule. Mountinfo is read line by line and octal escapes (`\040`, `\011`, `\054`, `\134`) are decoded. The probe walks `d_parent` up to 24 times with `bpf_loop` and looks each ancestor up in a hash map. `bpf_d_path` is writer-mount-namespace relative, so it is not used. A walk that stops on the host `/` inode with watches and no match is dropped. A walk that stops at a bind, volume, or overlay mount root (that inode is not `/`) with no match fails open, so an in-scope container write is not dropped. The verdict cache key includes the parent inode, so a rename from an ignore directory into a watch directory is walked again. A cache miss is kept. The executable allowlist still walks the mount-relative dentry chain, so `--allow-exe` can miss a binary that lives on another mount.
 
-Workstation preset (not loaded unless you ask): watch `/home`, `/root`, `/etc`, `/opt`, `/srv`, `/var/lib`; ignore `/tmp`, `/var/tmp`, `/run`, `/dev/shm`, `/var/cache`, `/var/log`; nofreeze `firefox`, `firefox-esr`, `chrome`, `chromium`, `systemd-journal`; ignore `updatedb`, `apt`, `dpkg`. Config file lines are `watch|ignore|canary PATH` and `allow-comm|allow-exe|allow-cgroup SPEC ignore|nofreeze`. Apply order: preset, then `--config`, then the CLI flags, then canary directories.
+Workstation preset (not loaded unless you ask): watch `/home`, `/root`, `/etc`, `/opt`, `/srv`, `/var/lib`; ignore `/tmp`, `/var/tmp`, `/run`, `/dev/shm`, `/var/cache`, `/var/log`, `/etc/update-motd.d`; nofreeze `firefox`, `firefox-esr`, `chrome`, `chromium`, `systemd-journal`; ignore `updatedb`, `apt`, `dpkg`, `00-header`, `storage-driver`, `containers-stor`; ignore exe `/usr/bin/podman`, `/usr/bin/fuse-overlayfs`, and anything under `/etc/update-motd.d/`. Server preset is the same extract/motd allowlists without the browser nofreeze list, and it does not watch `/home`. `allow-exe PATH/` (trailing slash) is a directory prefix. Config file lines are `watch|ignore|canary PATH` and `allow-comm|allow-exe|allow-cgroup SPEC ignore|nofreeze`. Apply order: preset, then `--config`, then the CLI flags, then canary directories.
 
 ## Telemetry
 
 JSONL and journald stay the source of truth (one object per window, magic flip, score, canary, freeze). The in-memory view is for a human or a scraper on the same machine, and it is not written to disk on the write path:
 
 - counters: windows, canary trips, freezes dry-run vs real vs allowlisted, magic flips, warns, actions, ring-buffer drops, unread ring bytes
-- container identity: `bpf_get_current_cgroup_id` on each window and LSM event. Userspace maps docker, podman (rootful and rootless `user@UID.service/.../libpod-<id>.scope`), and containerd/crio scopes to an id, name, and image (cached). JSONL carries `cgroup_id`, `container_id`, `container_name`, `container_image`, `uid_ns`, and `in_userns`. `uid` is the init-namespace uid from the kernel; `uid_ns` is that uid through `/proc/<pid>/uid_map`; `in_userns` is 1 when `cred->user_ns` is not the init user namespace. `/status` prints container lines. Prometheus adds `entropy_guard_container_windows_total` for eight containers; a new id replaces the slot with the fewest windows. Existing tgid series are unchanged. A bare 64-hex cgroupfs leaf under `docker/`, `kubepods/`, or `crio` is a container id. `uid_ns` is 0 in the BPF event and filled in userspace.
+- container identity: `bpf_get_current_cgroup_id` on each window and LSM event. Userspace maps docker, podman (rootful and rootless `user@UID.service/.../libpod-<id>.scope`), and containerd/crio scopes to an id, name, and image (cached). The parser walks **up** from the leaf, so `.../libpod-<id>.scope/container` and a k8s pod slice with a nested container scope still resolve. JSONL carries `cgroup_id`, `container_id`, `container_name`, `container_image`, `uid_ns`, and `in_userns`. `uid` is the init-namespace uid from the kernel; `uid_ns` is that uid through `/proc/<pid>/uid_map`; `in_userns` is 1 when `cred->user_ns` is not the init user namespace. `/status` prints container lines. Prometheus adds `entropy_guard_container_windows_total` for eight containers; a new id replaces the slot with the fewest windows. Existing tgid series are unchanged. A bare 64-hex cgroupfs leaf under `docker/`, `kubepods/`, or `crio` is a container id. `uid_ns` is 0 in the BPF event and filled in userspace.
 - top hot tgids (entropy max, then bytes): comm, latest entropy, warn and action counts, magic-flip count
-- up to 8 recent windows per tgid (`idx` 0 is newest): entropy max, bytes, writes, magic flips
+- up to 8 recent windows per tgid (`idx` 0 is oldest): entropy max, bytes, writes, magic flips
 - last few magic-flip examples (tgid, inode, from, to)
 
-Prometheus names look like `entropy_guard_windows_total`, `entropy_guard_freezes_dry_run_total`, `entropy_guard_freezes_real_total`, `entropy_guard_freezes_allowlisted_total`, `entropy_guard_magic_flips_total`, `entropy_guard_ringbuf_drops_total`, `entropy_guard_ringbuf_lag_bytes`, and `entropy_guard_tgid_series_entropy_max_mbit{tgid,comm,idx}`. The ring keeps 32 tgids. A second emit of the same window (the escalate re-emit) updates that series point instead of counting it twice, and the score for that window is replaced rather than added. `/metrics` is served on its own thread with short read and write deadlines, so a client that stops reading cannot stall the ring-buffer loop.
+Prometheus names look like `entropy_guard_windows_total`, `entropy_guard_high_entropy_windows_total` (threshold `--high-entropy-bits`, default **7.0** millibits 7000 — not 7.5; a 256-byte sample of random data typically sits around 7.1–7.5 and only hits 8.000 if every byte value appears once), `entropy_guard_tgid_score` and `entropy_guard_container_score` (gauges 0–100, top eight), `entropy_guard_freezes_denied_total{reason=}`, `entropy_guard_ringbuf_drops_total`, `entropy_guard_ringbuf_lag_bytes` (**gauge**), `entropy_guard_uptime_seconds`, `entropy_guard_last_update_timestamp_seconds`, `entropy_guard_metrics_last_scrape_timestamp_seconds`, and `entropy_guard_tgid_series_entropy_max_mbit{tgid,comm,idx}` with `idx` 0 oldest. Label cardinality for those series is capped at eight. The ring keeps 32 tgids. A second emit of the same window (the escalate re-emit) updates that series point instead of counting it twice, and the score for that window is replaced rather than added. `/metrics` is served on its own thread with short read and write deadlines, so a client that stops reading cannot stall the ring-buffer loop.
 
 ## Canary files (decoys)
 
@@ -291,7 +295,7 @@ Prometheus names look like `entropy_guard_windows_total`, `entropy_guard_freezes
 - Mode `0644`, owned by the directory owner
 - `--canary-count N` per directory (default **2**)
 
-entropy-guard records inode and the kernel device id (`major << 20 | minor`, not the glibc `st_dev` encoding). A hit is the same inode and either the same device or the same basename. When the process may use fanotify, a close or modify also records the writer tgid. Otherwise inotify and stat still trip the path, and the tgid may be 0 until an LSM event names it. A path trip with a tgid scores that tgid. Files are removed on process exit.
+entropy-guard records inode and the kernel device id (`major << 20 | minor`, not the glibc `st_dev` encoding). A hit is the same inode and either the same device or the same basename. When the process may use fanotify, a close or modify also records the writer tgid. Otherwise inotify and stat still trip the path, and the tgid may be 0 until an LSM event names it. A path trip with a tgid scores that tgid. Files are created and snapshotted first; watches are armed afterwards, and events from the daemon tgid are ignored, so startup does not trip the decoys. Files are removed on process exit.
 
 A canary overrides a comm-only ignore. An exe or cgroup ignore, and `--allow-container` ignore, still suppress the trip, and `nofreeze` still means no `SIGSTOP`. The write hook records the tgid that wrote a canary inode, so an inotify path trip can name that tgid. `mmap` and `splice` do not enter `vfs_write`, so those trips stay at tgid 0.
 
@@ -308,7 +312,7 @@ Without `--freeze`, an action or canary logs `freeze mode=dry_run` (what *would*
 
 - `SIGSTOP` via a pidfd, after checking `/proc/<tgid>/stat` starttime before and after the open. A mismatch means the pid was reused and is not signaled.
 - Never stop pid 1, the daemon, its parents, `sshd`, `systemd*`, or a display server (`Xorg`, `gnome-shell`, `kwin_wayland`, and the same short list). Those log `mode=protected` and are not counted as a freeze.
-- `--cgroup-freeze`: write `cgroup.freeze` on the **container's own** cgroup (the `libpod-`, `docker-`, `containerd-`, or `crio-` scope, or a bare 64-hex cgroupfs leaf). At freeze time the daemon re-reads `/proc/<tgid>/cgroup` and writes only if that leaf is still the container and `cgroup.procs` lists the tgid. A failed or empty parse leaves the pidfd stop as the only action. The daemon does not create a cgroup or move `cgroup.procs`. Root, `user@.service`, `session-*.scope`, `system.slice`, `user.slice`, `init.scope`, `machine.slice`, and `user-UID.slice` are refused; the pidfd stop still runs when `--freeze` is set. A dry-run log names the target (`pid:N` and, when allowed, `cgroup:/sys/fs/cgroup/...`). Paths actually frozen are recorded in `/run/entropy-guard.frozen` and thawed on the next start. `entropy-guard thaw TGID` writes `0` to that `cgroup.freeze` and sends `SIGCONT`.
+- `--cgroup-freeze`: write `cgroup.freeze` on the **container's own** cgroup (the `libpod-`, `docker-`, `containerd-`, or `crio-` scope, walking up from a nested `container` child, or a bare 64-hex cgroupfs leaf). At freeze time the daemon re-reads `/proc/<tgid>/cgroup` and writes only if that leaf is still the container and `cgroup.procs` lists the tgid. A failed or empty parse leaves the pidfd stop as the only action. The daemon does not create a cgroup or move `cgroup.procs`. Root, `user@.service`, `session-*.scope`, `system.slice`, `user.slice`, `init.scope`, `machine.slice`, and `user-UID.slice` are refused; the pidfd stop still runs when `--freeze` is set. A dry-run log names the target (`pid:N` and, when allowed, `cgroup:/sys/fs/cgroup/...`). Aggregate action uses that cgroup, or the parent tgid. Paths actually frozen are recorded in `/run/entropy-guard.frozen` and thawed on the next start. `entropy-guard thaw TGID` writes `0` to that `cgroup.freeze` and sends `SIGCONT`.
 - `--freeze-deny`: insert that tgid into the deny map for 60 seconds. Not blanket deny, and not a single slot.
 - `entropy-guard thaw TGID` sends `SIGCONT` the same way (pidfd + starttime). On exit the daemon thaws every tgid it actually stopped. A reused pid is left alone. Task exit, or a starttime change on the same tgid, clears the score and the deny entry.
 
@@ -334,7 +338,7 @@ dd if=/dev/urandom of=/tmp/eg-high bs=4096 count=2
 dd if=/dev/zero    of=/tmp/eg-low  bs=4096 count=2
 ```
 
-`/dev/urandom` on a 256-byte sample is **high** (typically ~7.0–8.0 bits/byte; small-n Shannon is biased below 8). `/dev/zero` is **0.0**. There is a `scripts/smoke.sh` wrapper (`make smoke`). It skips (exit 0) without BTF or root rather than hanging CI.
+`/dev/urandom` on a 256-byte sample is **high**. The plug-in Shannon estimator on 256 bytes is biased low: 8.000 only if all 256 values appear once; random data typically lands around **7.1–7.5** bits/byte. Thresholds (`--entropy-max-bits`, `--high-entropy-bits`) default to **7.0**, not 7.5, so those windows still count. `/dev/zero` is **0.0**. There is a `scripts/smoke.sh` wrapper (`make smoke`). It skips (exit 0) without BTF or root rather than hanging CI.
 
 Do **not** run ransomware samples.
 
@@ -347,7 +351,7 @@ On each `vfs_write` to a regular file, count bytes/writes. When the sampling pol
 3. Shannon entropy \(H = \log_2 n - \sum c_i \log_2(c_i) / n\) in Q16.16, reported as millibits/byte (`7.984` → `7984`).
 4. Fold that sample into the calling tgid's current window; escalate that tgid if it is ≥ `--escalate-bits`.
 
-This is a **cheap sketch of the sample**, not a cryptographic test and not entropy of the whole write.
+This is a **cheap sketch of the sample**, not a cryptographic test and not entropy of the whole write. Do not raise the high-entropy window threshold to 7.5 expecting urandom-like 256-byte samples to pass it.
 
 ## Layout
 
@@ -367,6 +371,7 @@ src/userspace/entropy-guard.c
 src/userspace/lsm-attach.c
 src/userspace/lsm-attach.h
 src/userspace/score.h        # rolling behaviour score (userspace)
+src/userspace/agg.h          # container/parent/session score rollup
 src/userspace/scope_parse.h  # CLI/config/workstation scope
 src/userspace/scope_load.c   # copy scope maps into the BPF object
 src/userspace/telemetry.h    # in-memory series + Prometheus text
@@ -381,6 +386,7 @@ src/userspace/uidns.h        # /proc uid_map
 src/userspace/iov_sample.h   # first-segment vectored-write sample
 src/userspace/tgid_window.h  # per-tgid count/mean/max (tests)
 examples/workstation.conf    # opt-in desktop scope (same as --scope workstation)
+examples/server.conf         # opt-in server scope (same as --scope server)
 tests/check.h
 tests/test_shannon.c
 tests/test_window.c
