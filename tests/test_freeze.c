@@ -3,6 +3,8 @@
  * Freeze planner: self-skip and dry-run. Does not SIGSTOP other processes.
  */
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
@@ -67,6 +69,30 @@ static void test_dry_run(void)
 		      "session scope refused");
 		CHECK(freeze_cgroup_plan("/system.slice", full, sizeof(full)) == -EPERM,
 		      "system.slice refused");
+	}
+
+	CHECK(freeze_procs_contains("1\n999999\n", 999999), "tgid is a member");
+	CHECK(!freeze_procs_contains("1\n9999990\n", 999999),
+	      "a longer pid is not a prefix match");
+	CHECK(freeze_procs_contains("\t42\n", 42), "leading space");
+	{
+		char state[] = "/tmp/eg-frozen-XXXXXX";
+		int fd = mkstemp(state);
+		FILE *fp;
+
+		CHECK(fd >= 0, "state file");
+		fp = fdopen(fd, "w");
+		CHECK(fp != NULL, "state stream");
+		if (fp) {
+			fputs("/\n/system.slice\n", fp);
+			fclose(fp);
+		} else if (fd >= 0) {
+			close(fd);
+		}
+		freeze_set_state_path(state);
+		freeze_thaw_recorded();
+		CHECK(access(state, F_OK) != 0, "recorded freeze file is removed");
+		freeze_set_state_path(NULL);
 	}
 }
 

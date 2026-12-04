@@ -23,6 +23,11 @@
 #include "freeze.h"
 
 #define CGROUP_ROOT "/sys/fs/cgroup"
+#define FREEZE_STATE_DEFAULT "/run/entropy-guard.frozen"
+
+static char freeze_state_path[256] = FREEZE_STATE_DEFAULT;
+
+static int freeze_cgroup_set(const char *full, int freeze_on);
 
 struct frozen_slot {
 	__u32 tgid;
@@ -91,6 +96,137 @@ int freeze_cgroup_plan(const char *rel, char *full, size_t full_sz)
 	else
 		snprintf(full, full_sz, "%s/%s", CGROUP_ROOT, body);
 	return 0;
+}
+
+int freeze_procs_contains(const char *text, unsigned tgid)
+{
+	const char *p;
+
+	if (!text)
+		return 0;
+	p = text;
+	while (*p) {
+		char *end = NULL;
+		unsigned long v;
+
+		while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+			p++;
+		if (!*p)
+			break;
+		v = strtoul(p, &end, 10);
+		if (end == p) {
+			while (*p && *p != '\n')
+				p++;
+			continue;
+		}
+		if (v == (unsigned long)tgid)
+			return 1;
+		p = end;
+	}
+	return 0;
+}
+
+static int freeze_cgroup_has_tgid(const char *full, unsigned tgid)
+{
+	char path[400];
+	FILE *fp;
+	char line[64];
+	int found = 0;
+
+	if (!full || !full[0] || tgid == 0)
+		return -EINVAL;
+	snprintf(path, sizeof(path), "%s/cgroup.procs", full);
+	fp = fopen(path, "re");
+	if (!fp)
+		return -errno;
+	while (fgets(line, sizeof(line), fp)) {
+		if (freeze_procs_contains(line, tgid)) {
+			found = 1;
+			break;
+		}
+	}
+	fclose(fp);
+	return found;
+}
+
+void freeze_set_state_path(const char *path)
+{
+	if (!path || !path[0])
+		snprintf(freeze_state_path, sizeof(freeze_state_path), "%s",
+			 FREEZE_STATE_DEFAULT);
+	else
+		snprintf(freeze_state_path, sizeof(freeze_state_path), "%s", path);
+}
+
+static void freeze_state_add(const char *full)
+{
+	FILE *fp;
+
+	if (!full || !full[0] || !freeze_state_path[0])
+		return;
+	fp = fopen(freeze_state_path, "a");
+	if (!fp)
+		return;
+	fprintf(fp, "%s\n", full);
+	fclose(fp);
+}
+
+static void freeze_state_del(const char *full)
+{
+	FILE *fp, *out;
+	char line[400];
+	char tmp[280];
+
+	if (!full || !full[0] || !freeze_state_path[0])
+		return;
+	fp = fopen(freeze_state_path, "re");
+	if (!fp)
+		return;
+	snprintf(tmp, sizeof(tmp), "%s.tmp", freeze_state_path);
+	out = fopen(tmp, "we");
+	if (!out) {
+		fclose(fp);
+		return;
+	}
+	while (fgets(line, sizeof(line), fp)) {
+		size_t n = strlen(line);
+
+		if (n && line[n - 1] == '\n')
+			line[--n] = '\0';
+		if (strcmp(line, full) == 0)
+			continue;
+		fprintf(out, "%s\n", line);
+	}
+	fclose(fp);
+	fclose(out);
+	if (rename(tmp, freeze_state_path) != 0)
+		unlink(tmp);
+}
+
+void freeze_thaw_recorded(void)
+{
+	FILE *fp;
+	char line[400];
+
+	if (!freeze_state_path[0])
+		return;
+	fp = fopen(freeze_state_path, "re");
+	if (!fp)
+		return;
+	while (fgets(line, sizeof(line), fp)) {
+		char full[300];
+		size_t n = strlen(line);
+
+		if (n && line[n - 1] == '\n')
+			line[--n] = '\0';
+		if (!line[0])
+			continue;
+		if (freeze_cgroup_plan(line, full, sizeof(full)) != 0)
+			continue;
+		(void)freeze_cgroup_set(full, 0);
+	}
+	fclose(fp);
+	unlink(freeze_state_path);
 }
 
 /* Write cgroup.freeze on a container scope. Does not create or move cgroups. */
@@ -328,8 +464,13 @@ void freeze_forget(__u32 tgid)
 	int i;
 
 	for (i = 0; i < FREEZE_TRACK_MAX; i++) {
-		if (frozen_tab[i].used && frozen_tab[i].tgid == tgid)
-			frozen_tab[i].used = 0;
+		if (!frozen_tab[i].used || frozen_tab[i].tgid != tgid)
+			continue;
+		if (frozen_tab[i].cgroup_path[0]) {
+			(void)freeze_cgroup_set(frozen_tab[i].cgroup_path, 0);
+			freeze_state_del(frozen_tab[i].cgroup_path);
+		}
+		frozen_tab[i].used = 0;
 	}
 }
 
@@ -362,6 +503,7 @@ int thaw_tgid(__u32 tgid, __u64 expect_start)
 			if (frozen_tab[i].used && frozen_tab[i].tgid == tgid &&
 			    frozen_tab[i].cgroup_path[0]) {
 				(void)freeze_cgroup_set(frozen_tab[i].cgroup_path, 0);
+				freeze_state_del(frozen_tab[i].cgroup_path);
 				break;
 			}
 		}
@@ -377,6 +519,11 @@ void freeze_thaw_all(void)
 	for (i = 0; i < FREEZE_TRACK_MAX; i++) {
 		if (!frozen_tab[i].used)
 			continue;
+		if (frozen_tab[i].cgroup_path[0]) {
+			(void)freeze_cgroup_set(frozen_tab[i].cgroup_path, 0);
+			freeze_state_del(frozen_tab[i].cgroup_path);
+			frozen_tab[i].cgroup_path[0] = '\0';
+		}
 		(void)thaw_tgid(frozen_tab[i].tgid, frozen_tab[i].start_ticks);
 		frozen_tab[i].used = 0;
 	}
@@ -470,9 +617,18 @@ int freeze_tgid(const struct freeze_opts *opts, __u32 tgid, const char *comm,
 		stored[0] = '\0';
 		if (opts->cgroup && opts->cgroup_path[0] &&
 		    freeze_cgroup_plan(opts->cgroup_path, stored, sizeof(stored)) == 0) {
-			out->cgroup_err = freeze_cgroup_set(stored, 1);
-			if (out->cgroup_err == 0)
-				full = stored;
+			int mem = freeze_cgroup_has_tgid(stored, tgid);
+
+			if (mem != 1) {
+				out->cgroup_err = mem < 0 ? mem : -ENOENT;
+			} else {
+				freeze_state_add(stored);
+				out->cgroup_err = freeze_cgroup_set(stored, 1);
+				if (out->cgroup_err == 0)
+					full = stored;
+				else
+					freeze_state_del(stored);
+			}
 		}
 		track_frozen(tgid, start, full != NULL, full);
 	}

@@ -443,14 +443,28 @@ static void act_on_tgid(struct tgid_score *s, const char *reason,
 	}
 
 	g_ctx.freeze.cgroup_path[0] = '\0';
-	if (g_ctx.freeze.cgroup && s->cgroup_id) {
-		struct eg_container *c =
-			eg_container_resolve(&g_ctr, s->cgroup_id, s->tgid);
+	if (g_ctx.freeze.cgroup) {
+		char raw[512];
+		struct eg_cg_info live;
 
-		if (c && c->cgroup[0])
-			snprintf(g_ctx.freeze.cgroup_path,
-				 sizeof(g_ctx.freeze.cgroup_path), "%s",
-				 c->cgroup);
+		/* Live /proc cgroup, not the cache. Empty path: pidfd only. */
+		if (eg_proc_cgroup(s->tgid, raw, sizeof(raw)) == 0 &&
+		    eg_cgroup_parse(raw, &live) == 0 && live.container &&
+		    live.id[0] && live.path[0]) {
+			int mismatch = 0;
+
+			if (s->cgroup_id) {
+				struct eg_container *c =
+					eg_container_resolve(&g_ctr, s->cgroup_id, 0);
+
+				if (c && c->id[0] && strcmp(c->id, live.id) != 0)
+					mismatch = 1;
+			}
+			if (!mismatch)
+				snprintf(g_ctx.freeze.cgroup_path,
+					 sizeof(g_ctx.freeze.cgroup_path), "%s",
+					 live.path);
+		}
 	}
 	freeze_tgid(&g_ctx.freeze, s->tgid, s->comm, s->start_ticks, &fr);
 	emit_freeze(s, &fr, reason);
@@ -1480,6 +1494,7 @@ int main(int argc, char **argv)
 	self_tgid = (__u32)getpid();
 	g_ctx.freeze.skip_tgid = self_tgid;
 	freeze_arm(&g_ctx.freeze);
+	freeze_thaw_recorded();
 	if (g_ctx.freeze.enable && !g_ctx.freeze.init_pidns) {
 		fprintf(stderr,
 			"refusing --freeze: this process is not in the init pid namespace\n");

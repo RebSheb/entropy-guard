@@ -71,6 +71,16 @@ int freeze_tgid(const struct freeze_opts *opts, __u32 tgid, const char *comm,
 /* 0 and fills the absolute cgroup dir, or -EPERM when the path is refused. */
 int freeze_cgroup_plan(const char *rel, char *full, size_t full_sz);
 
+/* 1 if a cgroup.procs blob lists tgid as a whole token. */
+int freeze_procs_contains(const char *text, unsigned tgid);
+
+/* Where crash recovery records container cgroups this process froze.
+ * NULL restores /run/entropy-guard.frozen. */
+void freeze_set_state_path(const char *path);
+
+/* Write 0 to each recorded container cgroup.freeze and remove the file. */
+void freeze_thaw_recorded(void);
+
 /* SIGCONT via pidfd after a starttime check, and thaw a container cgroup. */
 int thaw_tgid(__u32 tgid, __u64 expect_start);
 
