@@ -42,7 +42,7 @@ CO-RE eBPF program + userspace reader:
 | Path and process allowlists (opt-in; default still sees every regular file) | Freezing an allowlisted process |
 | Localhost `/metrics` and `entropy-guard status` (JSONL/journald stay the log) | A dashboard or anything that writes the disk on the hot path |
 | Ring buffer: one window summary per tgid interval | Per-write telemetry |
-| journald + JSONL/text under `/var/log/entropy-guard/`; stdout in the foreground | pipes, sockets, mmap, `writev`, io_uring `write_iter` |
+| journald + JSONL/text under `/var/log/entropy-guard/`; stdout in the foreground | pipes, sockets, mmap, io_uring `write_iter` |
 | Regular files only | Blocking unless `--lsm-deny` / `--freeze-deny` names a tgid |
 
 Stack: **C + libbpf** (clang BPF backend + libbpf loader).
@@ -51,10 +51,11 @@ Stack: **C + libbpf** (clang BPF backend + libbpf loader).
 
 Sampling entropy needs the **write buffer**. LSM file hooks (`security_file_permission` / `lsm/file_permission`) are a permission check: they have the file and `MAY_WRITE`, not the bytes. There is no write buffer on LSM, so entropy **stays on VFS fentry**. LSM is the future deny / rename / unlink path, not an entropy source.
 
-- **Entropy (always):** `fentry/vfs_write` — covers `write()` / `pwrite()`. Log-only, never returns `-EPERM`.
+- **Entropy (always):** `fentry/vfs_write` — covers `write()` / `pwrite()`. `fentry/vfs_iter_write` covers `writev` / `pwritev` / `pwritev2` (the first iovec is sampled; the whole iter length counts). A per-CPU owner flag skips `vfs_iter_write` while the same task is inside `vfs_write`, so a kernel that nests them is not counted twice. Log-only, never returns `-EPERM`.
+- **Path scope:** `fentry/security_file_permission` walks dentry ancestors by host dev+inode (`bpf_loop`, depth 24). It does not use `bpf_d_path`.
 - **Deny path (attached, observe-only):** BPF LSM `lsm/file_permission` (kernel `security_file_permission`), `lsm/inode_unlink`, `lsm/inode_rename`. Logs deniable events. Does **not** return `-EPERM` unless `--lsm-deny --lsm-deny-tgid PID` (off by default; blanket deny is refused).
 
-Known coverage gaps (not blockers for a noise study): `vfs_writev` / `pwritev`, io_uring `write_iter`, `mmap` stores, NFS/SMB-specific paths.
+Known coverage gaps (not blockers for a noise study): io_uring `write_iter`, `mmap` stores, NFS/SMB-specific paths. `mmap` and `splice` also leave a path-canary `tgid` at 0, because those paths do not enter `vfs_write`.
 
 ### BPF LSM: enable / disable
 
@@ -127,6 +128,8 @@ cat /sys/kernel/security/lsm          # 'bpf' present ⇒ LSM attach works
 
 Build machine: `clang` with BPF target, `make`, `python3` (embeds the `.bpf.o`), `libbpf` + `libelf` + `zlib` + `libsystemd`.
 
+The dev+inode walk is one `bpf_loop` body, not 24 copies of the rule checks. That is what used to push `eg_file_permission` past the verifier's one-million-instruction cap on newer clang. The object loads with clang 18 and clang 20 on a 6.12 kernel (`tests/test_bpf_load`). Clang 21 and a 7.0 kernel were not available in the environment that produced this tree.
+
 ## Build
 
 ```bash
@@ -153,10 +156,13 @@ make test
 | `tests/test_canary` | Distinctive name check, inode+dev match, temp-dir create + write trip | no |
 | `tests/test_freeze` | Self-skip and dry-run (does not SIGSTOP other processes) | no |
 | `tests/test_magic` | Header classify (PDF, JPEG, PNG, ZIP, ELF, …) and flip rules: type change, high-entropy unknown, zero-fill does not erase | no |
-| `tests/test_scope` | Watch/ignore prefixes, canary-under-ignore, `/tmp` vs `/tmp2`, process ignore vs nofreeze, workstation preset, config lines | no |
+| `tests/test_scope` | Watch/ignore prefixes, canary-under-ignore, `/tmp` vs `/tmp2`, deep paths, dev+inode walk (including a 9th ancestor and fail-open), overlay upperdir, process ignore vs nofreeze, workstation preset, config lines | no |
+| `tests/test_cgroup` | Container cgroup parse (podman rootless, docker, containerd), freeze refusal, image/name allow rules, uid_map | no |
+| `tests/test_pwritev2` | `pwritev2` of two iovecs; the sampler keeps the first 256 bytes of the first segment | no |
 | `tests/test_telemetry` | Per-tgid window series, warn/action/magic counts, Prometheus text, same-ktime merge | no |
-| `tests/test_bpf_load` | `bpf_object__load` of the embedded CO-RE object, maps/program present. **No fentry attach.** | BTF + privilege; otherwise **SKIP** (exit 0) |
+| `tests/test_bpf_load` | `bpf_object__load` of the embedded CO-RE object (verifier), including `eg_file_permission` and `entropy_vfs_iter_write`. **No fentry attach.** | BTF + privilege; otherwise **SKIP** (exit 0) |
 | `make smoke` / `scripts/smoke.sh` | Attach `fentry/vfs_write`, benign `dd` from `/dev/urandom` and `/dev/zero` | BTF **and** root (or `CAP_BPF`+`CAP_PERFMON`). SKIP if missing |
+| `make smoke-podman` / `scripts/smoke-podman.sh` | Dry-run only. Rootless and, with passwordless sudo, rootful podman: postgres and nginx, own layer, named volume, bind mount, dummy `urandom` overwrite and rename to `.locked`. Skips with exit 0 when `podman` is missing | podman; does not pass `--freeze` |
 | `scripts/smoke-lsm.sh` | Observe-only LSM events, then a scoped `--lsm-deny` tgid | BTF, root, and BPF LSM. Not required for `make test` |
 
 Full attach is kernel-only work: `CONFIG_DEBUG_INFO_BTF`, `/sys/kernel/btf/vmlinux`, and root. `make test` stays fast and does not require that.
@@ -219,7 +225,7 @@ Each entropy window and each LSM event updates a per-tgid rolling integer. Decay
 | `magic` | recognised header flipped this window (see below); at most **3** flips count | `--weight-magic` **25** each |
 | `canary` | LSM or path touch of a decoy | **1000** (always action) |
 
-Thresholds: `--score-warn` **40** (log `level=warn`), `--score-action` **80** (log `level=action`, then freeze path). JSONL `signals=` lists which bits contributed to the crossing. One magic flip (25) stays under warn; three (75) stay under action unless entropy or rate also add points. Tune weights if warn is too chatty on backups or compiles.
+Thresholds: `--score-warn` **40** (log `level=warn`), `--score-action` **80** (log `level=action`, then freeze path). **Action requires an entropy signal or a canary.** Rename, unlink, and rewrite add nothing until a window has carried entropy, and a score that is only metadata stays at warn. `comm` `postgres` / `postgres:` / `postgres-`, or a container name/image of `postgres`, does not score rename or unlink at all (checkpoints). Entropy on that writer can still reach action. JSONL `signals=` lists which bits contributed to the crossing. One magic flip (25) stays under warn; three (75) stay under action unless entropy or rate also add points. Tune weights if warn is too chatty on backups or compiles.
 
 ## Magic flips
 
@@ -253,13 +259,14 @@ sudo ./entropy-guard --watch /home --watch /etc --ignore /tmp --ignore /var/log 
 | `--canary-dir PATH` | Forced on even when a parent is ignored. A canary trip still logs. |
 | `--allow-comm NAME=ignore` | Drop that `comm` before the window and before Shannon. A canary hit still scores and can freeze: comm-only ignore is overridden. Exe and cgroup ignore are not. `comm` is 15 bytes and spoofable — prefer `--allow-exe` or `--allow-cgroup` for anything you trust. |
 | `--allow-comm NAME=nofreeze` | Score and alarm, never `SIGSTOP` / cgroup-freeze / scoped deny. Freeze log says `mode=allowlist`. |
+| `--allow-container SPEC` | `id=`, `name=`, or `image=VALUE:ignore` or `:nofreeze`. `image=postgres:16:nofreeze` is one spec (the mode is the last colon). Ignore drops scoring for that container. |
 | `--allow-exe PATH=MODE` | Full executable path (not a prefix). |
 | `--allow-cgroup ID\|PATH=MODE` | cgroup v2 id, or a cgroup directory (its inode, which is what the kernel reports). |
 | `--scope workstation` | Same rules as `examples/workstation.conf`. |
 
-`ignore` wins over `nofreeze` if both could match, except a canary trip: comm-only ignore does not hide it, and a matching `nofreeze` rule still blocks the freeze. Each rule sets one of comm, exe, or cgroup. Paths must be absolute, at most 8 components, 31 bytes each, 24 path rules and 16 process rules.
+`ignore` wins over `nofreeze` if both could match, except a canary trip: comm-only ignore does not hide it, and a matching `nofreeze` rule still blocks the freeze. Each process rule sets one of comm, exe, or cgroup. String path rules are absolute, at most 8 components, 31 bytes each, 24 path rules and 16 process rules. A longer path (a rootless volume is often 9 components, and a 64-hex directory name does not fit in 31 bytes) is kept as a deep path and matched only by dev+inode.
 
-Path filtering is mount-aware. `security_file_permission` calls `bpf_d_path` and caches a keep/drop verdict per inode and device. `bpf_d_path` is not allowed on `fentry/vfs_write`, so the write probe only consults that cache. A cache miss is kept (the first write of an inode can race the permission hook, and files touched before attach are kept until the next permission check). A path deeper than 8 components, or one that does not resolve from `/`, is kept even when a watch list is set. The executable allowlist still walks the mount-relative dentry chain, so `--allow-exe` can miss a binary that lives on another mount.
+Path filtering uses the host kernel dev+inode of each watch, ignore, and canary directory, plus the overlay `upperdir` when `/proc/self/mountinfo` shows an overlay covering that path. The probe walks `d_parent` up to 24 times with `bpf_loop` and looks each ancestor up in a hash map. `bpf_d_path` is writer-mount-namespace relative, so it is not used: a host `--watch` would otherwise drop container writes. A bind mount or named volume shares the directory inode with the host path, so the walk matches without crossing `struct mount`. An overlay copy-up matches the upper directory inode. A walk that stops before the root with no match fails open (the write is kept). A finished walk with watches and no match is dropped. A cache miss is kept. The executable allowlist still walks the mount-relative dentry chain, so `--allow-exe` can miss a binary that lives on another mount.
 
 Workstation preset (not loaded unless you ask): watch `/home`, `/root`, `/etc`, `/opt`, `/srv`, `/var/lib`; ignore `/tmp`, `/var/tmp`, `/run`, `/dev/shm`, `/var/cache`, `/var/log`; nofreeze `firefox`, `firefox-esr`, `chrome`, `chromium`, `systemd-journal`; ignore `updatedb`, `apt`, `dpkg`. Config file lines are `watch|ignore|canary PATH` and `allow-comm|allow-exe|allow-cgroup SPEC ignore|nofreeze`. Apply order: preset, then `--config`, then the CLI flags, then canary directories.
 
@@ -268,6 +275,7 @@ Workstation preset (not loaded unless you ask): watch `/home`, `/root`, `/etc`, 
 JSONL and journald stay the source of truth (one object per window, magic flip, score, canary, freeze). The in-memory view is for a human or a scraper on the same machine, and it is not written to disk on the write path:
 
 - counters: windows, canary trips, freezes dry-run vs real vs allowlisted, magic flips, warns, actions, ring-buffer drops, unread ring bytes
+- container identity: `bpf_get_current_cgroup_id` on each window and LSM event. Userspace maps docker, podman (rootful and rootless `user@UID.service/.../libpod-<id>.scope`), and containerd/crio scopes to an id, name, and image (cached). JSONL carries `cgroup_id`, `container_id`, `container_name`, `container_image`, `uid_ns`, and `in_userns`. `uid` is the init-namespace uid from the kernel; `uid_ns` is that uid through `/proc/<pid>/uid_map`; `in_userns` is 1 when `cred->user_ns` is not the init user namespace. `/status` prints container lines. Prometheus adds `entropy_guard_container_windows_total` for the first eight containers only; existing tgid series are unchanged.
 - top hot tgids (entropy max, then bytes): comm, latest entropy, warn and action counts, magic-flip count
 - up to 8 recent windows per tgid (`idx` 0 is newest): entropy max, bytes, writes, magic flips
 - last few magic-flip examples (tgid, inode, from, to)
@@ -285,7 +293,7 @@ Prometheus names look like `entropy_guard_windows_total`, `entropy_guard_freezes
 
 entropy-guard records inode and the kernel device id (`major << 20 | minor`, not the glibc `st_dev` encoding). A hit is the same inode and either the same device or the same basename. When the process may use fanotify, a close or modify also records the writer tgid. Otherwise inotify and stat still trip the path, and the tgid may be 0 until an LSM event names it. A path trip with a tgid scores that tgid. Files are removed on process exit.
 
-A canary overrides a comm-only ignore. An exe or cgroup ignore still suppresses the trip, and `nofreeze` still means no `SIGSTOP`.
+A canary overrides a comm-only ignore. An exe or cgroup ignore, and `--allow-container` ignore, still suppress the trip, and `nofreeze` still means no `SIGSTOP`. The write hook records the tgid that wrote a canary inode, so an inotify path trip can name that tgid. `mmap` and `splice` do not enter `vfs_write`, so those trips stay at tgid 0.
 
 Put canaries in directories Rob actually cares about (home, documents), not only `/tmp`, so a real encryptor would hit them. They are decoys; do not store secrets in them. Indexers that rewrite files in those dirs can false-trip — start without `--freeze`.
 
@@ -300,7 +308,7 @@ Without `--freeze`, an action or canary logs `freeze mode=dry_run` (what *would*
 
 - `SIGSTOP` via a pidfd, after checking `/proc/<tgid>/stat` starttime before and after the open. A mismatch means the pid was reused and is not signaled.
 - Never stop pid 1, the daemon, its parents, `sshd`, `systemd*`, or a display server (`Xorg`, `gnome-shell`, `kwin_wayland`, and the same short list). Those log `mode=protected` and are not counted as a freeze.
-- `--cgroup-freeze`: best-effort cgroup v2 freezer (`/sys/fs/cgroup/entropy-guard-freeze/<tgid>`). No extra libraries. Fails open to SIGSTOP if the hierarchy will not take the task.
+- `--cgroup-freeze`: write `cgroup.freeze` on the **container's own** cgroup (the `libpod-`, `docker-`, `containerd-`, or `crio-` scope). The daemon does not create a cgroup or move `cgroup.procs`. Root, `user@.service`, `session-*.scope`, `system.slice`, `user.slice`, `init.scope`, `machine.slice`, and `user-UID.slice` are refused; the pidfd stop still runs when `--freeze` is set. A dry-run log names the target (`pid:N` and, when allowed, `cgroup:/sys/fs/cgroup/...`). `entropy-guard thaw TGID` writes `0` to that `cgroup.freeze` and sends `SIGCONT`.
 - `--freeze-deny`: insert that tgid into the deny map for 60 seconds. Not blanket deny, and not a single slot.
 - `entropy-guard thaw TGID` sends `SIGCONT` the same way (pidfd + starttime). On exit the daemon thaws every tgid it actually stopped. A reused pid is left alone. Task exit, or a starttime change on the same tgid, clears the score and the deny entry.
 
@@ -365,8 +373,12 @@ src/userspace/telemetry.h    # in-memory series + Prometheus text
 src/userspace/metrics.c      # localhost /metrics and /status
 src/userspace/canary.c       # decoy files + inode/path watch
 src/userspace/canary.h
-src/userspace/freeze.c       # SIGSTOP + optional cgroup v2 freezer
+src/userspace/freeze.c       # SIGSTOP + optional container cgroup.freeze
 src/userspace/freeze.h
+src/userspace/cgroup_path.h  # container cgroup parse + freeze refusal
+src/userspace/container.h    # cgroup id → id/name/image cache
+src/userspace/uidns.h        # /proc uid_map
+src/userspace/iov_sample.h   # first-segment vectored-write sample
 src/userspace/tgid_window.h  # per-tgid count/mean/max (tests)
 examples/workstation.conf    # opt-in desktop scope (same as --scope workstation)
 tests/check.h
@@ -378,9 +390,12 @@ tests/test_canary.c
 tests/test_freeze.c
 tests/test_magic.c
 tests/test_scope.c
+tests/test_cgroup.c
+tests/test_pwritev2.c
 tests/test_telemetry.c
 tests/test_bpf_load.c
 scripts/embed.py
 scripts/smoke.sh          # attach smoke; needs BTF + root
+scripts/smoke-podman.sh   # dry-run podman smoke; skips if podman is missing
 scripts/smoke-lsm.sh      # LSM observe + scoped deny; needs BPF LSM
 ```
