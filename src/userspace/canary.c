@@ -31,6 +31,35 @@ void canary_set_init(struct canary_set *set)
 	set->fan_fd = -1;
 }
 
+static __u32 pid_tgid(__u32 pid)
+{
+	char path[64], buf[256];
+	FILE *fp;
+	__u32 tgid = pid;
+
+	if (!pid)
+		return 0;
+	snprintf(path, sizeof(path), "/proc/%u/status", pid);
+	fp = fopen(path, "re");
+	if (!fp)
+		return pid;
+	while (fgets(buf, sizeof(buf), fp)) {
+		if (sscanf(buf, "Tgid: %u", &tgid) == 1)
+			break;
+	}
+	fclose(fp);
+	return tgid;
+}
+
+int canary_pid_is_self(const struct canary_set *set, __u32 pid)
+{
+	if (!set || !set->skip_tgid || !pid)
+		return 0;
+	if (pid == set->skip_tgid)
+		return 1;
+	return pid_tgid(pid) == set->skip_tgid;
+}
+
 __u32 canary_kdev(unsigned long long dev)
 {
 	return ((__u32)major((dev_t)dev) << 20) | (__u32)minor((dev_t)dev);
@@ -239,9 +268,9 @@ int canary_add_dir(struct canary_set *set, const char *dir, unsigned count)
 			strerror(errno));
 		return -1;
 	}
-	(void)ensure_inotify(set);
-	(void)ensure_fanotify(set, dir);
-
+	/* Watches are installed in canary_arm after every file is snapshotted.
+	 * Arming first would trip the daemon's own create/close.
+	 */
 	for (i = 0; i < count; i++) {
 		struct canary *c;
 		unsigned char rnd[8];
@@ -312,11 +341,78 @@ int canary_add_dir(struct canary_set *set, const char *dir, unsigned count)
 			unlink(c->path);
 			return -1;
 		}
-		watch_one(set, c);
 		fprintf(stderr, "entropy-guard canary: decoy %s (inode=%llu)\n",
 			c->path, (unsigned long long)c->ino);
 		set->n++;
 	}
+	return 0;
+}
+
+static void drain_watch_fds(struct canary_set *set)
+{
+	if (set->fan_fd >= 0) {
+		char fbuf[4096];
+		ssize_t n;
+
+		while ((n = read(set->fan_fd, fbuf, sizeof(fbuf))) > 0) {
+			struct fanotify_event_metadata *meta =
+				(struct fanotify_event_metadata *)fbuf;
+
+			while (FAN_EVENT_OK(meta, n)) {
+				if (meta->fd >= 0)
+					close(meta->fd);
+				meta = FAN_EVENT_NEXT(meta, n);
+			}
+		}
+	}
+	if (set->inotify_fd >= 0) {
+		char buf[4096];
+
+		while (read(set->inotify_fd, buf, sizeof(buf)) > 0)
+			;
+	}
+}
+
+int canary_arm(struct canary_set *set)
+{
+	unsigned i;
+	char dirs[CANARY_MAX][CANARY_PATH_LEN];
+	unsigned ndir = 0;
+
+	if (!set)
+		return -1;
+	if (set->armed)
+		return 0;
+	(void)ensure_inotify(set);
+	for (i = 0; i < set->n; i++) {
+		char dir[CANARY_PATH_LEN];
+		char *slash;
+		unsigned d;
+		int seen = 0;
+
+		if (snapshot(&set->items[i]) != 0)
+			continue;
+		snprintf(dir, sizeof(dir), "%s", set->items[i].path);
+		slash = strrchr(dir, '/');
+		if (!slash || slash == dir)
+			continue;
+		*slash = '\0';
+		for (d = 0; d < ndir; d++) {
+			if (strcmp(dirs[d], dir) == 0) {
+				seen = 1;
+				break;
+			}
+		}
+		if (!seen && ndir < CANARY_MAX) {
+			snprintf(dirs[ndir], sizeof(dirs[ndir]), "%s", dir);
+			ndir++;
+		}
+		watch_one(set, &set->items[i]);
+	}
+	for (i = 0; i < ndir; i++)
+		(void)ensure_fanotify(set, dirs[i]);
+	drain_watch_fds(set);
+	set->armed = 1;
 	return 0;
 }
 
@@ -342,6 +438,7 @@ void canary_teardown(struct canary_set *set)
 		set->fan_fd = -1;
 	}
 	set->n = 0;
+	set->armed = 0;
 }
 
 static struct canary *mark_tripped(struct canary *c, const char *why)
@@ -393,17 +490,26 @@ struct canary *canary_poll_path(struct canary_set *set)
 					struct stat st;
 
 					if (fstat(meta->fd, &st) == 0) {
-						struct canary *c = canary_match_inode(
-							set, (__u64)st.st_ino,
-							canary_kdev((unsigned long long)
-									    st.st_dev),
-							(__u32)meta->pid, NULL);
+						__u32 pid = (__u32)meta->pid;
 
-						if (c) {
+						if (canary_pid_is_self(set, pid)) {
 							close(meta->fd);
-							hit = mark_tripped(c, "fanotify");
-							if (hit)
-								return hit;
+							meta = FAN_EVENT_NEXT(meta, n);
+							continue;
+						}
+						{
+							struct canary *c = canary_match_inode(
+								set, (__u64)st.st_ino,
+								canary_kdev((unsigned long long)
+										    st.st_dev),
+								pid, NULL);
+
+							if (c) {
+								close(meta->fd);
+								hit = mark_tripped(c, "fanotify");
+								if (hit)
+									return hit;
+							}
 						}
 					}
 					close(meta->fd);

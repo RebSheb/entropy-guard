@@ -79,13 +79,17 @@ static void test_create_and_stat_trip(void)
 		return;
 	}
 	canary_set_init(&set);
+	set.skip_tgid = (__u32)getpid();
 	CHECK_EQ_U(canary_add_dir(&set, dir, 1), 0);
 	CHECK_EQ_U(set.n, 1);
 	CHECK(canary_name_is_ours(set.items[0].path), "created name");
 	CHECK(set.items[0].ino != 0, "inode recorded");
+	CHECK_EQ_U(canary_arm(&set), 0);
 
 	hit = canary_poll_path(&set);
-	CHECK(hit == NULL, "untouched canary should not trip");
+	CHECK(hit == NULL, "creation by the daemon tgid must not trip");
+	CHECK(canary_pid_is_self(&set, (__u32)getpid()), "skip_tgid is self");
+	set.skip_tgid = 0;
 
 	fd = open(set.items[0].path, O_RDONLY);
 	if (fd >= 0) {
