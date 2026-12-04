@@ -13,6 +13,10 @@
 #include <bpf/bpf.h>
 
 #include "lsm-attach.h"
+#include "container.h"
+#include "uidns.h"
+
+static struct eg_container_cache lsm_ctr;
 
 extern const unsigned char lsm_bpf_o[];
 extern const unsigned int lsm_bpf_o_len;
@@ -103,31 +107,56 @@ static int handle_lsm_event(void *ctx, void *data, size_t data_sz)
 	maj = dev_major(e->dev);
 	min = dev_minor(e->dev);
 	json_escape(e->comm, comm, sizeof(comm));
+	{
+		struct eg_container *c =
+			eg_container_resolve(&lsm_ctr, e->cgroup_id, e->tgid);
+		unsigned uid_ns = e->uid;
+		int in_ns = e->in_userns;
+		unsigned mapped = e->uid;
+		int mapped_ns = 0;
+		const char *cid = c && c->id[0] ? c->id : "";
+		const char *cname = c && c->name[0] ? c->name : "";
+		const char *cimage = c && c->image[0] ? c->image : "";
 
-	if (st->text_out) {
-		printf("lsm ktime_ns=%llu op=%s pid=%u tgid=%u uid=%u comm=%s mask=0x%x inode=%llu inode2=%llu dev=%u:%u denied=%u name=%s name2=%s\n",
-		       (unsigned long long)e->ktime_ns, op_name(e->op), e->pid,
-		       e->tgid, e->uid, comm[0] ? comm : e->comm, e->mask,
-		       (unsigned long long)e->inode,
-		       (unsigned long long)e->inode2, maj, min, e->denied,
-		       e->name[0] ? e->name : "-",
-		       e->name2[0] ? e->name2 : "-");
-		fflush(stdout);
-	}
+		if (eg_uid_map_of_tgid(e->tgid, e->uid, &mapped, &mapped_ns) == 0) {
+			uid_ns = mapped;
+			in_ns = e->in_userns || mapped_ns;
+		}
 
-	if (st->jsonl_fp) {
-		char n1[LSM_NAME_LEN * 2], n2[LSM_NAME_LEN * 2];
+		if (st->text_out) {
+			printf("lsm ktime_ns=%llu op=%s pid=%u tgid=%u uid=%u uid_ns=%u in_userns=%d comm=%s mask=0x%x inode=%llu inode2=%llu dev=%u:%u denied=%u name=%s name2=%s cgroup=%llu container=%s image=%s\n",
+			       (unsigned long long)e->ktime_ns, op_name(e->op),
+			       e->pid, e->tgid, e->uid, uid_ns, in_ns,
+			       comm[0] ? comm : e->comm, e->mask,
+			       (unsigned long long)e->inode,
+			       (unsigned long long)e->inode2, maj, min, e->denied,
+			       e->name[0] ? e->name : "-",
+			       e->name2[0] ? e->name2 : "-",
+			       (unsigned long long)e->cgroup_id,
+			       cid[0] ? cid : "-", cimage[0] ? cimage : "-");
+			fflush(stdout);
+		}
 
-		json_escape(e->name, n1, sizeof(n1));
-		json_escape(e->name2, n2, sizeof(n2));
-		fprintf(st->jsonl_fp,
-			"{\"kind\":\"lsm\",\"ktime_ns\":%llu,\"op\":\"%s\",\"pid\":%u,\"tgid\":%u,\"uid\":%u,\"comm\":\"%s\",\"mask\":%u,\"inode\":%llu,\"inode2\":%llu,\"dev\":\"%u:%u\",\"denied\":%u,\"name\":\"%s\",\"name2\":\"%s\"}\n",
-			(unsigned long long)e->ktime_ns, op_name(e->op), e->pid,
-			e->tgid, e->uid, comm, e->mask,
-			(unsigned long long)e->inode,
-			(unsigned long long)e->inode2, maj, min, e->denied, n1,
-			n2);
-		fflush(st->jsonl_fp);
+		if (st->jsonl_fp) {
+			char n1[LSM_NAME_LEN * 2], n2[LSM_NAME_LEN * 2];
+			char jid[160], jname[160], jimage[288];
+
+			json_escape(e->name, n1, sizeof(n1));
+			json_escape(e->name2, n2, sizeof(n2));
+			json_escape(cid, jid, sizeof(jid));
+			json_escape(cname, jname, sizeof(jname));
+			json_escape(cimage, jimage, sizeof(jimage));
+			fprintf(st->jsonl_fp,
+				"{\"kind\":\"lsm\",\"ktime_ns\":%llu,\"op\":\"%s\",\"pid\":%u,\"tgid\":%u,\"uid\":%u,\"uid_ns\":%u,\"in_userns\":%s,\"comm\":\"%s\",\"mask\":%u,\"inode\":%llu,\"inode2\":%llu,\"dev\":\"%u:%u\",\"denied\":%u,\"name\":\"%s\",\"name2\":\"%s\",\"cgroup_id\":%llu,\"container_id\":\"%s\",\"container_name\":\"%s\",\"container_image\":\"%s\"}\n",
+				(unsigned long long)e->ktime_ns, op_name(e->op),
+				e->pid, e->tgid, e->uid, uid_ns,
+				in_ns ? "true" : "false", comm, e->mask,
+				(unsigned long long)e->inode,
+				(unsigned long long)e->inode2, maj, min, e->denied,
+				n1, n2, (unsigned long long)e->cgroup_id, jid,
+				jname, jimage);
+			fflush(st->jsonl_fp);
+		}
 	}
 
 	if (st->on_event)

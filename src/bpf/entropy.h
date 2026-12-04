@@ -59,6 +59,10 @@ struct entropy_event {
 	__u8 nofreeze; /* score, but userspace must not freeze this tgid */
 	__u8 _pad2;
 	char comm[ENTROPY_COMM_LEN];
+	__u64 cgroup_id; /* bpf_get_current_cgroup_id, 0 if unknown */
+	__u32 uid_ns; /* uid inside the task user namespace; 0 if not filled */
+	__u8 in_userns; /* 1 if cred->user_ns is not the init user namespace */
+	__u8 _pad3[3];
 };
 
 #endif /* ENTROPY_GUARD_ENTROPY_H */

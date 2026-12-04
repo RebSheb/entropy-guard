@@ -48,9 +48,36 @@ struct dentry___eg {
 	struct qstr___eg d_name;
 } __attribute__((preserve_access_index));
 
+struct user_namespace___eg {
+	struct user_namespace___eg *parent;
+} __attribute__((preserve_access_index));
+
+struct cred___eg {
+	struct user_namespace___eg *user_ns;
+} __attribute__((preserve_access_index));
+
+struct task_struct___eg {
+	struct cred___eg *real_cred;
+} __attribute__((preserve_access_index));
+
 struct file;
 struct inode;
 struct dentry;
+
+static __always_inline __u8 eg_in_userns(void)
+{
+	struct task_struct___eg *t = (void *)bpf_get_current_task_btf();
+	struct user_namespace___eg *ns;
+
+	if (!t)
+		return 0;
+	if (!bpf_core_field_exists(t->real_cred))
+		return 0;
+	ns = BPF_CORE_READ(t, real_cred, user_ns);
+	if (!ns)
+		return 0;
+	return BPF_CORE_READ(ns, parent) ? 1 : 0;
+}
 
 #ifndef S_IFMT
 #define S_IFMT 00170000
@@ -158,7 +185,12 @@ static __always_inline void lsm_note_drop(void)
 __attribute__((noinline))
 static int lsm_ret(int denied)
 {
-	if (denied)
+	/* volatile keeps the branch. Clang otherwise emits `return -denied`,
+	 * and the verifier rejects that scalar at an LSM exit.
+	 */
+	volatile int d = denied;
+
+	if (d)
 		return -LSM_EPERM;
 	return 0;
 }
@@ -205,6 +237,9 @@ static __always_inline void emit_lsm(struct inode___eg *inode,
 	copy_dname(old_d, e->name);
 	copy_dname(new_d, e->name2);
 	bpf_get_current_comm(&e->comm, sizeof(e->comm));
+	e->cgroup_id = bpf_get_current_cgroup_id();
+	e->uid_ns = 0;
+	e->in_userns = eg_in_userns();
 	bpf_ringbuf_submit(e, 0);
 }
 

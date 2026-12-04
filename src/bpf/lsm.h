@@ -48,6 +48,10 @@ struct lsm_event {
 	char comm[LSM_COMM_LEN];
 	char name[LSM_NAME_LEN];  /* rename old basename; empty otherwise */
 	char name2[LSM_NAME_LEN]; /* rename new basename */
+	__u64 cgroup_id;
+	__u32 uid_ns;
+	__u8 in_userns;
+	__u8 _pad3[3];
 };
 
 #endif /* ENTROPY_GUARD_LSM_H */

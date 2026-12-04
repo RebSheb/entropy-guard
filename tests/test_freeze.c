@@ -5,6 +5,7 @@
 
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
 
 #include "freeze.h"
 #include "check.h"
@@ -41,6 +42,32 @@ static void test_dry_run(void)
 	CHECK(!r.skipped_self, "foreign tgid");
 	CHECK(!r.refused, "dd is not protected");
 	CHECK_EQ_U(r.sigstop_err, 0);
+	CHECK(strncmp(r.target, "pid:999999", 10) == 0, "dry-run names the pid");
+
+	o.cgroup = true;
+	snprintf(o.cgroup_path, sizeof(o.cgroup_path),
+		 "/system.slice/libpod-%s.scope",
+		 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+	CHECK_EQ_U(freeze_tgid(&o, 999999, "dd", 0, &r), 0);
+	CHECK(r.dry_run, "container cgroup dry-run");
+	CHECK(strstr(r.target, "cgroup:/sys/fs/cgroup/") != NULL,
+	      "dry-run names the container cgroup");
+	CHECK(strstr(r.target, "libpod-") != NULL, "libpod scope in the target");
+
+	{
+		char full[300];
+
+		CHECK(freeze_cgroup_plan("/", full, sizeof(full)) == -EPERM,
+		      "root cgroup refused");
+		CHECK(freeze_cgroup_plan("/user.slice/user-1000.slice/user@1000.service",
+					 full, sizeof(full)) == -EPERM,
+		      "user service refused");
+		CHECK(freeze_cgroup_plan("/user.slice/user-1000.slice/session-1.scope",
+					 full, sizeof(full)) == -EPERM,
+		      "session scope refused");
+		CHECK(freeze_cgroup_plan("/system.slice", full, sizeof(full)) == -EPERM,
+		      "system.slice refused");
+	}
 }
 
 static void test_protected_and_pidns(void)

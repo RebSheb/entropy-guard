@@ -2,11 +2,13 @@
  *
  * Path and process scope. Pure comparisons shared by the probe and tests.
  *
- * Path rules are directory prefixes on '/' components (so /tmp does not
- * match /tmp2). A canary prefix wins over an ignore of a parent. The
- * probe resolves an absolute path (mount-aware) and caches the verdict
- * per inode. A path that is not anchored at the root, or that runs past
- * EG_SCOPE_DEPTH components, fails open: the write is kept.
+ * String rules are directory prefixes on '/' components (so /tmp does not
+ * match /tmp2). A canary wins over an ignore of a parent. The probe does
+ * not use bpf_d_path for the decision: that string is relative to the
+ * writer's mount namespace, so a host --watch drops container writes.
+ * Userspace stats each rule (and an overlay upperdir) at load and the
+ * probe walks dentry ancestors by host dev+inode, up to EG_WALK_DEPTH.
+ * A walk that stops early fails open: the write is kept.
  *
  * Process rules are comm (15 characters plus NUL), full exe path, or
  * cgroup id. IGNORE beats NOFREEZE.
@@ -27,6 +29,11 @@
 #define EG_SCOPE_RULES 24
 #define EG_PROC_RULES 16
 #define EG_COMM_LEN ENTROPY_COMM_LEN
+/* Rootless volume and overlay-upper chains run past 8 components. */
+#define EG_WALK_DEPTH 24
+#define EG_INO_RULES 48
+#define EG_DEEP_PATHS 24
+#define EG_DEEP_PATH_LEN 512
 
 enum eg_path_kind {
 	EG_PATH_NONE = 0,
@@ -46,10 +53,13 @@ struct eg_scope_cfg {
 	__u32 nwatch;
 	__u32 nproc;
 	__u16 magic_high_mbit;
-	__u8 path_filter; /* 1 if any path rule is installed */
+	__u8 path_filter; /* 1 if any string path rule is installed */
 	__u8 check_exe; /* 1 if any process rule matches an exe path */
 	__u8 check_cgroup;
-	__u8 _pad[3];
+	__u8 ino_filter; /* 1 if dev+inode rules are installed */
+	__u8 _pad[2];
+	__u32 nino;
+	__u32 nwatch_ino; /* watch rules among ino_rules; BPF uses this */
 };
 
 struct eg_path_rule {
@@ -59,6 +69,19 @@ struct eg_path_rule {
 	__u8 kind;
 	__u8 ncomp;
 	__u8 _pad[6];
+};
+
+/* Host dev (kernel dev_t) + inode. kind is eg_path_kind. */
+struct eg_ino_key {
+	__u64 ino;
+	__u32 dev;
+	__u32 _pad;
+};
+
+struct eg_ino_rule {
+	struct eg_ino_key key;
+	__u8 kind;
+	__u8 _pad[7];
 };
 
 struct eg_proc_rule {
@@ -131,7 +154,7 @@ static __always_inline __u64 eg_mix(__u64 h, __u64 comp)
 }
 
 /* Fill prefix_hash[i] for i in 0..n-1. No-op unless the walk reached root. */
-__attribute__((noinline)) static void eg_walk_hash(struct eg_walk *w)
+__attribute__((noinline)) __attribute__((unused)) static void eg_walk_hash(struct eg_walk *w)
 {
 	__u64 h = EG_FNV_OFF;
 
@@ -251,7 +274,7 @@ __attribute__((noinline)) static int eg_comm_eq(const char *rule, const char *co
 }
 
 /* Root prefix. Requires the walk reached the filesystem root. */
-__attribute__((noinline)) static int eg_path_is_prefix(const struct eg_path_rule *r,
+__attribute__((noinline)) __attribute__((unused)) static int eg_path_is_prefix(const struct eg_path_rule *r,
 						      const struct eg_walk *w)
 {
 	__u64 got = 0;
@@ -322,6 +345,48 @@ static __always_inline int eg_scope_decide(int canary, int ignored, int watched,
 	if (nwatch && !watched)
 		return 0;
 	return 1;
+}
+
+static __always_inline int eg_ino_key_eq(const struct eg_ino_key *a,
+					const struct eg_ino_key *b)
+{
+	return a && b && a->ino && a->ino == b->ino && a->dev == b->dev;
+}
+
+/* anc[0] is the file. reached_root is 1 only when the walk finished.
+ * An unfinished walk with no match fails open (keep). A canary or ignore
+ * already seen still applies.
+ */
+static __always_inline int eg_ino_keep(const struct eg_ino_rule *rules, __u32 nrule,
+				      __u32 nwatch, const struct eg_ino_key *anc,
+				      __u32 nanc, int reached_root)
+{
+	int canary = 0, ignored = 0, watched = 0;
+	__u32 i, j;
+
+	if (!rules || nrule == 0)
+		return 1;
+	if (!anc || nanc == 0)
+		return 1;
+	if (nrule > EG_INO_RULES)
+		nrule = EG_INO_RULES;
+	if (nanc > EG_WALK_DEPTH)
+		nanc = EG_WALK_DEPTH;
+	for (i = 0; i < nanc; i++) {
+		for (j = 0; j < nrule; j++) {
+			if (!eg_ino_key_eq(&rules[j].key, &anc[i]))
+				continue;
+			if (rules[j].kind == EG_PATH_CANARY)
+				canary = 1;
+			else if (rules[j].kind == EG_PATH_IGNORE)
+				ignored = 1;
+			else if (rules[j].kind == EG_PATH_WATCH)
+				watched = 1;
+		}
+	}
+	if (!reached_root && !canary && !ignored && !watched)
+		return 1;
+	return eg_scope_decide(canary, ignored, watched, nwatch, 1);
 }
 
 /*

@@ -100,6 +100,8 @@ static void test_lsm_signals(void)
 
 	memset(&prior, 0, sizeof(prior));
 	rw = fake_lsm(LSM_OP_FILE_PERMISSION, NULL, NULL);
+	CHECK_EQ_U(score_from_lsm(&rw, &prior, &cfg, &sigs), 0);
+	prior.entropy_seen = 1;
 	CHECK_EQ_U(score_from_lsm(&rw, &prior, &cfg, &sigs), cfg.w_rewrite);
 	CHECK_EQ_U(sigs, SCORE_SIG_REWRITE);
 
@@ -121,6 +123,13 @@ static void test_lsm_signals(void)
 	CHECK_EQ_U(score_from_lsm(&unhot, &prior, &cfg, &sigs),
 		   cfg.w_unlink_hot);
 	CHECK_EQ_U(sigs, SCORE_SIG_UNLINK_HOT);
+
+	prior.quiet_meta = 1;
+	CHECK_EQ_U(score_from_lsm(&un, &prior, &cfg, &sigs), 0);
+	CHECK_EQ_U(score_from_lsm(&rn_ext, &prior, &cfg, &sigs), 0);
+	prior.quiet_meta = 0;
+	memcpy(un.comm, "postgres", 9);
+	CHECK_EQ_U(score_from_lsm(&un, &prior, &cfg, &sigs), 0);
 }
 
 static void test_rolling_and_thresholds(void)
@@ -138,11 +147,11 @@ static void test_rolling_and_thresholds(void)
 	pts = score_from_window(&hot, &cfg, &sigs);
 	score_add(s, &cfg, pts, sigs, 1000, 0, "dd");
 	CHECK(s->score >= cfg.warn, "one hot window reaches warn");
-	CHECK_EQ_U(score_level_of(s->score, &cfg), SCORE_LEVEL_WARN);
+	CHECK_EQ_U(score_level_for(s, &cfg), SCORE_LEVEL_WARN);
 
 	score_add(s, &cfg, pts, sigs, 1000, 0, "dd");
 	CHECK(s->score >= cfg.action, "two hot windows reach action");
-	CHECK_EQ_U(score_level_of(s->score, &cfg), SCORE_LEVEL_ACTION);
+	CHECK_EQ_U(score_level_for(s, &cfg), SCORE_LEVEL_ACTION);
 
 	s->last_ns = 1;
 	score_decay(s, &cfg, 1 + 4 * SCORE_NS_PER_DECAY);
@@ -187,7 +196,29 @@ static void test_canary_always_action(void)
 	score_table_init(&tab);
 	s = score_get(&tab, 7);
 	score_add(s, &cfg, cfg.w_canary, SCORE_SIG_CANARY, 50, 0, "evil");
-	CHECK_EQ_U(score_level_of(s->score, &cfg), SCORE_LEVEL_ACTION);
+	CHECK_EQ_U(score_level_for(s, &cfg), SCORE_LEVEL_ACTION);
+}
+
+static void test_metadata_needs_entropy(void)
+{
+	struct score_cfg cfg = score_cfg_default();
+	struct score_table tab;
+	struct tgid_score *s;
+	struct lsm_event un;
+	int i;
+
+	score_table_init(&tab);
+	s = score_get(&tab, 3);
+	un = fake_lsm(LSM_OP_INODE_UNLINK, "a.txt", NULL);
+	for (i = 0; i < 12; i++)
+		CHECK_EQ_U(score_from_lsm(&un, s, &cfg, NULL), 0);
+	CHECK_EQ_U(s->score, 0);
+	CHECK(score_level_for(s, &cfg) != SCORE_LEVEL_ACTION,
+	      "unlink alone is not action");
+	s->score = 96;
+	CHECK_EQ_U(score_level_for(s, &cfg), SCORE_LEVEL_WARN);
+	s->entropy_seen = 1;
+	CHECK_EQ_U(score_level_for(s, &cfg), SCORE_LEVEL_ACTION);
 }
 
 static void test_magic_weight(void)
@@ -229,6 +260,7 @@ int main(void)
 	test_rolling_and_thresholds();
 	test_window_replace();
 	test_canary_always_action();
+	test_metadata_needs_entropy();
 	test_magic_weight();
 	test_sigs_format();
 	return check_finish("test_score");

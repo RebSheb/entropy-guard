@@ -130,6 +130,49 @@ static void test_rejects(void)
 	      "comm longer than 15");
 }
 
+static void test_deep_and_inode(void)
+{
+	struct scope_set s;
+	struct eg_ino_key anc[9];
+	struct eg_ino_key miss[2];
+	char upper[512];
+	const char *mi =
+		"21 12 0:33 / /var/lib/pg rw - overlay overlay rw,upperdir=/h/upper\\040dir\n";
+	unsigned i;
+	__u32 nwatch;
+
+	scope_set_init(&s);
+	CHECK_EQ_U(scope_add_path(&s, EG_PATH_WATCH,
+				  "/h/u/.local/share/containers/storage/volumes/v/_data"),
+		   0);
+	CHECK_EQ_U(s.ndeep, 1);
+	CHECK_EQ_U(s.cfg.npath, 0);
+	CHECK_EQ_U(s.cfg.nwatch, 0);
+
+	scope_set_init(&s);
+	CHECK_EQ_U(scope_add_ino(&s, EG_PATH_WATCH, 1, 9), 0);
+	nwatch = s.cfg.nwatch_ino;
+	for (i = 0; i < 9; i++) {
+		memset(&anc[i], 0, sizeof(anc[i]));
+		anc[i].dev = 1;
+		anc[i].ino = i + 1;
+	}
+	CHECK(scope_ino_keep(&s, anc, 9, 1), "watch at the 9th ancestor matches");
+	CHECK(scope_ino_keep(&s, anc, 8, 0), "unfinished walk fails open");
+	memset(miss, 0, sizeof(miss));
+	miss[0].dev = 1;
+	miss[0].ino = 100;
+	miss[1].dev = 1;
+	miss[1].ino = 101;
+	CHECK(!scope_ino_keep(&s, miss, 2, 1), "finished walk with watches drops a miss");
+	CHECK(nwatch == 1, "one inode watch");
+	CHECK(scope_ino_keep(&s, NULL, 0, 1), "empty ancestor list fails open");
+
+	CHECK_EQ_U(eg_overlay_upper_for(mi, "/var/lib/pg/base/1", upper, sizeof(upper)),
+		   0);
+	CHECK(strcmp(upper, "/h/upper dir/base/1") == 0, "overlay upper plus relative path");
+}
+
 int main(void)
 {
 	test_prefix_and_canary();
@@ -137,5 +180,6 @@ int main(void)
 	test_proc();
 	test_workstation_and_config();
 	test_rejects();
+	test_deep_and_inode();
 	return check_finish("test_scope");
 }

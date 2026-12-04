@@ -18,11 +18,14 @@
 
 #ifdef __BPF__
 #define ENTROPY_FOR(var, n) bpf_for((var), 0, (n))
+/* Out of line so the histogram loop does not sit on the vfs_write stack. */
+#define SHANNON_API __attribute__((noinline)) static
 #else
 #define ENTROPY_FOR(var, n) for ((var) = 0; (var) < (int)(n); (var)++)
+#define SHANNON_API static __always_inline
 #endif
 
-static __always_inline void shannon_hist_clear(__u32 *count)
+SHANNON_API void shannon_hist_clear(__u32 *count)
 {
 	int i;
 
@@ -30,7 +33,7 @@ static __always_inline void shannon_hist_clear(__u32 *count)
 		count[i] = 0;
 }
 
-static __always_inline void shannon_hist_add(__u32 *count, const __u8 *sample,
+SHANNON_API void shannon_hist_add(__u32 *count, const __u8 *sample,
 					     __u32 n)
 {
 	int i;
@@ -41,7 +44,7 @@ static __always_inline void shannon_hist_add(__u32 *count, const __u8 *sample,
 		count[sample[i]]++;
 }
 
-static __always_inline __u16 shannon_mbit(const __u32 *count, __u32 n)
+SHANNON_API __u16 shannon_mbit(const __u32 *count, __u32 n)
 {
 	__u64 sum = 0;
 	__u64 h_q16;

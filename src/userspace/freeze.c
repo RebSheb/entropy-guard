@@ -19,16 +19,17 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include "cgroup_path.h"
 #include "freeze.h"
 
 #define CGROUP_ROOT "/sys/fs/cgroup"
-#define CGROUP_PARENT CGROUP_ROOT "/entropy-guard-freeze"
 
 struct frozen_slot {
 	__u32 tgid;
 	__u64 start_ticks;
 	int cgroup;
 	int used;
+	char cgroup_path[320];
 };
 
 static struct frozen_slot frozen_tab[FREEZE_TRACK_MAX];
@@ -70,30 +71,39 @@ static int cgroup_v2_unified(void)
 	return access(CGROUP_ROOT "/cgroup.controllers", F_OK) == 0;
 }
 
-static int try_cgroup_freeze(__u32 tgid, int freeze_on)
+int freeze_cgroup_plan(const char *rel, char *full, size_t full_sz)
 {
-	char dir[160], procs[180], fr[180], pidbuf[32];
-	int err;
+	const char *body;
 
+	if (!full || full_sz < 2)
+		return -EINVAL;
+	full[0] = '\0';
+	if (eg_cgroup_freeze_refused(rel))
+		return -EPERM;
+	body = eg_cgroup_body(rel);
+	while (*body == '/')
+		body++;
+	if (!body[0])
+		return -EPERM;
+	if (strncmp(rel, CGROUP_ROOT "/", strlen(CGROUP_ROOT) + 1) == 0 ||
+	    strcmp(rel, CGROUP_ROOT) == 0)
+		snprintf(full, full_sz, "%s", rel);
+	else
+		snprintf(full, full_sz, "%s/%s", CGROUP_ROOT, body);
+	return 0;
+}
+
+/* Write cgroup.freeze on a container scope. Does not create or move cgroups. */
+static int freeze_cgroup_set(const char *full, int freeze_on)
+{
+	char fr[400];
+
+	if (!full || !full[0])
+		return -EINVAL;
 	if (!cgroup_v2_unified())
 		return -ENOTSUP;
-	if (mkdir(CGROUP_PARENT, 0755) && errno != EEXIST)
-		return -errno;
-	snprintf(dir, sizeof(dir), "%s/%u", CGROUP_PARENT, tgid);
-	if (mkdir(dir, 0755) && errno != EEXIST)
-		return -errno;
-	if (freeze_on) {
-		snprintf(procs, sizeof(procs), "%s/cgroup.procs", dir);
-		snprintf(pidbuf, sizeof(pidbuf), "%u\n", tgid);
-		err = write_str(procs, pidbuf);
-		if (err)
-			return err;
-	}
-	snprintf(fr, sizeof(fr), "%s/cgroup.freeze", dir);
-	err = write_str(fr, freeze_on ? "1\n" : "0\n");
-	if (!freeze_on)
-		rmdir(dir);
-	return err;
+	snprintf(fr, sizeof(fr), "%s/cgroup.freeze", full);
+	return write_str(fr, freeze_on ? "1\n" : "0\n");
 }
 
 int freeze_nstgid_line_is_init(const char *line)
@@ -285,7 +295,7 @@ static void read_comm(__u32 tgid, char *out, size_t out_sz)
 	fclose(fp);
 }
 
-static void track_frozen(__u32 tgid, __u64 start, int cgroup)
+static void track_frozen(__u32 tgid, __u64 start, int cgroup, const char *full)
 {
 	int i, free_i = -1;
 
@@ -293,6 +303,9 @@ static void track_frozen(__u32 tgid, __u64 start, int cgroup)
 		if (frozen_tab[i].used && frozen_tab[i].tgid == tgid) {
 			frozen_tab[i].start_ticks = start;
 			frozen_tab[i].cgroup = cgroup;
+			if (full)
+				snprintf(frozen_tab[i].cgroup_path,
+					 sizeof(frozen_tab[i].cgroup_path), "%s", full);
 			return;
 		}
 		if (!frozen_tab[i].used && free_i < 0)
@@ -300,10 +313,14 @@ static void track_frozen(__u32 tgid, __u64 start, int cgroup)
 	}
 	if (free_i < 0)
 		free_i = 0;
+	memset(&frozen_tab[free_i], 0, sizeof(frozen_tab[free_i]));
 	frozen_tab[free_i].used = 1;
 	frozen_tab[free_i].tgid = tgid;
 	frozen_tab[free_i].start_ticks = start;
 	frozen_tab[free_i].cgroup = cgroup;
+	if (full)
+		snprintf(frozen_tab[free_i].cgroup_path,
+			 sizeof(frozen_tab[free_i].cgroup_path), "%s", full);
 }
 
 void freeze_forget(__u32 tgid)
@@ -338,7 +355,17 @@ int thaw_tgid(__u32 tgid, __u64 expect_start)
 	if (pidfd_send(fd, SIGCONT) != 0)
 		err = -errno;
 	close(fd);
-	(void)try_cgroup_freeze(tgid, 0);
+	{
+		int i;
+
+		for (i = 0; i < FREEZE_TRACK_MAX; i++) {
+			if (frozen_tab[i].used && frozen_tab[i].tgid == tgid &&
+			    frozen_tab[i].cgroup_path[0]) {
+				(void)freeze_cgroup_set(frozen_tab[i].cgroup_path, 0);
+				break;
+			}
+		}
+	}
 	freeze_forget(tgid);
 	return err;
 }
@@ -388,9 +415,26 @@ int freeze_tgid(const struct freeze_opts *opts, __u32 tgid, const char *comm,
 		out->why = "pidns";
 		return 0;
 	}
-	if (!opts->enable) {
-		out->dry_run = true;
-		return 0;
+	{
+		char full[300];
+		int plan = -ENOTSUP;
+
+		snprintf(out->target, sizeof(out->target), "pid:%u", tgid);
+		if (opts->cgroup && opts->cgroup_path[0]) {
+			plan = freeze_cgroup_plan(opts->cgroup_path, full, sizeof(full));
+			if (plan == 0)
+				snprintf(out->target, sizeof(out->target),
+					 "pid:%u cgroup:%s", tgid, full);
+			else
+				out->cgroup_err = plan;
+		} else if (opts->cgroup) {
+			out->cgroup_err = -ENOTSUP;
+		}
+		if (!opts->enable) {
+			out->dry_run = true;
+			return 0;
+		}
+		(void)plan;
 	}
 
 	start = freeze_start_ticks(tgid);
@@ -419,11 +463,18 @@ int freeze_tgid(const struct freeze_opts *opts, __u32 tgid, const char *comm,
 		out->sigstop_err = -errno;
 	close(fd);
 
-	if (opts->cgroup)
-		out->cgroup_err = try_cgroup_freeze(tgid, 1);
-	else
-		out->cgroup_err = -ENOTSUP;
-	if (out->sigstop_err == 0)
-		track_frozen(tgid, start, opts->cgroup && out->cgroup_err == 0);
+	if (out->sigstop_err == 0) {
+		char stored[300];
+		const char *full = NULL;
+
+		stored[0] = '\0';
+		if (opts->cgroup && opts->cgroup_path[0] &&
+		    freeze_cgroup_plan(opts->cgroup_path, stored, sizeof(stored)) == 0) {
+			out->cgroup_err = freeze_cgroup_set(stored, 1);
+			if (out->cgroup_err == 0)
+				full = stored;
+		}
+		track_frozen(tgid, start, full != NULL, full);
+	}
 	return 0;
 }

@@ -16,8 +16,7 @@
 
 int scope_install(struct bpf_object *obj, const struct scope_set *set)
 {
-	struct bpf_map *cfg_map, *path_map, *proc_map;
-	struct eg_path_rule empty_path;
+	struct bpf_map *cfg_map, *ino_map, *proc_map;
 	struct eg_proc_rule empty_proc;
 	__u32 i;
 	int err;
@@ -25,9 +24,9 @@ int scope_install(struct bpf_object *obj, const struct scope_set *set)
 	if (!obj || !set)
 		return -EINVAL;
 	cfg_map = bpf_object__find_map_by_name(obj, "scope_cfg");
-	path_map = bpf_object__find_map_by_name(obj, "path_rules");
+	ino_map = bpf_object__find_map_by_name(obj, "ino_rules");
 	proc_map = bpf_object__find_map_by_name(obj, "proc_rules");
-	if (!cfg_map || !path_map || !proc_map) {
+	if (!cfg_map || !ino_map || !proc_map) {
 		fprintf(stderr, "scope maps missing from BPF object\n");
 		return -ENOENT;
 	}
@@ -36,17 +35,16 @@ int scope_install(struct bpf_object *obj, const struct scope_set *set)
 	if (err)
 		return err;
 
-	memset(&empty_path, 0, sizeof(empty_path));
-	memset(&empty_proc, 0, sizeof(empty_proc));
-	for (i = 0; i < EG_SCOPE_RULES; i++) {
-		const struct eg_path_rule *r =
-			(i < set->cfg.npath) ? &set->paths[i] : &empty_path;
-
-		err = bpf_map__update_elem(path_map, &i, sizeof(i), r, sizeof(*r),
+	for (i = 0; i < set->cfg.nino && i < EG_INO_RULES; i++) {
+		err = bpf_map__update_elem(ino_map, &set->inos[i].key,
+					   sizeof(set->inos[i].key),
+					   &set->inos[i].kind, sizeof(__u8),
 					   BPF_ANY);
 		if (err)
 			return err;
 	}
+
+	memset(&empty_proc, 0, sizeof(empty_proc));
 	for (i = 0; i < EG_PROC_RULES; i++) {
 		const struct eg_proc_rule *r =
 			(i < set->cfg.nproc) ? &set->procs[i] : &empty_proc;
@@ -57,4 +55,33 @@ int scope_install(struct bpf_object *obj, const struct scope_set *set)
 			return err;
 	}
 	return 0;
+}
+
+int scope_note_canary(int ino_fd, int cfg_fd, __u32 dev, __u64 ino)
+{
+	struct eg_ino_key key;
+	struct eg_scope_cfg cfg;
+	__u32 zero = 0;
+	__u8 kind = EG_PATH_CANARY;
+	int err;
+
+	if (ino_fd < 0 || !dev || !ino)
+		return -EINVAL;
+	memset(&key, 0, sizeof(key));
+	key.dev = dev;
+	key.ino = ino;
+	err = bpf_map_update_elem(ino_fd, &key, &kind, BPF_ANY);
+	if (err)
+		return err;
+	if (cfg_fd < 0)
+		return 0;
+	memset(&cfg, 0, sizeof(cfg));
+	err = bpf_map_lookup_elem(cfg_fd, &zero, &cfg);
+	if (err)
+		return err;
+	if (!cfg.ino_filter) {
+		cfg.ino_filter = 1;
+		err = bpf_map_update_elem(cfg_fd, &zero, &cfg, BPF_ANY);
+	}
+	return err;
 }

@@ -78,6 +78,10 @@ struct tgid_score {
 	__u8 frozen;
 	__u8 nofreeze; /* allowlist: score, never SIGSTOP / deny */
 	__u8 have_window;
+	__u8 entropy_seen; /* a window carried an entropy signal */
+	__u8 canary_seen;
+	__u8 quiet_meta; /* postgres-like: rename/unlink do not score */
+	__u64 cgroup_id;
 };
 
 struct score_table {
@@ -246,6 +250,42 @@ static inline enum score_level score_level_of(__u32 score,
 	return SCORE_LEVEL_NONE;
 }
 
+/* Action requires an entropy sample or a canary. Metadata alone stays at warn. */
+static inline enum score_level score_level_for(const struct tgid_score *s,
+					      const struct score_cfg *cfg)
+{
+	enum score_level lvl;
+
+	if (!s || !cfg)
+		return SCORE_LEVEL_NONE;
+	lvl = score_level_of(s->score, cfg);
+	if (lvl == SCORE_LEVEL_ACTION && !s->entropy_seen && !s->canary_seen) {
+		if (s->score >= cfg->warn)
+			return SCORE_LEVEL_WARN;
+		return SCORE_LEVEL_NONE;
+	}
+	return lvl;
+}
+
+/* Checkpoint-heavy database writers. "postgres" and "postgres:…" */
+static inline int score_quiet_comm(const char *comm)
+{
+	if (!comm || strncmp(comm, "postgres", 8) != 0)
+		return 0;
+	return comm[8] == '\0' || comm[8] == ':' || comm[8] == '-';
+}
+
+static inline void score_note_sigs(struct tgid_score *s, __u32 sigs)
+{
+	if (!s)
+		return;
+	if (sigs & (SCORE_SIG_ENTROPY_MAX | SCORE_SIG_ENTROPY_MEAN |
+		    SCORE_SIG_ESCALATED))
+		s->entropy_seen = 1;
+	if (sigs & SCORE_SIG_CANARY)
+		s->canary_seen = 1;
+}
+
 static inline void score_add(struct tgid_score *s, const struct score_cfg *cfg,
 			     __u32 delta, __u32 sigs, __u64 now_ns, __u32 uid,
 			     const char *comm)
@@ -270,6 +310,9 @@ static inline void score_add(struct tgid_score *s, const struct score_cfg *cfg,
 	s->uid = uid;
 	if (comm && comm[0])
 		score_copy_comm(s->comm, comm, sizeof(s->comm));
+	score_note_sigs(s, sigs);
+	if (score_quiet_comm(comm) || score_quiet_comm(s->comm))
+		s->quiet_meta = 1;
 	if (s->score < cfg->warn)
 		s->warned = 0;
 	if (s->score < cfg->action / 2)
@@ -313,6 +356,9 @@ static inline void score_apply_window(struct tgid_score *s,
 	s->window_ktime = ktime;
 	s->window_pts = pts;
 	s->have_window = 1;
+	score_note_sigs(s, sigs);
+	if (score_quiet_comm(comm) || score_quiet_comm(s->comm))
+		s->quiet_meta = 1;
 	if (s->score < cfg->warn)
 		s->warned = 0;
 	if (s->score < cfg->action / 2)
@@ -392,6 +438,22 @@ static inline __u32 score_from_lsm(const struct lsm_event *e,
 		return 0;
 	}
 	hot = prior && prior->hot_ttl > 0;
+	/* Rename, unlink, and rewrite do not score until entropy was seen.
+	 * A quiet profile (postgres) never scores rename or unlink. */
+	if (e->op == LSM_OP_INODE_RENAME || e->op == LSM_OP_INODE_UNLINK) {
+		if (!prior || !prior->entropy_seen || prior->quiet_meta ||
+		    score_quiet_comm(e->comm)) {
+			if (sigs_out)
+				*sigs_out = 0;
+			return 0;
+		}
+	} else if (e->op == LSM_OP_FILE_PERMISSION) {
+		if (!prior || !prior->entropy_seen) {
+			if (sigs_out)
+				*sigs_out = 0;
+			return 0;
+		}
+	}
 
 	if (e->op == LSM_OP_FILE_PERMISSION) {
 		sigs |= SCORE_SIG_REWRITE;

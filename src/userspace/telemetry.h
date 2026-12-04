@@ -58,8 +58,19 @@ struct telem_proc {
 	struct telem_point series[TELEM_SERIES];
 };
 
+#define TELEM_CTRS 8
+
+struct telem_ctr {
+	char id[64];
+	char name[64];
+	char image[96];
+	__u64 windows;
+	__u8 in_use;
+};
+
 struct telemetry {
 	struct telem_proc procs[TELEM_TGIDS];
+	struct telem_ctr ctrs[TELEM_CTRS];
 	struct telem_magic_ex magic_ex[TELEM_MAGIC_EX];
 	__u8 magic_i;
 	__u8 _pad[7];
@@ -143,6 +154,41 @@ static inline void telem_note_magic(struct telemetry *t, const struct entropy_ev
 	ex->to = e->magic_to;
 	telem_copy_comm(ex->comm, e->comm);
 	t->magic_i = (__u8)((t->magic_i + 1) % TELEM_MAGIC_EX);
+}
+
+/* First eight distinct containers. Later ones are counted only if already present. */
+static inline void telemetry_note_container(struct telemetry *t, const char *id,
+					   const char *name, const char *image)
+{
+	unsigned i, free_i = TELEM_CTRS;
+	size_t n;
+
+	if (!t || !id || !id[0])
+		return;
+	for (i = 0; i < TELEM_CTRS; i++) {
+		if (!t->ctrs[i].in_use) {
+			if (free_i == TELEM_CTRS)
+				free_i = i;
+			continue;
+		}
+		if (strncmp(t->ctrs[i].id, id, sizeof(t->ctrs[i].id)) == 0) {
+			t->ctrs[i].windows++;
+			return;
+		}
+	}
+	if (free_i == TELEM_CTRS)
+		return;
+	memset(&t->ctrs[free_i], 0, sizeof(t->ctrs[free_i]));
+	t->ctrs[free_i].in_use = 1;
+	t->ctrs[free_i].windows = 1;
+	n = strlen(id);
+	if (n >= sizeof(t->ctrs[free_i].id))
+		n = sizeof(t->ctrs[free_i].id) - 1;
+	memcpy(t->ctrs[free_i].id, id, n);
+	if (name)
+		snprintf(t->ctrs[free_i].name, sizeof(t->ctrs[free_i].name), "%s", name);
+	if (image)
+		snprintf(t->ctrs[free_i].image, sizeof(t->ctrs[free_i].image), "%s", image);
 }
 
 static inline void telemetry_on_window(struct telemetry *t,
@@ -413,6 +459,23 @@ static inline size_t telemetry_render_status(const struct telemetry *t, char *bu
 		if (telem_append(buf, sz, &used, line) != 0)
 			break;
 	}
+	for (i = 0; i < TELEM_CTRS; i++) {
+		const struct telem_ctr *c = &t->ctrs[i];
+		char id[96], name[96], image[128];
+
+		if (!c->in_use)
+			continue;
+		telem_escape_label(c->id, id, sizeof(id));
+		telem_escape_label(c->name, name, sizeof(name));
+		telem_escape_label(c->image, image, sizeof(image));
+		snprintf(line, sizeof(line),
+			 "container id=%s name=%s image=%s windows=%llu\n",
+			 id[0] ? id : "-", name[0] ? name : "-",
+			 image[0] ? image : "-",
+			 (unsigned long long)c->windows);
+		if (telem_append(buf, sz, &used, line) != 0)
+			break;
+	}
 	return used;
 }
 
@@ -422,7 +485,7 @@ static inline size_t telemetry_render_metrics(const struct telemetry *t, char *b
 	unsigned order[TELEM_TGIDS];
 	unsigned n = 0, i, shown;
 	size_t used = 0;
-	char line[640];
+	char line[1024];
 	char comm[ENTROPY_COMM_LEN * 2];
 
 	if (!buf || sz == 0)
@@ -495,6 +558,21 @@ static inline size_t telemetry_render_metrics(const struct telemetry *t, char *b
 			if (telem_append(buf, sz, &used, line) != 0)
 				return used;
 		}
+	}
+	for (i = 0; i < TELEM_CTRS; i++) {
+		const struct telem_ctr *c = &t->ctrs[i];
+		char id[96], name[96], image[160];
+
+		if (!c->in_use)
+			continue;
+		telem_escape_label(c->id, id, sizeof(id));
+		telem_escape_label(c->name, name, sizeof(name));
+		telem_escape_label(c->image, image, sizeof(image));
+		snprintf(line, sizeof(line),
+			 "entropy_guard_container_windows_total{id=\"%s\",name=\"%s\",image=\"%s\"} %llu\n",
+			 id, name, image, (unsigned long long)c->windows);
+		if (telem_append(buf, sz, &used, line) != 0)
+			return used;
 	}
 	return used;
 }

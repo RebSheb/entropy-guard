@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: Dual BSD/GPL
  *
- * Optional freeze of a kernel tgid: pidfd SIGSTOP and best-effort cgroup v2
- * freezer. Off unless callers pass enable (--freeze). Refuses pid 1, the
- * daemon and its parents, and a small protected comm set. Refuses to run
- * outside the init PID namespace.
+ * Optional freeze of a kernel tgid: pidfd SIGSTOP plus, when asked, the
+ * container's own cgroup.freeze. Off unless callers pass enable (--freeze).
+ * Refuses pid 1, the daemon and its parents, and a small protected comm set.
+ * Refuses to run outside the init PID namespace. Refuses to freeze the root
+ * cgroup, user@.service, a session scope, or a system slice.
  *
  * Copyright (c) 2026. All rights reserved. Personal project; not open source.
  */
@@ -26,11 +27,13 @@ typedef unsigned long long __u64;
 
 struct freeze_opts {
 	bool enable; /* --freeze: actually SIGSTOP / cgroup freeze */
-	bool cgroup; /* try cgroup v2 freezer in addition to SIGSTOP */
+	bool cgroup; /* also freeze a container cgroup, when one is named */
 	bool init_pidns; /* false: --freeze is refused */
 	__u32 skip_tgid; /* never freeze this tgid (the daemon) */
 	__u32 protected[FREEZE_PROTECT_MAX];
 	int nprotected;
+	/* Relative cgroup path for this tgid. Empty: pidfd only. */
+	char cgroup_path[256];
 };
 
 struct freeze_result {
@@ -38,8 +41,10 @@ struct freeze_result {
 	bool dry_run;
 	bool refused;
 	int sigstop_err; /* 0 ok, else -errno (dry-run / refused: 0) */
-	int cgroup_err; /* 0 ok, -ENOTSUP if skipped, else -errno */
-	const char *why; /* protected, pidns, reused, or NULL */
+	int cgroup_err; /* 0 ok, -ENOTSUP if skipped, -EPERM if refused, else -errno */
+	const char *why; /* protected, pidns, reused, cgroup, or NULL */
+	/* What a dry-run or a real freeze names: "pid:N" and maybe "cgroup:PATH". */
+	char target[320];
 };
 
 /* 1 if NStgid has a single id (this process is in the init pid namespace). */
@@ -63,7 +68,10 @@ int freeze_comm_protected(const char *comm);
 int freeze_tgid(const struct freeze_opts *opts, __u32 tgid, const char *comm,
 		__u64 expect_start, struct freeze_result *out);
 
-/* SIGCONT via pidfd after a starttime check, and clear cgroup.freeze. */
+/* 0 and fills the absolute cgroup dir, or -EPERM when the path is refused. */
+int freeze_cgroup_plan(const char *rel, char *full, size_t full_sz);
+
+/* SIGCONT via pidfd after a starttime check, and thaw a container cgroup. */
 int thaw_tgid(__u32 tgid, __u64 expect_start);
 
 /* Resume every tgid this process actually stopped. */

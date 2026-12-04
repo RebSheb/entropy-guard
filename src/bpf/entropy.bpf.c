@@ -48,6 +48,7 @@ struct qstr___eg {
 } __attribute__((preserve_access_index));
 
 struct dentry___eg {
+	struct inode___eg *d_inode;
 	struct qstr___eg d_name;
 	struct dentry___eg *d_parent;
 } __attribute__((preserve_access_index));
@@ -65,9 +66,58 @@ struct mm_struct___eg {
 	struct file___eg *exe_file;
 } __attribute__((preserve_access_index));
 
+struct user_namespace___eg {
+	struct user_namespace___eg *parent;
+} __attribute__((preserve_access_index));
+
+struct cred___eg {
+	struct user_namespace___eg *user_ns;
+} __attribute__((preserve_access_index));
+
 struct task_struct___eg {
 	struct mm_struct___eg *mm;
+	struct cred___eg *real_cred;
 } __attribute__((preserve_access_index));
+
+struct iovec___eg {
+	void *iov_base;
+	__u64 iov_len;
+} __attribute__((preserve_access_index));
+
+struct iov_iter___eg {
+	__u8 iter_type;
+	__u64 iov_offset;
+	struct iovec___eg *__iov;
+	void *ubuf;
+	__u64 count;
+} __attribute__((preserve_access_index));
+
+struct iov_iter;
+
+enum iter_type {
+	ITER_UBUF = 0,
+	ITER_IOVEC = 1,
+	ITER_BVEC = 2,
+	ITER_KVEC = 3,
+	ITER_FOLIOQ = 4,
+	ITER_XARRAY = 5,
+	ITER_DISCARD = 6,
+};
+
+static __always_inline __u8 eg_in_userns(void)
+{
+	struct task_struct___eg *t = (void *)bpf_get_current_task_btf();
+	struct user_namespace___eg *ns;
+
+	if (!t)
+		return 0;
+	if (!bpf_core_field_exists(t->real_cred))
+		return 0;
+	ns = BPF_CORE_READ(t, real_cred, user_ns);
+	if (!ns)
+		return 0;
+	return BPF_CORE_READ(ns, parent) ? 1 : 0;
+}
 
 struct eg_walk_scratch {
 	struct eg_walk leaf;
@@ -129,6 +179,9 @@ struct tgid_window {
 	__u8 _pad_w;
 	__u32 magic_flips;
 	__u64 magic_ino;
+	__u64 cgroup_id;
+	__u8 in_userns;
+	__u8 _pad_id[7];
 	char comm[ENTROPY_COMM_LEN];
 };
 
@@ -179,11 +232,26 @@ struct {
 } scope_cfg SEC(".maps");
 
 struct {
-	__uint(type, BPF_MAP_TYPE_ARRAY);
-	__uint(max_entries, EG_SCOPE_RULES);
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, EG_INO_RULES);
+	__type(key, struct eg_ino_key);
+	__type(value, __u8);
+} ino_rules SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 128);
+	__type(key, struct eg_ino_key);
+	__type(value, __u32);
+} canary_writer SEC(".maps");
+
+/* pid_tgid while inside fentry/vfs_write, so a nested vfs_iter_write is not counted twice. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
 	__type(key, __u32);
-	__type(value, struct eg_path_rule);
-} path_rules SEC(".maps");
+	__type(value, __u64);
+} vfs_write_owner SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -213,19 +281,6 @@ struct {
 	__type(key, __u32);
 	__type(value, struct eg_walk_scratch);
 } walk_scratch SEC(".maps");
-
-/* Absolute path from bpf_d_path plus the walk parsed out of it. */
-struct eg_path_scratch {
-	char s[256];
-	struct eg_walk w;
-};
-
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, __u32);
-	__type(value, struct eg_path_scratch);
-} path_scratch SEC(".maps");
 
 struct eg_verdict_key {
 	__u64 ino;
@@ -291,6 +346,15 @@ static __always_inline const struct eg_scope_cfg *get_scope_cfg(void)
 	return bpf_map_lookup_elem(&scope_cfg, &key);
 }
 
+__attribute__((noinline)) static void eg_copy_comp(char *dst, const char *src)
+{
+	__u8 k;
+
+#pragma unroll
+	for (k = 0; k < EG_SCOPE_COMP_LEN; k++)
+		dst[k] = src[k];
+}
+
 /* Leaf-first in scratch->leaf, then root-first in scratch->root. */
 __attribute__((noinline)) static void eg_fill_walk(struct dentry___eg *dentry,
 						  struct eg_walk_scratch *sc)
@@ -312,7 +376,6 @@ __attribute__((noinline)) static void eg_fill_walk(struct dentry___eg *dentry,
 		struct dentry___eg *parent;
 		int nread;
 		__u8 len;
-		__u8 k;
 
 		if (!cur)
 			break;
@@ -333,9 +396,7 @@ __attribute__((noinline)) static void eg_fill_walk(struct dentry___eg *dentry,
 			leaf->from_root = 1;
 			break;
 		}
-#pragma unroll
-		for (k = 0; k < EG_SCOPE_COMP_LEN; k++)
-			leaf->comp[i][k] = sc->name[k];
+		eg_copy_comp(leaf->comp[i], sc->name);
 		leaf->len[i] = len;
 		leaf->n = (__u8)(i + 1);
 		cur = parent;
@@ -355,13 +416,9 @@ __attribute__((noinline)) static void eg_fill_walk(struct dentry___eg *dentry,
 
 #pragma unroll
 		for (j = 0; j < EG_SCOPE_DEPTH; j++) {
-			__u8 k;
-
 			if ((__u8)(i + j + 1) != leaf->n)
 				continue;
-#pragma unroll
-			for (k = 0; k < EG_SCOPE_COMP_LEN; k++)
-				sc->root.comp[j][k] = leaf->comp[i][k];
+			eg_copy_comp(sc->root.comp[j], leaf->comp[i]);
 			sc->root.len[j] = leaf->len[i];
 		}
 	}
@@ -384,438 +441,6 @@ __attribute__((noinline)) static int eg_proc_applies(struct eg_apply_args *a)
 				    a->have_cg);
 }
 
-/* 1 = keep the write. Canary prefixes beat an ignored parent.
- * A walk that is not anchored at the root (depth cap, or bpf_d_path
- * could not return the absolute path) fails open.
- */
-__attribute__((noinline)) static int eg_rules_keep(struct eg_walk *w)
-{
-	const struct eg_scope_cfg *cfg;
-	__u32 zero = 0;
-	int canary = 0, ignored = 0, watched = 0;
-
-	if (!w || !w->from_root)
-		return 1;
-	cfg = bpf_map_lookup_elem(&scope_cfg, &zero);
-	if (!cfg || !cfg->path_filter)
-		return 1;
-	{
-		__u32 rk;
-		rk = 0;
-		if (cfg->npath > 0) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 1;
-		if (cfg->npath > 1) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 2;
-		if (cfg->npath > 2) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 3;
-		if (cfg->npath > 3) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 4;
-		if (cfg->npath > 4) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 5;
-		if (cfg->npath > 5) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 6;
-		if (cfg->npath > 6) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 7;
-		if (cfg->npath > 7) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 8;
-		if (cfg->npath > 8) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 9;
-		if (cfg->npath > 9) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 10;
-		if (cfg->npath > 10) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 11;
-		if (cfg->npath > 11) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 12;
-		if (cfg->npath > 12) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 13;
-		if (cfg->npath > 13) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 14;
-		if (cfg->npath > 14) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 15;
-		if (cfg->npath > 15) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 16;
-		if (cfg->npath > 16) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 17;
-		if (cfg->npath > 17) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 18;
-		if (cfg->npath > 18) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 19;
-		if (cfg->npath > 19) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 20;
-		if (cfg->npath > 20) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 21;
-		if (cfg->npath > 21) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 22;
-		if (cfg->npath > 22) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-		rk = 23;
-		if (cfg->npath > 23) {
-			struct eg_path_rule *r = bpf_map_lookup_elem(&path_rules, &rk);
-
-			if (r && eg_path_is_prefix(r, w)) {
-				if (r->kind == EG_PATH_CANARY)
-					canary = 1;
-				else if (r->kind == EG_PATH_IGNORE)
-					ignored = 1;
-				else if (r->kind == EG_PATH_WATCH)
-					watched = 1;
-			}
-		}
-	}
-
-	return eg_scope_decide(canary, ignored, watched, cfg->nwatch, 1);
-}
-
-/* Next '/' component at *pos. 1 = got one, 0 = end, -1 = longer than 31. */
-__attribute__((noinline)) static int eg_take_comp(char *s, __u32 slen, __u32 *pos,
-						 char *out, __u8 *olen)
-{
-	__u32 i, p;
-	__u8 n = 0;
-
-	p = *pos;
-	*olen = 0;
-	if (p > 255)
-		p = 255;
-#pragma unroll
-	for (i = 0; i < 4; i++) {
-		if (p >= slen || p >= 256)
-			break;
-		if (s[p & 255] != '/')
-			break;
-		p++;
-	}
-	if (p >= slen || p >= 256 || s[p & 255] == '\0') {
-		*pos = p;
-		return 0;
-	}
-#pragma unroll
-	for (i = 0; i < EG_SCOPE_COMP_MAX; i++) {
-		char c;
-
-		if (p >= slen || p >= 256)
-			break;
-		c = s[p & 255];
-		if (c == '\0' || c == '/')
-			break;
-		out[i] = c;
-		n++;
-		p++;
-	}
-	if (p < slen && p < 256) {
-		char c = s[p & 255];
-
-		if (c != '\0' && c != '/')
-			return -1;
-	}
-	*pos = p;
-	*olen = n;
-	return n ? 1 : 0;
-}
-
-/* 0 = absolute path fitted in EG_SCOPE_DEPTH, 1 = past the cap (fail open),
- * -1 = unreadable. Components are root-first in w.
- */
-__attribute__((noinline)) static int eg_parse_abs(struct eg_path_scratch *b,
-						 long nlen)
-{
-	__u32 pos = 0, slen;
-	int rc;
-	__u8 olen = 0;
-	struct eg_walk *w;
-
-	if (!b)
-		return -1;
-	w = &b->w;
-	__builtin_memset(w, 0, sizeof(*w));
-	if (nlen <= 1)
-		return -1;
-	if (nlen > 256)
-		nlen = 256;
-	slen = (__u32)(nlen - 1);
-
-#define EG_ONE(idx)                                                            \
-	rc = eg_take_comp(b->s, slen, &pos, w->comp[idx], &olen);              \
-	if (rc < 0)                                                            \
-		return -1;                                                     \
-	if (rc == 0) {                                                         \
-		w->from_root = 1;                                              \
-		return 0;                                                      \
-	}                                                                      \
-	w->len[idx] = olen;                                                    \
-	w->n = (idx) + 1;
-
-	EG_ONE(0)
-	EG_ONE(1)
-	EG_ONE(2)
-	EG_ONE(3)
-	EG_ONE(4)
-	EG_ONE(5)
-	EG_ONE(6)
-	EG_ONE(7)
-#undef EG_ONE
-	rc = eg_take_comp(b->s, slen, &pos, w->comp[0], &olen);
-	if (rc < 0)
-		return -1;
-	if (rc == 1) {
-		w->from_root = 0;
-		return 1;
-	}
-	w->from_root = 1;
-	return 0;
-}
 
 static __always_inline void eg_note_drop(void)
 {
@@ -826,30 +451,83 @@ static __always_inline void eg_note_drop(void)
 		__sync_fetch_and_add(p, 1);
 }
 
-/* Mount-aware absolute path. bpf_d_path is allowlisted on
- * security_file_permission and not on fentry/vfs_write, so the verdict is
- * cached here and vfs_write only looks it up. A miss fails open.
+struct eg_step {
+	struct dentry___eg *cur;
+	__u64 ino0;
+	__u32 dev0;
+	int canary;
+	int ignored;
+	int watched;
+	__u8 reached_root;
+	__u8 file_canary;
+};
+
+/* One ancestor per bpf_loop trip. The body is verified once, so clang 18–21
+ * stay under the 1M instruction budget that the unrolled path-rule checks blew.
+ * A walk that stops before a root with no match fails open.
+ */
+static long eg_anc_step(__u32 idx, void *ctx)
+{
+	struct eg_step *s = ctx;
+	struct dentry___eg *cur, *parent;
+	struct inode___eg *inode;
+	struct eg_ino_key key = {};
+	__u8 *kind;
+
+	if (!s || !s->cur)
+		return 1;
+	cur = s->cur;
+	inode = BPF_CORE_READ(cur, d_inode);
+	if (inode) {
+		key.ino = BPF_CORE_READ(inode, i_ino);
+		key.dev = (__u32)BPF_CORE_READ(inode, i_sb, s_dev);
+		if (idx == 0) {
+			s->ino0 = key.ino;
+			s->dev0 = key.dev;
+		}
+		kind = bpf_map_lookup_elem(&ino_rules, &key);
+		if (kind) {
+			if (*kind == EG_PATH_CANARY) {
+				s->canary = 1;
+				if (idx == 0)
+					s->file_canary = 1;
+			} else if (*kind == EG_PATH_IGNORE)
+				s->ignored = 1;
+			else if (*kind == EG_PATH_WATCH)
+				s->watched = 1;
+		}
+	}
+	parent = BPF_CORE_READ(cur, d_parent);
+	if (!parent || parent == cur) {
+		s->reached_root = 1;
+		s->cur = NULL;
+		return 1;
+	}
+	s->cur = parent;
+	return 0;
+}
+
+/* Host dev+inode scope. bpf_d_path is writer-root-relative and is not used.
+ * A miss, or a walk that does not finish, fails open (keep).
  */
 SEC("fentry/security_file_permission")
 int BPF_PROG(eg_file_permission, struct file *file, int mask)
 {
 	const struct eg_scope_cfg *scope;
-	struct eg_path_scratch *b;
+	struct file___eg *f = (struct file___eg *)file;
 	struct inode___eg *inode;
 	struct super_block___eg *sb;
 	struct eg_verdict_key vk = {};
 	struct eg_verdict vv = {};
-	__u32 zero = 0;
-	long n;
-	int pr;
+	struct eg_step step = {};
 	umode_t mode;
 
 	scope = get_scope_cfg();
-	if (!scope || !scope->path_filter)
+	if (!scope || !scope->ino_filter)
 		return 0;
-	if (!file || !(mask & (MAY_WRITE | MAY_APPEND)))
+	if (!f || !(mask & (MAY_WRITE | MAY_APPEND)))
 		return 0;
-	inode = BPF_CORE_READ(file, f_inode);
+	inode = BPF_CORE_READ(f, f_inode);
 	if (!inode)
 		return 0;
 	mode = BPF_CORE_READ(inode, i_mode);
@@ -861,26 +539,30 @@ int BPF_PROG(eg_file_permission, struct file *file, int mask)
 		vk.dev = BPF_CORE_READ(sb, s_dev);
 	if (bpf_map_lookup_elem(&path_verdict, &vk))
 		return 0;
-	b = bpf_map_lookup_elem(&path_scratch, &zero);
-	if (!b) {
-		vv.keep = 1;
-		bpf_map_update_elem(&path_verdict, &vk, &vv, BPF_ANY);
-		return 0;
+
+	step.cur = BPF_CORE_READ(f, f_path.dentry);
+	bpf_loop(EG_WALK_DEPTH, eg_anc_step, &step, 0);
+	if (step.file_canary) {
+		struct eg_ino_key ck = {};
+		__u32 tgid = bpf_get_current_pid_tgid() >> 32;
+
+		ck.ino = step.ino0;
+		ck.dev = step.dev0;
+		bpf_map_update_elem(&canary_writer, &ck, &tgid, BPF_ANY);
 	}
-	n = bpf_d_path(&file->f_path, b->s, sizeof(b->s));
-	pr = eg_parse_abs(b, n);
-	if (pr > 0) {
+	if (!step.reached_root && !step.canary && !step.ignored && !step.watched) {
 		vv.keep = 1;
 		vv.capped = 1;
-	} else if (pr < 0) {
-		vv.keep = 1;
 	} else {
-		eg_walk_hash(&b->w);
-		vv.keep = eg_rules_keep(&b->w) ? 1 : 0;
+		vv.keep = eg_scope_decide(step.canary, step.ignored, step.watched,
+					 scope->nwatch_ino, 1) ?
+				  1 :
+				  0;
 	}
 	bpf_map_update_elem(&path_verdict, &vk, &vv, BPF_ANY);
 	return 0;
 }
+
 
 /* IGNORE drops the write. NOFREEZE is reported via *nofreeze_out. */
 __attribute__((noinline)) static int eg_proc_decide(__u32 tgid, __u8 *nofreeze_out)
@@ -1544,6 +1226,9 @@ static __always_inline void emit_window(struct tgid_window *w)
 	e->_pad2 = 0;
 	bpf_for(i, 0, ENTROPY_COMM_LEN)
 		e->comm[i] = w->comm[i];
+	e->cgroup_id = w->cgroup_id;
+	e->uid_ns = 0;
+	e->in_userns = w->in_userns;
 
 	bpf_ringbuf_submit(e, 0);
 }
@@ -1658,9 +1343,9 @@ static __always_inline void accumulate(struct tgid_window *w, __u32 pid,
 		bpf_get_current_comm(&w->comm, sizeof(w->comm));
 }
 
-SEC("fentry/vfs_write")
-int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
-	     unsigned long count, loff_t *pos)
+static __attribute__((always_inline)) int
+eg_write_account(struct file *file, const char *buf, unsigned long count,
+		 loff_t *pos)
 {
 	struct file___eg *f = (struct file___eg *)file;
 	struct inode___eg *inode;
@@ -1685,7 +1370,7 @@ int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
 	const struct eg_scope_cfg *scope;
 	__u8 nofreeze = 0;
 
-	if (!f || !buf || count == 0)
+	if (!f || count == 0)
 		return 0;
 
 	pid_tgid = bpf_get_current_pid_tgid();
@@ -1715,7 +1400,7 @@ int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
 		if (sb)
 			dev = BPF_CORE_READ(sb, s_dev);
 	}
-	if (scope && scope->path_filter) {
+	if (scope && scope->ino_filter) {
 		struct eg_verdict_key vk = {};
 		struct eg_verdict *vv;
 
@@ -1750,7 +1435,7 @@ int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
 		s = bpf_map_lookup_elem(&scratch_map, &key);
 		n = count > ENTROPY_SAMPLE_SIZE ? ENTROPY_SAMPLE_SIZE :
 						  (__u32)count;
-		if (!s || n == 0 || n > ENTROPY_SAMPLE_SIZE) {
+		if (!s || !buf || n == 0 || n > ENTROPY_SAMPLE_SIZE) {
 			sampled = 0;
 		} else {
 			shannon_hist_clear(s->count);
@@ -1779,6 +1464,21 @@ int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
 		}
 	}
 
+	w->cgroup_id = bpf_get_current_cgroup_id();
+	w->in_userns = eg_in_userns();
+	{
+		struct eg_ino_key ck = {};
+		__u8 *ckind;
+
+		ck.ino = ino;
+		ck.dev = dev;
+		ckind = bpf_map_lookup_elem(&ino_rules, &ck);
+		if (ckind && *ckind == EG_PATH_CANARY) {
+			__u32 tw = tgid;
+
+			bpf_map_update_elem(&canary_writer, &ck, &tw, BPF_ANY);
+		}
+	}
 	accumulate(w, (__u32)pid_tgid, (__u32)bpf_get_current_uid_gid(),
 		   write_len, sampled, mbit);
 
@@ -1794,6 +1494,77 @@ int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
 		}
 	}
 	return 0;
+}
+
+SEC("fentry/vfs_write")
+int BPF_PROG(entropy_vfs_write, struct file *file, const char *buf,
+	     unsigned long count, loff_t *pos)
+{
+	__u32 key = 0;
+	__u64 id = bpf_get_current_pid_tgid();
+
+	bpf_map_update_elem(&vfs_write_owner, &key, &id, BPF_ANY);
+	return eg_write_account(file, buf, count, pos);
+}
+
+SEC("fexit/vfs_write")
+int BPF_PROG(entropy_vfs_write_exit, struct file *file, const char *buf,
+	     unsigned long count, loff_t *pos, long ret)
+{
+	__u32 key = 0;
+	__u64 zero = 0;
+
+	(void)file;
+	(void)buf;
+	(void)count;
+	(void)pos;
+	(void)ret;
+	bpf_map_update_elem(&vfs_write_owner, &key, &zero, BPF_ANY);
+	return 0;
+}
+
+SEC("fentry/vfs_iter_write")
+int BPF_PROG(entropy_vfs_iter_write, struct file *file, struct iov_iter *iter,
+	     loff_t *ppos, int flags)
+{
+	struct iov_iter___eg *it = (struct iov_iter___eg *)iter;
+	__u32 key = 0;
+	__u64 *owner;
+	__u64 id = bpf_get_current_pid_tgid();
+	__u8 typ;
+	__u64 count, off, iov_len = 0;
+	void *base = NULL;
+	unsigned long total;
+
+	(void)flags;
+	owner = bpf_map_lookup_elem(&vfs_write_owner, &key);
+	if (owner && *owner == id)
+		return 0;
+	if (!it)
+		return 0;
+	typ = BPF_CORE_READ(it, iter_type);
+	count = BPF_CORE_READ(it, count);
+	off = BPF_CORE_READ(it, iov_offset);
+	if (!count)
+		return 0;
+	if (typ == bpf_core_enum_value(enum iter_type, ITER_IOVEC)) {
+		struct iovec___eg *iov = BPF_CORE_READ(it, __iov);
+
+		if (iov) {
+			base = BPF_CORE_READ(iov, iov_base);
+			iov_len = BPF_CORE_READ(iov, iov_len);
+			if (base && off < iov_len)
+				base = (char *)base + off;
+			else
+				base = NULL;
+		}
+	} else if (typ == bpf_core_enum_value(enum iter_type, ITER_UBUF)) {
+		base = BPF_CORE_READ(it, ubuf);
+		if (base)
+			base = (char *)base + off;
+	}
+	total = count > 0xffffffffULL ? 0xffffffffUL : (unsigned long)count;
+	return eg_write_account(file, base, total, ppos);
 }
 
 /* Flush the last window when the thread-group leader exits so short-lived

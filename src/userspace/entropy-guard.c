@@ -36,6 +36,8 @@
 #include "scope_load.h"
 #include "telemetry.h"
 #include "metrics.h"
+#include "container.h"
+#include "uidns.h"
 
 #define DEFAULT_LOG_DIR "/var/log/entropy-guard"
 #define MAX_BPF_LINKS 8
@@ -52,6 +54,12 @@ static bool journal_out = true;
 static __u32 self_tgid;
 static unsigned long max_events;
 static unsigned long event_count;
+static struct eg_container_cache g_ctr;
+static struct eg_ctr_allow g_callow[EG_CTR_ALLOW];
+static int n_callow;
+static int canary_writer_fd = -1;
+static int ino_rules_fd = -1;
+static int scope_cfg_fd = -1;
 
 enum {
 	OPT_NO_JOURNAL = 1,
@@ -95,6 +103,7 @@ enum {
 	OPT_WEIGHT_MAGIC,
 	OPT_METRICS,
 	OPT_NO_METRICS,
+	OPT_ALLOW_CONTAINER,
 };
 
 #define MAX_CLI_PATHS 24
@@ -325,11 +334,13 @@ static void emit_freeze(const struct tgid_score *s, const struct freeze_result *
 			const char *reason)
 {
 	char comm[ENTROPY_COMM_LEN * 2];
-	char text[768];
-	char json[896];
+	char tgt[640];
+	char text[1280];
+	char json[1600];
 	const char *mode;
 
 	json_escape(s->comm, comm, sizeof(comm));
+	json_escape(r->target, tgt, sizeof(tgt));
 	if (r->skipped_self)
 		mode = "skipped_self";
 	else if (r->refused)
@@ -339,14 +350,41 @@ static void emit_freeze(const struct tgid_score *s, const struct freeze_result *
 	else
 		mode = "frozen";
 	snprintf(text, sizeof(text),
-		 "freeze mode=%s reason=%s tgid=%u comm=%s score=%u sigstop_err=%d cgroup_err=%d",
+		 "freeze mode=%s reason=%s tgid=%u comm=%s score=%u target=%s sigstop_err=%d cgroup_err=%d",
 		 mode, reason, s->tgid, comm[0] ? comm : s->comm, s->score,
-		 r->sigstop_err, r->cgroup_err);
+		 tgt[0] ? tgt : "-", r->sigstop_err, r->cgroup_err);
 	snprintf(json, sizeof(json),
-		 "{\"kind\":\"freeze\",\"mode\":\"%s\",\"reason\":\"%s\",\"tgid\":%u,\"comm\":\"%s\",\"score\":%u,\"sigstop_err\":%d,\"cgroup_err\":%d,\"cgroup\":%s}",
-		 mode, reason, s->tgid, comm, s->score, r->sigstop_err,
+		 "{\"kind\":\"freeze\",\"mode\":\"%s\",\"reason\":\"%s\",\"tgid\":%u,\"comm\":\"%s\",\"score\":%u,\"target\":\"%s\",\"sigstop_err\":%d,\"cgroup_err\":%d,\"cgroup\":%s}",
+		 mode, reason, s->tgid, comm, s->score, tgt, r->sigstop_err,
 		 r->cgroup_err, g_ctx.freeze.cgroup ? "true" : "false");
 	emit_record(text, json, 3);
+}
+
+static struct eg_container *observe_container(struct tgid_score *s, __u32 tgid,
+					     __u64 cgid)
+{
+	struct eg_container *c = eg_container_resolve(&g_ctr, cgid, tgid);
+
+	if (!s)
+		return c;
+	if (cgid)
+		s->cgroup_id = cgid;
+	else if (c && c->cgroup_id)
+		s->cgroup_id = c->cgroup_id;
+	if (c && score_quiet_container(c->name, c->image))
+		s->quiet_meta = 1;
+	return c;
+}
+
+static int container_ignored(const struct eg_container *c, struct tgid_score *s)
+{
+	unsigned char kind = eg_ctr_allow_kind(g_callow, n_callow, c);
+
+	if (kind == EG_PROC_IGNORE)
+		return 1;
+	if (kind == EG_PROC_NOFREEZE && s)
+		s->nofreeze = 1;
+	return 0;
 }
 
 /* Reused tgid: drop score, deny, and any freeze tracking. Returns 1 if
@@ -406,6 +444,16 @@ static void act_on_tgid(struct tgid_score *s, const char *reason,
 		return;
 	}
 
+	g_ctx.freeze.cgroup_path[0] = '\0';
+	if (g_ctx.freeze.cgroup && s->cgroup_id) {
+		struct eg_container *c =
+			eg_container_resolve(&g_ctr, s->cgroup_id, s->tgid);
+
+		if (c && c->cgroup[0])
+			snprintf(g_ctx.freeze.cgroup_path,
+				 sizeof(g_ctx.freeze.cgroup_path), "%s",
+				 c->cgroup);
+	}
 	freeze_tgid(&g_ctx.freeze, s->tgid, s->comm, s->start_ticks, &fr);
 	emit_freeze(s, &fr, reason);
 	if (!fr.skipped_self && !fr.refused) {
@@ -450,7 +498,7 @@ static void act_on_tgid(struct tgid_score *s, const char *reason,
 
 static void after_score(struct tgid_score *s)
 {
-	enum score_level lvl = score_level_of(s->score, &g_ctx.score);
+	enum score_level lvl = score_level_for(s, &g_ctx.score);
 
 	if (lvl >= SCORE_LEVEL_WARN && !s->warned) {
 		s->warned = 1;
@@ -493,6 +541,17 @@ static void on_window_score(const struct entropy_event *e)
 	}
 	if (kind == EG_PROC_NOFREEZE)
 		s->nofreeze = 1;
+	{
+		struct eg_container *c = observe_container(s, e->tgid, e->cgroup_id);
+
+		if (c) {
+			telem_lock();
+			telemetry_note_container(&g_telem, c->id, c->name, c->image);
+			telem_unlock();
+		}
+		if (container_ignored(c, s))
+			return;
+	}
 	pts = score_from_window(e, &g_ctx.score, &sigs);
 	score_apply_window(s, &g_ctx.score, pts, sigs, e->ktime_ns, e->uid,
 			   e->comm);
@@ -563,6 +622,13 @@ static void on_lsm_score(void *user, const struct lsm_event *e)
 	if (!e || e->tgid == self_tgid)
 		return;
 
+	{
+		struct eg_container *ctr = observe_container(NULL, e->tgid, e->cgroup_id);
+
+		if (container_ignored(ctr, NULL))
+			return;
+	}
+
 	c = canary_match_inode(&g_ctx.canaries, e->inode, e->dev, e->tgid,
 			       e->name[0] ? e->name : NULL);
 	if (c)
@@ -571,10 +637,8 @@ static void on_lsm_score(void *user, const struct lsm_event *e)
 	if (scope_kind_for(e->tgid, e->comm, NULL, NULL) == EG_PROC_IGNORE)
 		return;
 
-	prior = score_lookup(&g_ctx.table, e->tgid);
-	pts = score_from_lsm(e, prior, &g_ctx.score, &sigs);
 	s = score_get(&g_ctx.table, e->tgid);
-	if (!s || !pts)
+	if (!s)
 		return;
 	if (note_identity(s, e->tgid)) {
 		s = score_get(&g_ctx.table, e->tgid);
@@ -582,6 +646,16 @@ static void on_lsm_score(void *user, const struct lsm_event *e)
 			return;
 		(void)note_identity(s, e->tgid);
 	}
+	{
+		struct eg_container *ctr = observe_container(s, e->tgid, e->cgroup_id);
+
+		if (container_ignored(ctr, s))
+			return;
+	}
+	prior = s;
+	pts = score_from_lsm(e, prior, &g_ctx.score, &sigs);
+	if (!pts)
+		return;
 	score_add(s, &g_ctx.score, pts, sigs, e->ktime_ns, e->uid, e->comm);
 	after_score(s);
 }
@@ -624,9 +698,13 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 {
 	const struct entropy_event *e = data;
 	char comm[ENTROPY_COMM_LEN * 2];
-	char text[896];
-	char json[1152];
+	char text[1792];
+	char json[2304];
+	char cid[160], cname[160], cimage[288];
 	const char *comm_out;
+	struct eg_container *ctr;
+	unsigned uid_ns = 0;
+	int in_ns = 0;
 
 	(void)ctx;
 	if (data_sz < sizeof(*e))
@@ -657,31 +735,50 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 
 	json_escape(e->comm, comm, sizeof(comm));
 	comm_out = comm[0] ? comm : e->comm;
+	ctr = eg_container_resolve(&g_ctr, e->cgroup_id, e->tgid);
+	uid_ns = e->uid;
+	in_ns = e->in_userns;
+	{
+		unsigned mapped = e->uid;
+		int mapped_ns = 0;
+
+		if (eg_uid_map_of_tgid(e->tgid, e->uid, &mapped, &mapped_ns) == 0) {
+			uid_ns = mapped;
+			in_ns = e->in_userns || mapped_ns;
+		}
+	}
+	json_escape(ctr && ctr->id[0] ? ctr->id : "", cid, sizeof(cid));
+	json_escape(ctr && ctr->name[0] ? ctr->name : "", cname, sizeof(cname));
+	json_escape(ctr && ctr->image[0] ? ctr->image : "", cimage, sizeof(cimage));
 
 	snprintf(text, sizeof(text),
-		 "ktime_ns=%llu window_ns=%llu pid=%u tgid=%u uid=%u comm=%s bytes=%llu writes=%u samples=%u unique_inodes=%u unique_capped=%u escalated=%u entropy_max=%u.%03u entropy_mean=%u.%03u magic_flips=%u magic_from=%s magic_to=%s magic_ino=%llu nofreeze=%u",
+		 "ktime_ns=%llu window_ns=%llu pid=%u tgid=%u uid=%u uid_ns=%u in_userns=%d comm=%s bytes=%llu writes=%u samples=%u unique_inodes=%u unique_capped=%u escalated=%u entropy_max=%u.%03u entropy_mean=%u.%03u magic_flips=%u magic_from=%s magic_to=%s magic_ino=%llu nofreeze=%u cgroup=%llu container=%s name=%s image=%s",
 		 (unsigned long long)e->ktime_ns,
 		 (unsigned long long)e->window_ns, e->pid, e->tgid, e->uid,
-		 comm_out, (unsigned long long)e->bytes, e->writes, e->samples,
-		 e->unique_inodes, e->unique_capped, e->escalated,
+		 uid_ns, in_ns, comm_out, (unsigned long long)e->bytes, e->writes,
+		 e->samples, e->unique_inodes, e->unique_capped, e->escalated,
 		 e->entropy_max_mbit / 1000, e->entropy_max_mbit % 1000,
 		 e->entropy_mean_mbit / 1000, e->entropy_mean_mbit % 1000,
 		 e->magic_flips, eg_magic_name(e->magic_from),
 		 eg_magic_name(e->magic_to), (unsigned long long)e->magic_ino,
-		 e->nofreeze);
+		 e->nofreeze, (unsigned long long)e->cgroup_id,
+		 cid[0] ? cid : "-", cname[0] ? cname : "-",
+		 cimage[0] ? cimage : "-");
 
 	snprintf(json, sizeof(json),
-		 "{\"kind\":\"window\",\"ktime_ns\":%llu,\"window_ns\":%llu,\"pid\":%u,\"tgid\":%u,\"uid\":%u,\"comm\":\"%s\",\"bytes\":%llu,\"writes\":%u,\"samples\":%u,\"unique_inodes\":%u,\"unique_capped\":%s,\"escalated\":%s,\"entropy_max\":%u.%03u,\"entropy_mean\":%u.%03u,\"magic_flips\":%u,\"magic_from\":\"%s\",\"magic_to\":\"%s\",\"magic_ino\":%llu,\"nofreeze\":%s}",
+		 "{\"kind\":\"window\",\"ktime_ns\":%llu,\"window_ns\":%llu,\"pid\":%u,\"tgid\":%u,\"uid\":%u,\"uid_ns\":%u,\"in_userns\":%s,\"comm\":\"%s\",\"bytes\":%llu,\"writes\":%u,\"samples\":%u,\"unique_inodes\":%u,\"unique_capped\":%s,\"escalated\":%s,\"entropy_max\":%u.%03u,\"entropy_mean\":%u.%03u,\"magic_flips\":%u,\"magic_from\":\"%s\",\"magic_to\":\"%s\",\"magic_ino\":%llu,\"nofreeze\":%s,\"cgroup_id\":%llu,\"container_id\":\"%s\",\"container_name\":\"%s\",\"container_image\":\"%s\"}",
 		 (unsigned long long)e->ktime_ns,
 		 (unsigned long long)e->window_ns, e->pid, e->tgid, e->uid,
-		 comm, (unsigned long long)e->bytes, e->writes, e->samples,
+		 uid_ns, in_ns ? "true" : "false", comm,
+		 (unsigned long long)e->bytes, e->writes, e->samples,
 		 e->unique_inodes, e->unique_capped ? "true" : "false",
 		 e->escalated ? "true" : "false",
 		 e->entropy_max_mbit / 1000, e->entropy_max_mbit % 1000,
 		 e->entropy_mean_mbit / 1000, e->entropy_mean_mbit % 1000,
 		 e->magic_flips, eg_magic_name(e->magic_from),
 		 eg_magic_name(e->magic_to), (unsigned long long)e->magic_ino,
-		 e->nofreeze ? "true" : "false");
+		 e->nofreeze ? "true" : "false",
+		 (unsigned long long)e->cgroup_id, cid, cname, cimage);
 
 	if (text_out) {
 		fputs(text, stdout);
@@ -773,13 +870,15 @@ static void usage(const char *argv0)
 		"      --canary-dir PATH    Plant decoy canaries (repeatable; not real files)\n"
 		"      --canary-count N     Canaries per --canary-dir (default 2)\n"
 		"      --freeze             SIGSTOP tgid on action/canary (default: log would-freeze)\n"
-		"      --cgroup-freeze      Also cgroup v2 freezer (best-effort; with --freeze)\n"
+		"      --cgroup-freeze      Freeze the writer's container cgroup (cgroup.freeze).\n"
+		"                           Refuses root, user@.service, session, and system cgroups.\n"
 		"      --freeze-deny        On action/canary, scoped LSM -EPERM for that tgid\n"
 		"      --watch PATH         Score only these directory trees (repeatable)\n"
 		"      --ignore PATH        Drop writes under PATH (canary dirs still count)\n"
 		"      --allow-comm NAME=MODE   MODE is ignore or nofreeze\n"
 		"      --allow-exe PATH=MODE    Full executable path\n"
 		"      --allow-cgroup ID|PATH=MODE  cgroup id, or a cgroup directory\n"
+		"      --allow-container SPEC   id|name|image=VALUE:ignore|nofreeze\n"
 		"      --config FILE        Scope file (watch/ignore/allow-*; see examples/)\n"
 		"      --scope workstation  Built-in desktop scope (also examples/workstation.conf)\n"
 		"      --magic-high-bits X  Unknown header counts as a flip at/above X (default 7.0)\n"
@@ -896,6 +995,7 @@ int main(int argc, char **argv)
 		{ "allow-comm", required_argument, NULL, OPT_ALLOW_COMM },
 		{ "allow-exe", required_argument, NULL, OPT_ALLOW_EXE },
 		{ "allow-cgroup", required_argument, NULL, OPT_ALLOW_CGROUP },
+		{ "allow-container", required_argument, NULL, OPT_ALLOW_CONTAINER },
 		{ "config", required_argument, NULL, OPT_CONFIG },
 		{ "scope", required_argument, NULL, OPT_SCOPE },
 		{ "magic-high-bits", required_argument, NULL, OPT_MAGIC_HIGH },
@@ -943,7 +1043,9 @@ int main(int argc, char **argv)
 	const char *cli_comm[MAX_CLI_PROCS];
 	const char *cli_exe[MAX_CLI_PROCS];
 	const char *cli_cgroup[MAX_CLI_PROCS];
+	const char *cli_ctr[EG_CTR_ALLOW];
 	int n_watch = 0, n_ignore = 0, n_comm = 0, n_exe = 0, n_cgroup = 0;
+	int n_ctr = 0;
 	const char *config_path = NULL;
 	int use_workstation = 0;
 	int have_magic_high = 0;
@@ -963,6 +1065,7 @@ int main(int argc, char **argv)
 	canary_set_init(&g_ctx.canaries);
 	scope_set_init(&g_scope);
 	telemetry_init(&g_telem);
+	eg_container_cache_init(&g_ctr);
 
 	while ((opt = getopt_long(argc, argv, "j:d:Fw:n:qh", long_opts, NULL)) != -1) {
 		switch (opt) {
@@ -1142,6 +1245,13 @@ int main(int argc, char **argv)
 			}
 			cli_cgroup[n_cgroup++] = optarg;
 			break;
+		case OPT_ALLOW_CONTAINER:
+			if (n_ctr >= EG_CTR_ALLOW) {
+				fprintf(stderr, "too many --allow-container\n");
+				return 1;
+			}
+			cli_ctr[n_ctr++] = optarg;
+			break;
 		case OPT_CONFIG:
 			config_path = optarg;
 			break;
@@ -1269,6 +1379,13 @@ int main(int argc, char **argv)
 		if (err) {
 			fprintf(stderr, "allow-cgroup %s: %s\n", cli_cgroup[i],
 				strerror(-err));
+			return 1;
+		}
+	}
+	for (i = 0; i < n_ctr; i++) {
+		if (eg_ctr_allow_add(g_callow, &n_callow, EG_CTR_ALLOW, cli_ctr[i]) != 0) {
+			fprintf(stderr, "allow-container %s: expected id|name|image=VALUE:ignore|nofreeze\n",
+				cli_ctr[i]);
 			return 1;
 		}
 	}
@@ -1426,10 +1543,30 @@ int main(int argc, char **argv)
 		goto out;
 	}
 
+	{
+		int bound = scope_bind_inos(&g_scope);
+
+		if ((g_scope.cfg.npath || g_scope.ndeep) && bound <= 0)
+			fprintf(stderr,
+				"warning: watch paths did not resolve to a host dev+inode; those rules fail open\n");
+	}
 	err = scope_install(obj, &g_scope);
 	if (err) {
 		fprintf(stderr, "failed to install scope maps: %s\n", strerror(-err));
 		goto out;
+	}
+	{
+		struct bpf_map *m;
+
+		m = bpf_object__find_map_by_name(obj, "ino_rules");
+		if (m)
+			ino_rules_fd = bpf_map__fd(m);
+		m = bpf_object__find_map_by_name(obj, "scope_cfg");
+		if (m)
+			scope_cfg_fd = bpf_map__fd(m);
+		m = bpf_object__find_map_by_name(obj, "canary_writer");
+		if (m)
+			canary_writer_fd = bpf_map__fd(m);
 	}
 
 	bpf_object__for_each_program(prog, obj) {
@@ -1500,6 +1637,22 @@ int main(int argc, char **argv)
 			goto out;
 		}
 	}
+	for (i = 0; i < (int)g_ctx.canaries.n; i++) {
+		struct canary *c = &g_ctx.canaries.items[i];
+		char dir[CANARY_PATH_LEN];
+		char *slash;
+		__u32 dev = 0;
+		__u64 ino = 0;
+
+		(void)scope_note_canary(ino_rules_fd, scope_cfg_fd, c->dev, c->ino);
+		snprintf(dir, sizeof(dir), "%s", c->path);
+		slash = strrchr(dir, '/');
+		if (!slash || slash == dir)
+			continue;
+		*slash = '\0';
+		if (scope_stat_ino(dir, &dev, &ino) == 0)
+			(void)scope_note_canary(ino_rules_fd, scope_cfg_fd, dev, ino);
+	}
 
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
@@ -1551,8 +1704,26 @@ int main(int argc, char **argv)
 				strerror(-err));
 			break;
 		}
-		while ((hit = canary_poll_path(&g_ctx.canaries)) != NULL)
-			trip_canary(hit, hit->last_tgid, "", "path");
+		while ((hit = canary_poll_path(&g_ctx.canaries)) != NULL) {
+			__u32 tgid = hit->last_tgid;
+
+			/* inotify has no writer. The write hook recorded one
+			 * when it sampled the canary inode. mmap and splice
+			 * still leave tgid 0: those paths do not enter vfs_write.
+			 */
+			if (!tgid && canary_writer_fd >= 0) {
+				struct eg_ino_key key;
+				__u32 got = 0;
+
+				memset(&key, 0, sizeof(key));
+				key.ino = hit->ino;
+				key.dev = hit->dev;
+				if (bpf_map_lookup_elem(canary_writer_fd, &key, &got) == 0 &&
+				    got)
+					tgid = got;
+			}
+			trip_canary(hit, tgid, "", "path");
+		}
 		if (drops_fd >= 0 || g_rb) {
 			__u32 dk = 0;
 			__u64 ent = 0, lsm_d = 0;
