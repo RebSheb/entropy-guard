@@ -53,11 +53,13 @@ TEST_FREEZE := tests/test_freeze
 TEST_MAGIC := tests/test_magic
 TEST_SCOPE := tests/test_scope
 TEST_TELEM := tests/test_telemetry
+TEST_CGROUP := tests/test_cgroup
+TEST_PWRITE := tests/test_pwritev2
 TEST_BINS := $(TEST_SHANNON) $(TEST_WINDOW) $(TEST_SAMPLE) $(TEST_BPF_LOAD) \
 	$(TEST_SCORE) $(TEST_CANARY) $(TEST_FREEZE) \
-	$(TEST_MAGIC) $(TEST_SCOPE) $(TEST_TELEM)
+	$(TEST_MAGIC) $(TEST_SCOPE) $(TEST_TELEM) $(TEST_CGROUP) $(TEST_PWRITE)
 
-.PHONY: all clean help test smoke
+.PHONY: all clean help test smoke smoke-podman
 
 all: $(BIN)
 
@@ -124,6 +126,13 @@ $(TEST_TELEM): tests/test_telemetry.c tests/check.h src/userspace/telemetry.h \
 		src/bpf/entropy.h src/bpf/magic.h
 	$(CC) $(CFLAGS) -I src/bpf -I src/userspace -I tests -o $@ tests/test_telemetry.c
 
+$(TEST_CGROUP): tests/test_cgroup.c tests/check.h src/userspace/cgroup_path.h \
+		src/userspace/container.h src/userspace/uidns.h
+	$(CC) $(CFLAGS) -I src/bpf -I src/userspace -I tests -o $@ tests/test_cgroup.c
+
+$(TEST_PWRITE): tests/test_pwritev2.c tests/check.h src/userspace/iov_sample.h
+	$(CC) $(CFLAGS) -I src/userspace -I tests -o $@ tests/test_pwritev2.c
+
 test: $(TEST_BINS) $(BIN)
 	$(TEST_SHANNON)
 	$(TEST_WINDOW)
@@ -134,6 +143,8 @@ test: $(TEST_BINS) $(BIN)
 	$(TEST_MAGIC)
 	$(TEST_SCOPE)
 	$(TEST_TELEM)
+	$(TEST_CGROUP)
+	$(TEST_PWRITE)
 	@if [ "$$(id -u)" -eq 0 ]; then \
 		$(TEST_BPF_LOAD); \
 	elif sudo -n true >/dev/null 2>&1; then \
@@ -144,6 +155,9 @@ test: $(TEST_BINS) $(BIN)
 
 smoke: $(BIN)
 	./scripts/smoke.sh
+
+smoke-podman: $(BIN)
+	sh ./scripts/smoke-podman.sh
 
 clean:
 	rm -f $(BIN) $(BPF_OBJ) $(LSM_BPF_OBJ) $(EMBED_C) $(LSM_EMBED_C) $(TEST_BINS)

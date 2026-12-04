@@ -12,3 +12,5 @@
 /tests/test_magic
 /tests/test_scope
 /tests/test_telemetry
+/tests/test_cgroup
+/tests/test_pwritev2
