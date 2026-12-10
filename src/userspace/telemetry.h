@@ -12,6 +12,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "entropy.h"
 #include "magic.h"
@@ -59,6 +60,28 @@ struct telem_proc {
 };
 
 #define TELEM_CTRS 8
+#define TELEM_FREEZE_WHY 8
+
+struct telem_score {
+	__u32 tgid;
+	__u32 score; /* 0-100 */
+	char comm[ENTROPY_COMM_LEN];
+	__u8 in_use;
+};
+
+struct telem_ctr_score {
+	__u32 score; /* 0-100 */
+	__u8 in_use;
+	char id[64];
+	char name[64];
+	char image[96];
+};
+
+struct telem_why {
+	char why[24];
+	__u64 n;
+	__u8 in_use;
+};
 
 struct telem_ctr {
 	char id[64];
@@ -83,13 +106,46 @@ struct telemetry {
 	__u64 warns;
 	__u64 actions;
 	__u64 ringbuf_drops; /* BPF reserves that failed (entropy + LSM) */
-	__u64 ringbuf_lag_bytes; /* unread bytes in the entropy ring */
+	__u64 ringbuf_lag_bytes; /* unread bytes in the entropy ring (gauge) */
+	__u64 high_entropy_windows;
+	__u16 high_entropy_mbit; /* count windows with entropy_max >= this */
+	__u16 _pad_high;
+	__u64 start_s;
+	__u64 last_update_s;
+	__u64 last_scrape_s;
+	struct telem_score tgid_scores[TELEM_TOP];
+	struct telem_ctr_score ctr_scores[TELEM_TOP];
+	struct telem_why freeze_denied[TELEM_FREEZE_WHY];
 };
+
+static inline __u64 telem_now_s(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_REALTIME, &ts) != 0)
+		return 0;
+	return (__u64)ts.tv_sec;
+}
+
+static inline __u32 telem_score_cap(__u32 score)
+{
+	return score > 100 ? 100 : score;
+}
+
+static inline void telemetry_touch(struct telemetry *t)
+{
+	if (t)
+		t->last_update_s = telem_now_s();
+}
 
 static inline void telemetry_init(struct telemetry *t)
 {
-	if (t)
-		memset(t, 0, sizeof(*t));
+	if (!t)
+		return;
+	memset(t, 0, sizeof(*t));
+	t->high_entropy_mbit = ENTROPY_HIGH_MBIT;
+	t->start_s = telem_now_s();
+	t->last_update_s = t->start_s;
 }
 
 static inline void telem_copy_comm(char *dst, const char *src)
@@ -246,6 +302,10 @@ static inline void telemetry_on_window(struct telemetry *t,
 	}
 	if (e->magic_flips)
 		telem_note_magic(t, e);
+	if (!same && e->samples && t->high_entropy_mbit &&
+	    e->entropy_max_mbit >= t->high_entropy_mbit)
+		t->high_entropy_windows++;
+	telemetry_touch(t);
 }
 
 static inline void telemetry_on_warn(struct telemetry *t, __u32 tgid)
@@ -254,6 +314,7 @@ static inline void telemetry_on_warn(struct telemetry *t, __u32 tgid)
 
 	if (!t)
 		return;
+	telemetry_touch(t);
 	t->warns++;
 	p = telem_get(t, tgid);
 	if (p)
@@ -266,6 +327,7 @@ static inline void telemetry_on_action(struct telemetry *t, __u32 tgid)
 
 	if (!t)
 		return;
+	telemetry_touch(t);
 	t->actions++;
 	p = telem_get(t, tgid);
 	if (p)
@@ -274,14 +336,17 @@ static inline void telemetry_on_action(struct telemetry *t, __u32 tgid)
 
 static inline void telemetry_on_canary(struct telemetry *t)
 {
-	if (t)
-		t->canary_trips++;
+	if (!t)
+		return;
+	telemetry_touch(t);
+	t->canary_trips++;
 }
 
 static inline void telemetry_on_freeze(struct telemetry *t, int mode)
 {
 	if (!t)
 		return;
+	telemetry_touch(t);
 	/* mode: 0 dry-run, 1 real, 2 allowlisted */
 	if (mode == 1)
 		t->freezes_real++;
@@ -289,6 +354,75 @@ static inline void telemetry_on_freeze(struct telemetry *t, int mode)
 		t->freezes_allowlisted++;
 	else
 		t->freezes_dry_run++;
+}
+
+static inline void telemetry_on_freeze_denied(struct telemetry *t, const char *why)
+{
+	unsigned i, free_i = TELEM_FREEZE_WHY;
+
+	if (!t)
+		return;
+	telemetry_touch(t);
+	if (!why || !why[0])
+		why = "refused";
+	for (i = 0; i < TELEM_FREEZE_WHY; i++) {
+		if (!t->freeze_denied[i].in_use) {
+			if (free_i == TELEM_FREEZE_WHY)
+				free_i = i;
+			continue;
+		}
+		if (strncmp(t->freeze_denied[i].why, why,
+			    sizeof(t->freeze_denied[i].why)) == 0) {
+			t->freeze_denied[i].n++;
+			return;
+		}
+	}
+	if (free_i == TELEM_FREEZE_WHY)
+		return;
+	memset(&t->freeze_denied[free_i], 0, sizeof(t->freeze_denied[free_i]));
+	t->freeze_denied[free_i].in_use = 1;
+	t->freeze_denied[free_i].n = 1;
+	snprintf(t->freeze_denied[free_i].why, sizeof(t->freeze_denied[free_i].why),
+		 "%s", why);
+}
+
+static inline void telemetry_clear_scores(struct telemetry *t)
+{
+	if (!t)
+		return;
+	memset(t->tgid_scores, 0, sizeof(t->tgid_scores));
+	memset(t->ctr_scores, 0, sizeof(t->ctr_scores));
+}
+
+static inline void telemetry_set_tgid_score(struct telemetry *t, unsigned i,
+					    __u32 tgid, __u32 score,
+					    const char *comm)
+{
+	if (!t || i >= TELEM_TOP || !tgid)
+		return;
+	memset(&t->tgid_scores[i], 0, sizeof(t->tgid_scores[i]));
+	t->tgid_scores[i].in_use = 1;
+	t->tgid_scores[i].tgid = tgid;
+	t->tgid_scores[i].score = telem_score_cap(score);
+	telem_copy_comm(t->tgid_scores[i].comm, comm);
+}
+
+static inline void telemetry_set_ctr_score(struct telemetry *t, unsigned i,
+					   __u32 score, const char *id,
+					   const char *name, const char *image)
+{
+	if (!t || i >= TELEM_TOP || !id || !id[0])
+		return;
+	memset(&t->ctr_scores[i], 0, sizeof(t->ctr_scores[i]));
+	t->ctr_scores[i].in_use = 1;
+	t->ctr_scores[i].score = telem_score_cap(score);
+	snprintf(t->ctr_scores[i].id, sizeof(t->ctr_scores[i].id), "%s", id);
+	if (name)
+		snprintf(t->ctr_scores[i].name, sizeof(t->ctr_scores[i].name),
+			 "%s", name);
+	if (image)
+		snprintf(t->ctr_scores[i].image, sizeof(t->ctr_scores[i].image),
+			 "%s", image);
 }
 
 static inline const struct telem_point *telem_series_at(const struct telem_proc *p,
@@ -407,16 +541,24 @@ static inline size_t telemetry_render_status(const struct telemetry *t, char *bu
 	buf[0] = '\0';
 	if (!t)
 		return 0;
-	snprintf(line, sizeof(line),
-		 "windows=%llu canary_trips=%llu freezes_dry_run=%llu freezes_real=%llu freezes_allowlisted=%llu magic_flips=%llu warns=%llu actions=%llu\n",
-		 (unsigned long long)t->windows,
-		 (unsigned long long)t->canary_trips,
-		 (unsigned long long)t->freezes_dry_run,
-		 (unsigned long long)t->freezes_real,
-		 (unsigned long long)t->freezes_allowlisted,
-		 (unsigned long long)t->magic_flips,
-		 (unsigned long long)t->warns, (unsigned long long)t->actions);
-	telem_append(buf, sz, &used, line);
+	{
+		__u64 now = telem_now_s();
+		__u64 up = (t->start_s && now >= t->start_s) ? now - t->start_s : 0;
+
+		snprintf(line, sizeof(line),
+			 "windows=%llu high_entropy_windows=%llu canary_trips=%llu freezes_dry_run=%llu freezes_real=%llu freezes_allowlisted=%llu magic_flips=%llu warns=%llu actions=%llu uptime_s=%llu last_update_s=%llu last_scrape_s=%llu\n",
+			 (unsigned long long)t->windows,
+			 (unsigned long long)t->high_entropy_windows,
+			 (unsigned long long)t->canary_trips,
+			 (unsigned long long)t->freezes_dry_run,
+			 (unsigned long long)t->freezes_real,
+			 (unsigned long long)t->freezes_allowlisted,
+			 (unsigned long long)t->magic_flips,
+			 (unsigned long long)t->warns, (unsigned long long)t->actions,
+			 (unsigned long long)up, (unsigned long long)t->last_update_s,
+			 (unsigned long long)t->last_scrape_s);
+		telem_append(buf, sz, &used, line);
+	}
 
 	telem_rank(t, order, &n);
 	shown = n > TELEM_TOP ? TELEM_TOP : n;
@@ -523,10 +665,45 @@ static inline size_t telemetry_render_metrics(const struct telemetry *t, char *b
 	TELEM_COUNTER("actions_total", "Score action crossings", actions);
 	TELEM_COUNTER("ringbuf_drops_total",
 		      "Ring buffer reserves that failed", ringbuf_drops);
-	TELEM_COUNTER("ringbuf_lag_bytes",
-		      "Unread bytes in the entropy ring buffer",
-		      ringbuf_lag_bytes);
+	TELEM_COUNTER("high_entropy_windows_total",
+		      "Windows whose entropy_max met the high-entropy threshold",
+		      high_entropy_windows);
 #undef TELEM_COUNTER
+
+	snprintf(line, sizeof(line),
+		 "# HELP entropy_guard_ringbuf_lag_bytes Unread bytes in the entropy ring buffer\n"
+		 "# TYPE entropy_guard_ringbuf_lag_bytes gauge\n"
+		 "entropy_guard_ringbuf_lag_bytes %llu\n",
+		 (unsigned long long)t->ringbuf_lag_bytes);
+	if (telem_append(buf, sz, &used, line) != 0)
+		return used;
+	{
+		__u64 now = telem_now_s();
+		__u64 up = (t->start_s && now >= t->start_s) ? now - t->start_s : 0;
+
+		snprintf(line, sizeof(line),
+			 "# HELP entropy_guard_start_time_seconds Unix time when the daemon started\n"
+			 "# TYPE entropy_guard_start_time_seconds gauge\n"
+			 "entropy_guard_start_time_seconds %llu\n"
+			 "# HELP entropy_guard_last_update_timestamp_seconds Unix time of the last telemetry update\n"
+			 "# TYPE entropy_guard_last_update_timestamp_seconds gauge\n"
+			 "entropy_guard_last_update_timestamp_seconds %llu\n"
+			 "# HELP entropy_guard_metrics_last_scrape_timestamp_seconds Unix time of the last /metrics scrape\n"
+			 "# TYPE entropy_guard_metrics_last_scrape_timestamp_seconds gauge\n"
+			 "entropy_guard_metrics_last_scrape_timestamp_seconds %llu\n"
+			 "# HELP entropy_guard_uptime_seconds Seconds since the daemon started\n"
+			 "# TYPE entropy_guard_uptime_seconds gauge\n"
+			 "entropy_guard_uptime_seconds %llu\n"
+			 "# HELP entropy_guard_high_entropy_threshold_mbit High-entropy window threshold in millibits/byte\n"
+			 "# TYPE entropy_guard_high_entropy_threshold_mbit gauge\n"
+			 "entropy_guard_high_entropy_threshold_mbit %u\n",
+			 (unsigned long long)t->start_s,
+			 (unsigned long long)t->last_update_s,
+			 (unsigned long long)t->last_scrape_s, (unsigned long long)up,
+			 t->high_entropy_mbit);
+		if (telem_append(buf, sz, &used, line) != 0)
+			return used;
+	}
 
 	telem_rank(t, order, &n);
 	shown = n > TELEM_TOP ? TELEM_TOP : n;
@@ -576,6 +753,61 @@ static inline size_t telemetry_render_metrics(const struct telemetry *t, char *b
 		snprintf(line, sizeof(line),
 			 "entropy_guard_container_windows_total{id=\"%s\",name=\"%s\",image=\"%s\"} %llu\n",
 			 id, name, image, (unsigned long long)c->windows);
+		if (telem_append(buf, sz, &used, line) != 0)
+			return used;
+	}
+	snprintf(line, sizeof(line),
+		 "# HELP entropy_guard_tgid_score Rolling behaviour score (0-100)\n"
+		 "# TYPE entropy_guard_tgid_score gauge\n");
+	if (telem_append(buf, sz, &used, line) != 0)
+		return used;
+	for (i = 0; i < TELEM_TOP; i++) {
+		const struct telem_score *sc = &t->tgid_scores[i];
+
+		if (!sc->in_use)
+			continue;
+		telem_escape_label(sc->comm, comm, sizeof(comm));
+		snprintf(line, sizeof(line),
+			 "entropy_guard_tgid_score{tgid=\"%u\",comm=\"%s\"} %u\n",
+			 sc->tgid, comm[0] ? comm : "-", sc->score);
+		if (telem_append(buf, sz, &used, line) != 0)
+			return used;
+	}
+	snprintf(line, sizeof(line),
+		 "# HELP entropy_guard_container_score Rolling container aggregate score (0-100)\n"
+		 "# TYPE entropy_guard_container_score gauge\n");
+	if (telem_append(buf, sz, &used, line) != 0)
+		return used;
+	for (i = 0; i < TELEM_TOP; i++) {
+		const struct telem_ctr_score *sc = &t->ctr_scores[i];
+		char id[96], name[96], image[160];
+
+		if (!sc->in_use)
+			continue;
+		telem_escape_label(sc->id, id, sizeof(id));
+		telem_escape_label(sc->name, name, sizeof(name));
+		telem_escape_label(sc->image, image, sizeof(image));
+		snprintf(line, sizeof(line),
+			 "entropy_guard_container_score{id=\"%s\",name=\"%s\",image=\"%s\"} %u\n",
+			 id, name, image, sc->score);
+		if (telem_append(buf, sz, &used, line) != 0)
+			return used;
+	}
+	snprintf(line, sizeof(line),
+		 "# HELP entropy_guard_freezes_denied_total Freeze refusals by reason\n"
+		 "# TYPE entropy_guard_freezes_denied_total counter\n");
+	if (telem_append(buf, sz, &used, line) != 0)
+		return used;
+	for (i = 0; i < TELEM_FREEZE_WHY; i++) {
+		const struct telem_why *w = &t->freeze_denied[i];
+		char why[48];
+
+		if (!w->in_use)
+			continue;
+		telem_escape_label(w->why, why, sizeof(why));
+		snprintf(line, sizeof(line),
+			 "entropy_guard_freezes_denied_total{reason=\"%s\"} %llu\n",
+			 why[0] ? why : "refused", (unsigned long long)w->n);
 		if (telem_append(buf, sz, &used, line) != 0)
 			return used;
 	}

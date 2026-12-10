@@ -99,7 +99,8 @@ struct eg_proc_rule {
 	__u8 has_exe;
 	__u8 has_cgroup;
 	__u8 exe_n;
-	__u8 _pad[3];
+	__u8 exe_prefix; /* 1 = match this path as a directory prefix */
+	__u8 _pad[2];
 };
 
 /* comp[0] is the root-most component ("home" for /home/user).
@@ -306,7 +307,7 @@ __attribute__((noinline)) __attribute__((unused)) static int eg_path_is_prefix(c
 	return got != 0 && got == r->prefix_hash;
 }
 
-/* Full exe path, not a prefix. */
+/* Full exe path, or a directory prefix when r->exe_prefix is set. */
 __attribute__((noinline)) static int eg_exe_eq(const struct eg_proc_rule *r,
 					      const struct eg_walk *exe,
 					      int have_exe)
@@ -315,9 +316,14 @@ __attribute__((noinline)) static int eg_exe_eq(const struct eg_proc_rule *r,
 
 	if (!r || !r->has_exe || !have_exe || !exe || !exe->from_root)
 		return 0;
-	if (!r->exe_hash || r->exe_n == 0 || r->exe_n != exe->n ||
-	    r->exe_n > EG_SCOPE_DEPTH)
+	if (!r->exe_hash || r->exe_n == 0 || r->exe_n > EG_SCOPE_DEPTH)
 		return 0;
+	if (r->exe_prefix) {
+		if (r->exe_n > exe->n)
+			return 0;
+	} else if (r->exe_n != exe->n) {
+		return 0;
+	}
 	if (r->exe_n == 1)
 		got = exe->prefix_hash[0];
 	else if (r->exe_n == 2)

@@ -566,12 +566,25 @@ static inline int scope_add_exe(struct scope_set *s, __u8 kind, const char *path
 {
 	struct eg_walk w;
 	struct eg_proc_rule *r;
-	int err;
+	char buf[EG_DEEP_PATH_LEN];
+	struct stat st;
+	int err, prefix = 0;
+	size_t n;
 	__u8 i;
 
-	if (!s || (kind != EG_PROC_IGNORE && kind != EG_PROC_NOFREEZE))
+	if (!s || !path || (kind != EG_PROC_IGNORE && kind != EG_PROC_NOFREEZE))
 		return -EINVAL;
-	err = eg_walk_from_path(path, &w);
+	n = strlen(path);
+	if (n == 0 || n >= sizeof(buf))
+		return -ENAMETOOLONG;
+	memcpy(buf, path, n + 1);
+	if (n > 1 && buf[n - 1] == '/') {
+		buf[--n] = '\0';
+		prefix = 1;
+	} else if (stat(buf, &st) == 0 && S_ISDIR(st.st_mode)) {
+		prefix = 1;
+	}
+	err = eg_walk_from_path(buf, &w);
 	if (err)
 		return err;
 	if (s->cfg.nproc >= EG_PROC_RULES)
@@ -580,6 +593,7 @@ static inline int scope_add_exe(struct scope_set *s, __u8 kind, const char *path
 	memset(r, 0, sizeof(*r));
 	r->kind = kind;
 	r->has_exe = 1;
+	r->exe_prefix = prefix ? 1 : 0;
 	r->exe_n = w.n;
 	r->exe_hash = w.prefix_hash[w.n - 1];
 	for (i = 0; i < EG_SCOPE_DEPTH; i++) {
@@ -882,7 +896,14 @@ static inline int scope_apply_workstation(struct scope_set *s)
 	static const char *nofreeze[] = {
 		"firefox", "firefox-esr", "chrome", "chromium", "systemd-journal",
 	};
-	static const char *drop[] = { "updatedb", "apt", "dpkg" };
+	static const char *drop[] = {
+		"updatedb", "apt", "dpkg", "00-header", "storage-driver",
+		"containers-stor",
+	};
+	static const char *drop_exe[] = {
+		"/usr/bin/podman",
+		"/usr/bin/fuse-overlayfs",
+	};
 	unsigned i;
 	int err;
 
@@ -908,7 +929,73 @@ static inline int scope_apply_workstation(struct scope_set *s)
 		if (err)
 			return err;
 	}
-	return 0;
+	for (i = 0; i < sizeof(drop_exe) / sizeof(drop_exe[0]); i++) {
+		err = scope_add_exe(s, EG_PROC_IGNORE, drop_exe[i]);
+		if (err)
+			return err;
+	}
+	err = scope_add_exe(s, EG_PROC_IGNORE, "/etc/update-motd.d/");
+	if (err)
+		return err;
+	return scope_add_path(s, EG_PATH_IGNORE, "/etc/update-motd.d");
+}
+
+/*
+ * Opt-in server preset. Same scratch ignores and image-extract / motd
+ * allowlists as workstation, without desktop browser nofreeze. Watch
+ * persistent service trees, not /home.
+ */
+static inline int scope_apply_server(struct scope_set *s)
+{
+	static const char *watch[] = {
+		"/root", "/etc", "/opt", "/srv", "/var/lib",
+	};
+	static const char *ignore[] = {
+		"/tmp", "/var/tmp", "/run", "/dev/shm", "/var/cache", "/var/log",
+	};
+	static const char *nofreeze[] = { "systemd-journal" };
+	static const char *drop[] = {
+		"updatedb", "apt", "dpkg", "00-header", "storage-driver",
+		"containers-stor",
+	};
+	static const char *drop_exe[] = {
+		"/usr/bin/podman",
+		"/usr/bin/fuse-overlayfs",
+	};
+	unsigned i;
+	int err;
+
+	if (!s)
+		return -EINVAL;
+	for (i = 0; i < sizeof(watch) / sizeof(watch[0]); i++) {
+		err = scope_add_path(s, EG_PATH_WATCH, watch[i]);
+		if (err)
+			return err;
+	}
+	for (i = 0; i < sizeof(ignore) / sizeof(ignore[0]); i++) {
+		err = scope_add_path(s, EG_PATH_IGNORE, ignore[i]);
+		if (err)
+			return err;
+	}
+	for (i = 0; i < sizeof(nofreeze) / sizeof(nofreeze[0]); i++) {
+		err = scope_add_comm(s, EG_PROC_NOFREEZE, nofreeze[i]);
+		if (err)
+			return err;
+	}
+	for (i = 0; i < sizeof(drop) / sizeof(drop[0]); i++) {
+		err = scope_add_comm(s, EG_PROC_IGNORE, drop[i]);
+		if (err)
+			return err;
+	}
+	for (i = 0; i < sizeof(drop_exe) / sizeof(drop_exe[0]); i++) {
+		err = scope_add_exe(s, EG_PROC_IGNORE, drop_exe[i]);
+		if (err)
+			return err;
+	}
+	err = scope_add_exe(s, EG_PROC_IGNORE, "/etc/update-motd.d/");
+	if (err)
+		return err;
+	return scope_add_path(s, EG_PATH_IGNORE, "/etc/update-motd.d");
 }
 
 #endif /* ENTROPY_GUARD_SCOPE_PARSE_H */

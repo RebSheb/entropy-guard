@@ -19,7 +19,8 @@ typedef unsigned long long __u64;
 
 #define ENTROPY_COMM_LEN 16
 #define ENTROPY_SAMPLE_SIZE 256
-#define ENTROPY_MAX_MBIT 8000 /* 8.000 bits/byte */
+#define ENTROPY_MAX_MBIT 8000 /* 8.000 bits/byte; only if all 256 values appear */
+#define ENTROPY_HIGH_MBIT 7000 /* default high-entropy window; not 7.5 */
 #define ENTROPY_DEFAULT_WINDOW_NS 1000000000ULL /* 1s */
 
 #define ENTROPY_DEFAULT_FIRST_K 2

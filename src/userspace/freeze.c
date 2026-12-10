@@ -78,21 +78,22 @@ static int cgroup_v2_unified(void)
 
 int freeze_cgroup_plan(const char *rel, char *full, size_t full_sz)
 {
+	struct eg_cg_info info;
 	const char *body;
 
 	if (!full || full_sz < 2)
 		return -EINVAL;
 	full[0] = '\0';
-	if (eg_cgroup_freeze_refused(rel))
+	if (eg_cgroup_parse(rel, &info) != 0 || !info.container)
 		return -EPERM;
-	body = eg_cgroup_body(rel);
+	body = eg_cgroup_body(info.path);
 	while (*body == '/')
 		body++;
 	if (!body[0])
 		return -EPERM;
-	if (strncmp(rel, CGROUP_ROOT "/", strlen(CGROUP_ROOT) + 1) == 0 ||
-	    strcmp(rel, CGROUP_ROOT) == 0)
-		snprintf(full, full_sz, "%s", rel);
+	if (strncmp(info.path, CGROUP_ROOT "/", strlen(CGROUP_ROOT) + 1) == 0 ||
+	    strcmp(info.path, CGROUP_ROOT) == 0)
+		snprintf(full, full_sz, "%s", info.path);
 	else
 		snprintf(full, full_sz, "%s/%s", CGROUP_ROOT, body);
 	return 0;
@@ -372,6 +373,50 @@ __u64 freeze_start_ticks(__u32 tgid)
 		rp++;
 	ticks = strtoull(rp, NULL, 10);
 	return (__u64)ticks;
+}
+
+int freeze_ppid_pgrp(__u32 tgid, __u32 *ppid, __u32 *pgrp)
+{
+	char path[64];
+	char buf[512];
+	FILE *fp;
+	char *rp;
+	unsigned long pp = 0, pg = 0;
+
+	if (ppid)
+		*ppid = 0;
+	if (pgrp)
+		*pgrp = 0;
+	if (tgid == 0)
+		return -EINVAL;
+	snprintf(path, sizeof(path), "/proc/%u/stat", tgid);
+	fp = fopen(path, "r");
+	if (!fp)
+		return -errno;
+	if (!fgets(buf, sizeof(buf), fp)) {
+		fclose(fp);
+		return -EIO;
+	}
+	fclose(fp);
+	rp = strrchr(buf, ')');
+	if (!rp || !rp[1])
+		return -EINVAL;
+	rp++;
+	while (*rp == ' ')
+		rp++;
+	while (*rp && *rp != ' ')
+		rp++;
+	while (*rp == ' ')
+		rp++;
+	pp = strtoul(rp, &rp, 10);
+	while (*rp == ' ')
+		rp++;
+	pg = strtoul(rp, NULL, 10);
+	if (ppid)
+		*ppid = (__u32)pp;
+	if (pgrp)
+		*pgrp = (__u32)pg;
+	return 0;
 }
 
 int freeze_comm_protected(const char *comm)

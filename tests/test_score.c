@@ -5,6 +5,7 @@
 
 #include <string.h>
 
+#include "agg.h"
 #include "score.h"
 #include "check.h"
 
@@ -241,6 +242,72 @@ static void test_magic_weight(void)
 	CHECK(cfg.w_magic * 3 < cfg.action, "three flips stay under action alone");
 }
 
+static void test_write_rate_dampened(void)
+{
+	struct score_cfg cfg = score_cfg_default();
+	struct score_table tab;
+	struct tgid_score *s;
+	struct entropy_event cold = fake_window(1, 32, 8, 1, 100, 100, 0);
+	__u32 sigs = 0;
+	__u32 pts;
+	int i;
+
+	pts = score_from_window(&cold, &cfg, &sigs);
+	CHECK(sigs & SCORE_SIG_WRITE_RATE, "write_rate still flagged");
+	CHECK_EQ_U(pts, cfg.w_write_rate / 4 + cfg.w_inode_rate / 4);
+	CHECK(pts < cfg.warn, "rate-only window stays under warn");
+
+	score_table_init(&tab);
+	s = score_get(&tab, 1);
+	for (i = 0; i < 20; i++)
+		score_apply_window(s, &cfg, pts, sigs, 1000 + (__u64)i, 0, "pool-2");
+	CHECK(s->score >= cfg.warn, "sustained rate-only can warn");
+	CHECK_EQ_U(score_level_for(s, &cfg), SCORE_LEVEL_WARN);
+	CHECK(score_level_for(s, &cfg) != SCORE_LEVEL_ACTION,
+	      "action still needs entropy or a canary");
+}
+
+static void test_agg_fork_per_file(void)
+{
+	struct score_cfg cfg = score_cfg_default();
+	struct score_table tab;
+	struct agg_table aggs;
+	unsigned i;
+	int tgid_warns = 0;
+	struct agg_score *c, *p;
+	char members[AGG_MEMBERS_FMT];
+
+	score_table_init(&tab);
+	agg_table_init(&aggs);
+	for (i = 0; i < 8; i++) {
+		struct tgid_score *s = score_get(&tab, 200 + i);
+		struct entropy_event e = fake_window(200 + i, 2, 1, 1, 7200, 7000, 0);
+		__u32 sigs = 0;
+		__u32 pts = score_from_window(&e, &cfg, &sigs);
+
+		score_apply_window(s, &cfg, pts, sigs, 5000, 0, "dd");
+		s->cgroup_id = 99;
+		s->ppid = 7;
+		if (score_level_for(s, &cfg) >= SCORE_LEVEL_WARN)
+			tgid_warns++;
+		c = agg_get(&aggs, AGG_KIND_CONTAINER, 99);
+		agg_add(c, &cfg, pts, sigs, 5000, s->tgid);
+		p = agg_get(&aggs, AGG_KIND_PARENT, 7);
+		agg_add(p, &cfg, pts, sigs, 5000, s->tgid);
+	}
+	CHECK_EQ_U(tgid_warns, 0);
+	c = agg_lookup(&aggs, AGG_KIND_CONTAINER, 99);
+	p = agg_lookup(&aggs, AGG_KIND_PARENT, 7);
+	CHECK(c != NULL && p != NULL, "aggs exist");
+	CHECK(c->score >= cfg.action, "container agg reaches action");
+	CHECK(p->score >= cfg.action, "parent agg reaches action");
+	CHECK_EQ_U(agg_level_for(c, &cfg), SCORE_LEVEL_ACTION);
+	CHECK_EQ_U(c->n_members, 8);
+	agg_members_format(c, members, sizeof(members));
+	CHECK(strstr(members, "200") != NULL, "members name tgids");
+	CHECK(strstr(members, "207") != NULL, "last member tgid");
+}
+
 static void test_sigs_format(void)
 {
 	char buf[64];
@@ -263,6 +330,8 @@ int main(void)
 	test_canary_always_action();
 	test_metadata_needs_entropy();
 	test_magic_weight();
+	test_write_rate_dampened();
+	test_agg_fork_per_file();
 	test_sigs_format();
 	return check_finish("test_score");
 }

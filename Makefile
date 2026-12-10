@@ -81,7 +81,7 @@ $(LSM_EMBED_C): $(LSM_BPF_OBJ) scripts/embed.py
 $(BIN): $(USER_SRC) $(EMBED_C) $(LSM_EMBED_C) src/bpf/entropy.h src/bpf/lsm.h \
 		src/bpf/magic.h src/bpf/scope.h \
 		src/userspace/lsm-attach.h src/userspace/score.h \
-		src/userspace/canary.h src/userspace/freeze.h \
+		src/userspace/agg.h src/userspace/canary.h src/userspace/freeze.h \
 		src/userspace/telemetry.h src/userspace/metrics.h \
 		src/userspace/scope_parse.h src/userspace/scope_load.h
 	$(CC) $(CFLAGS) $(SYSTEMD_CFLAGS) -I src/bpf -I src/userspace -o $@ \
@@ -102,6 +102,7 @@ $(TEST_BPF_LOAD): tests/test_bpf_load.c $(EMBED_C)
 	$(CC) $(CFLAGS) -I src/bpf -o $@ tests/test_bpf_load.c $(EMBED_C) $(LDFLAGS)
 
 $(TEST_SCORE): tests/test_score.c tests/check.h src/userspace/score.h \
+		src/userspace/agg.h src/userspace/cgroup_path.h \
 		src/bpf/entropy.h src/bpf/lsm.h
 	$(CC) $(CFLAGS) -I src/bpf -I src/userspace -I tests -o $@ tests/test_score.c
 

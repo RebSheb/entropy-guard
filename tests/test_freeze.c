@@ -56,6 +56,14 @@ static void test_dry_run(void)
 	      "dry-run names the container cgroup");
 	CHECK(strstr(r.target, "libpod-") != NULL, "libpod scope in the target");
 
+	snprintf(o.cgroup_path, sizeof(o.cgroup_path),
+		 "/system.slice/libpod-%s.scope/container",
+		 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+	CHECK_EQ_U(freeze_tgid(&o, 999999, "dd", 0, &r), 0);
+	CHECK(strstr(r.target, "libpod-") != NULL, "nested libpod still named");
+	CHECK(strstr(r.target, "/container") == NULL,
+	      "dry-run target is the scope not the child");
+
 	{
 		char full[300];
 
@@ -143,6 +151,14 @@ static void test_protected_and_pidns(void)
 
 	CHECK(freeze_nstgid_line_is_init("NStgid:\t1\n"), "init pidns line");
 	CHECK(!freeze_nstgid_line_is_init("NStgid:\t10\t1\n"), "nested pidns line");
+
+	{
+		__u32 ppid = 0, pgrp = 0;
+
+		CHECK_EQ_U(freeze_ppid_pgrp(self, &ppid, &pgrp), 0);
+		CHECK(ppid != 0, "own ppid");
+		CHECK(pgrp != 0, "own pgrp");
+	}
 }
 
 int main(void)

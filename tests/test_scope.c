@@ -68,6 +68,7 @@ static void test_proc(void)
 	CHECK_EQ_U(scope_add_comm(&s, EG_PROC_NOFREEZE, "firefox"), 0);
 	CHECK_EQ_U(scope_add_comm(&s, EG_PROC_IGNORE, "updatedb"), 0);
 	CHECK_EQ_U(scope_add_exe(&s, EG_PROC_IGNORE, "/usr/bin/rsync"), 0);
+	CHECK_EQ_U(scope_add_exe(&s, EG_PROC_IGNORE, "/etc/update-motd.d/"), 0);
 	CHECK_EQ_U(scope_add_cgroup_id(&s, EG_PROC_NOFREEZE, 42), 0);
 
 	CHECK_EQ_U(scope_proc_kind(&s, "firefox", NULL, 0, 0, 0), EG_PROC_NOFREEZE);
@@ -75,6 +76,10 @@ static void test_proc(void)
 	CHECK_EQ_U(scope_proc_kind(&s, "dd", NULL, 0, 0, 0), EG_PROC_TRACK);
 	exe = walk_of("/usr/bin/rsync");
 	CHECK_EQ_U(scope_proc_kind(&s, "rsync", &exe, 1, 0, 0), EG_PROC_IGNORE);
+	exe = walk_of("/etc/update-motd.d/00-header");
+	CHECK_EQ_U(scope_proc_kind(&s, "00-header", &exe, 1, 0, 0), EG_PROC_IGNORE);
+	exe = walk_of("/usr/bin/true");
+	CHECK_EQ_U(scope_proc_kind(&s, "true", &exe, 1, 0, 0), EG_PROC_TRACK);
 	CHECK_EQ_U(scope_proc_kind(&s, "bash", NULL, 0, 42, 1), EG_PROC_NOFREEZE);
 	/* ignore wins when both could match */
 	CHECK_EQ_U(scope_proc_kind(&s, "updatedb", NULL, 0, 42, 1), EG_PROC_IGNORE);
@@ -111,7 +116,38 @@ static void test_workstation_and_config(void)
 	      "canary forced on under preset ignore");
 	CHECK_EQ_U(scope_proc_kind(&s, "firefox", NULL, 0, 0, 0), EG_PROC_NOFREEZE);
 	CHECK_EQ_U(scope_proc_kind(&s, "updatedb", NULL, 0, 0, 0), EG_PROC_IGNORE);
+	CHECK_EQ_U(scope_proc_kind(&s, "00-header", NULL, 0, 0, 0), EG_PROC_IGNORE);
+	CHECK_EQ_U(scope_proc_kind(&s, "storage-driver", NULL, 0, 0, 0),
+		   EG_PROC_IGNORE);
 	CHECK_EQ_U(scope_proc_kind(&s, "bash", NULL, 0, 0, 0), EG_PROC_TRACK);
+	{
+		struct eg_walk podman = walk_of("/usr/bin/podman");
+		struct eg_walk motd = walk_of("/etc/update-motd.d/90-updates");
+		struct eg_walk motd_dir;
+
+		CHECK_EQ_U(scope_proc_kind(&s, "podman", &podman, 1, 0, 0),
+			   EG_PROC_IGNORE);
+		CHECK_EQ_U(scope_proc_kind(&s, "90-updates", &motd, 1, 0, 0),
+			   EG_PROC_IGNORE);
+		motd_dir = walk_of("/etc/update-motd.d");
+		CHECK(!scope_path_keep(&s, &motd_dir), "motd dir ignored");
+	}
+
+	{
+		struct scope_set srvset;
+		struct eg_walk srvpath;
+
+		scope_set_init(&srvset);
+		CHECK_EQ_U(scope_apply_server(&srvset), 0);
+		CHECK_EQ_U(scope_proc_kind(&srvset, "firefox", NULL, 0, 0, 0),
+			   EG_PROC_TRACK);
+		CHECK_EQ_U(scope_proc_kind(&srvset, "00-header", NULL, 0, 0, 0),
+			   EG_PROC_IGNORE);
+		srvpath = walk_of("/srv/data/a");
+		CHECK(!scope_path_keep(&srvset, &home),
+		      "server does not watch /home");
+		CHECK(scope_path_keep(&srvset, &srvpath), "server watches /srv");
+	}
 
 	CHECK_EQ_U(scope_parse_buffer(&s, cfg), 0);
 	srv = walk_of("/srv/data/a");

@@ -158,11 +158,17 @@ static inline int eg_cgroupfs_leaf(const char *path, const char *leaf,
 	return 1;
 }
 
-/* 0 when a container id was found. The path is still filled otherwise. */
+/*
+ * Walk from the leaf toward the root. Podman (and docker/cri-o) often nest a
+ * `container` child under `libpod-<id>.scope`; k8s pods nest the container
+ * scope under a pod slice. The matching ancestor is the freeze target.
+ * 0 when a container id was found. The path is still filled otherwise.
+ */
 static inline int eg_cgroup_parse(const char *raw, struct eg_cg_info *out)
 {
-	const char *body, *leaf;
-	char tmp[EG_CG_PATH_LEN];
+	const char *body;
+	char orig[EG_CG_PATH_LEN];
+	char work[EG_CG_PATH_LEN];
 	size_t n;
 
 	if (!out)
@@ -178,20 +184,47 @@ static inline int eg_cgroup_parse(const char *raw, struct eg_cg_info *out)
 	n = strlen(body);
 	while (n && body[n - 1] == '/')
 		n--;
-	if (n >= sizeof(tmp))
-		n = sizeof(tmp) - 1;
-	memcpy(tmp, body, n);
-	tmp[n] = '\0';
-	snprintf(out->path, sizeof(out->path), "/%s", tmp);
-	leaf = strrchr(out->path, '/');
-	leaf = leaf ? leaf + 1 : out->path;
-	out->container = eg_container_leaf(leaf, out->runtime, sizeof(out->runtime),
-					  out->id, sizeof(out->id));
-	if (!out->container)
-		out->container = eg_cgroupfs_leaf(out->path, leaf, out->runtime,
-						 sizeof(out->runtime), out->id,
-						 sizeof(out->id));
-	return out->container ? 0 : -1;
+	if (n >= sizeof(work))
+		n = sizeof(work) - 1;
+	memcpy(work, body, n);
+	work[n] = '\0';
+	snprintf(orig, sizeof(orig), "/%s", work);
+	snprintf(out->path, sizeof(out->path), "%s", orig);
+
+	while (work[0]) {
+		const char *comp = strrchr(work, '/');
+
+		comp = comp ? comp + 1 : work;
+		if (comp[0]) {
+			char runtime[EG_CG_RT_LEN];
+			char id[EG_CG_ID_LEN];
+
+			runtime[0] = '\0';
+			id[0] = '\0';
+			if (eg_container_leaf(comp, runtime, sizeof(runtime), id,
+					     sizeof(id)) ||
+			    eg_cgroupfs_leaf(orig, comp, runtime, sizeof(runtime),
+					     id, sizeof(id))) {
+				char scope[EG_CG_PATH_LEN];
+
+				snprintf(scope, sizeof(scope), "/%s", work);
+				snprintf(out->path, sizeof(out->path), "%s", scope);
+				snprintf(out->runtime, sizeof(out->runtime), "%s",
+					 runtime);
+				snprintf(out->id, sizeof(out->id), "%s", id);
+				out->container = 1;
+				return 0;
+			}
+		}
+		{
+			char *slash = strrchr(work, '/');
+
+			if (!slash)
+				break;
+			*slash = '\0';
+		}
+	}
+	return -1;
 }
 
 /* Host uid from a rootless user-UID.slice or user@UID.service component. */

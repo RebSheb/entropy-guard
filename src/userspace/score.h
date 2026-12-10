@@ -82,6 +82,8 @@ struct tgid_score {
 	__u8 canary_seen;
 	__u8 quiet_meta; /* unused; comm and image are not scoring exemptions */
 	__u64 cgroup_id;
+	__u32 ppid;
+	__u32 pgrp;
 };
 
 struct score_table {
@@ -387,11 +389,19 @@ static inline __u32 score_from_window(const struct entropy_event *e,
 
 	if (e->writes >= cfg->writes_hot) {
 		sigs |= SCORE_SIG_WRITE_RATE;
-		pts += cfg->w_write_rate;
+		/* Write rate without entropy is a bulk copier, not encryption.
+		 * Keep a quarter of the weight so the signal is visible. */
+		if (max_hot || mean_hot)
+			pts += cfg->w_write_rate;
+		else
+			pts += cfg->w_write_rate / 4;
 	}
 	if (e->unique_inodes >= cfg->inodes_hot) {
 		sigs |= SCORE_SIG_INODE_RATE;
-		pts += cfg->w_inode_rate;
+		if (max_hot || mean_hot)
+			pts += cfg->w_inode_rate;
+		else
+			pts += cfg->w_inode_rate / 4;
 	}
 	if (e->escalated) {
 		sigs |= SCORE_SIG_ESCALATED;

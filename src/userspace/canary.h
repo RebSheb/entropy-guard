@@ -41,6 +41,8 @@ struct canary_set {
 	unsigned n;
 	int inotify_fd;
 	int fan_fd; /* FAN_CLOSE_WRITE/MODIFY; -1 if unavailable */
+	__u32 skip_tgid; /* daemon tgid: creation and self-writes are not trips */
+	__u8 armed; /* 1 after watches are installed (after files exist) */
 };
 
 void canary_set_init(struct canary_set *set);
@@ -58,11 +60,21 @@ __u32 canary_kdev(unsigned long long dev);
 struct canary *canary_match_inode(struct canary_set *set, __u64 ino, __u32 dev,
 				  __u32 tgid, const char *basename);
 
+/* 1 when pid is the daemon (skip_tgid) or a thread of it. */
+int canary_pid_is_self(const struct canary_set *set, __u32 pid);
+
 int canary_add_dir(struct canary_set *set, const char *dir, unsigned count);
+
+/* Install watches after every canary file has been created and snapshotted.
+ * Drains creation events so the daemon does not trip itself.
+ */
+int canary_arm(struct canary_set *set);
 
 void canary_teardown(struct canary_set *set);
 
-/* Stat + inotify. Returns first newly tripped canary, or NULL. */
+/* Stat + inotify. Returns first newly tripped canary, or NULL.
+ * Events from skip_tgid are ignored.
+ */
 struct canary *canary_poll_path(struct canary_set *set);
 
 #endif /* ENTROPY_GUARD_CANARY_H */

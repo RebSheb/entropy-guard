@@ -40,6 +40,10 @@ static void test_series_and_counters(void)
 	again = window_of(9, 2000, 1200, 0); /* same window re-emitted */
 	cold = window_of(3, 1500, 100, 0);
 
+	a.samples = 1;
+	b.samples = 1;
+	again.samples = 1;
+	cold.samples = 1;
 	telemetry_on_window(&t, &a);
 	telemetry_on_window(&t, &b);
 	telemetry_on_window(&t, &again);
@@ -51,6 +55,7 @@ static void test_series_and_counters(void)
 	telemetry_on_freeze(&t, 1);
 
 	CHECK_EQ_U(t.windows, 3); /* two for tgid 9, one for 3; re-emit merged */
+	CHECK_EQ_U(t.high_entropy_windows, 1); /* only 7.984 >= 7.0; 1.200 is not */
 	CHECK_EQ_U(t.magic_flips, 1);
 	CHECK_EQ_U(t.warns, 1);
 	CHECK_EQ_U(t.actions, 1);
@@ -78,6 +83,27 @@ static void test_series_and_counters(void)
 	CHECK(strstr(metrics, "entropy_guard_freezes_real_total 1") != NULL, "real freeze");
 	CHECK(strstr(metrics, "entropy_guard_ringbuf_drops_total 4") != NULL, "drops");
 	CHECK(strstr(metrics, "entropy_guard_ringbuf_lag_bytes 128") != NULL, "lag");
+	CHECK(strstr(metrics, "# TYPE entropy_guard_ringbuf_lag_bytes gauge") != NULL,
+	      "lag is a gauge");
+	CHECK(strstr(metrics, "entropy_guard_high_entropy_windows_total 1") != NULL,
+	      "high-entropy counter");
+	telemetry_set_tgid_score(&t, 0, 9, 90, "dd");
+	telemetry_set_ctr_score(&t, 0, 80, "abc", "web", "nginx");
+	telemetry_on_freeze_denied(&t, "protected");
+	telemetry_render_metrics(&t, metrics, sizeof(metrics));
+	CHECK(strstr(metrics, "entropy_guard_tgid_score{tgid=\"9\",comm=\"dd\"} 90") !=
+		      NULL,
+	      "tgid score gauge");
+	CHECK(strstr(metrics,
+		     "entropy_guard_container_score{id=\"abc\",name=\"web\",image=\"nginx\"} 80") !=
+		      NULL,
+	      "container score gauge");
+	CHECK(strstr(metrics,
+		     "entropy_guard_freezes_denied_total{reason=\"protected\"} 1") !=
+		      NULL,
+	      "freeze denied reason");
+	CHECK(strstr(metrics, "entropy_guard_uptime_seconds") != NULL, "uptime");
+	CHECK(strstr(status, "series idx=0 tgid=9") != NULL, "idx 0 is oldest");
 	CHECK(strstr(metrics,
 		     "entropy_guard_tgid_series_entropy_max_mbit{tgid=\"9\",comm=\"dd\",idx=\"0\"} 7984") !=
 		      NULL,
