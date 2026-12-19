@@ -43,6 +43,20 @@ if ! grep -q "LSM: attached file_permission, inode_unlink, inode_rename, file_op
 fi
 
 echo observe-ok >"${TARGET}"
+# Same-process read then overwrite, then a writable shared mmap.
+python3 - "${TARGET}" <<'PY'
+import mmap, os, sys
+p = sys.argv[1]
+with open(p, "r") as f:
+    f.read()
+with open(p, "w") as f:
+    f.write("observe-overwrite\n")
+fd = os.open(p, os.O_RDWR)
+mm = mmap.mmap(fd, 0, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+mm[0] = mm[0]
+mm.close()
+os.close(fd)
+PY
 mv "${TARGET}" "${RENAMED}"
 rm -f "${RENAMED}"
 sleep 1
@@ -63,6 +77,16 @@ if ! grep -q '"op":"file_permission"' "${JSONL}"; then
 fi
 if ! grep -q '"op":"file_open"' "${JSONL}"; then
 	echo "missing file_open event" >&2
+	grep '"kind":"lsm"' "${JSONL}" || true
+	exit 1
+fi
+if ! grep -q '"op":"read_overwrite"' "${JSONL}"; then
+	echo "missing read_overwrite event" >&2
+	grep '"kind":"lsm"' "${JSONL}" || true
+	exit 1
+fi
+if ! grep -q '"op":"mmap_file"' "${JSONL}"; then
+	echo "missing mmap_file event" >&2
 	grep '"kind":"lsm"' "${JSONL}" || true
 	exit 1
 fi
@@ -189,4 +213,4 @@ if ! grep -q '"denied":1' "${JSONL}"; then
 	exit 1
 fi
 
-echo "smoke-lsm: ok (observe-only logs file_permission/open/unlink/rename; scoped --lsm-deny returns EPERM)"
+echo "smoke-lsm: ok (observe-only logs file_permission/open/overwrite/mmap/unlink/rename; scoped --lsm-deny returns EPERM)"
