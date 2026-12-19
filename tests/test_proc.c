@@ -140,6 +140,57 @@ static void test_resolve_rereads_map(void)
 	close(fd);
 }
 
+static void test_split_map_prefers_live(void)
+{
+	struct proc_cache c;
+	struct eg_proc_ident tomb, live;
+	const struct eg_proc_ident *hit;
+	int fd, fd2;
+	__u32 key = 42;
+
+	fd = bpf_map_create(BPF_MAP_TYPE_HASH, NULL, sizeof(__u32),
+			    sizeof(struct eg_proc_ident), 16, NULL);
+	fd2 = bpf_map_create(BPF_MAP_TYPE_HASH, NULL, sizeof(__u32),
+			     sizeof(struct eg_proc_ident), 16, NULL);
+	if (fd < 0 || fd2 < 0) {
+		printf("SKIP: bpf_map_create for split proc maps\n");
+		if (fd >= 0)
+			close(fd);
+		if (fd2 >= 0)
+			close(fd2);
+		return;
+	}
+
+	proc_cache_init(&c);
+	proc_cache_bind_map(&c, fd);
+	proc_cache_bind_map2(&c, fd2);
+	proc_cache_set_proc_fs(&c, 0);
+
+	memset(&tomb, 0, sizeof(tomb));
+	tomb.tgid = 42;
+	tomb.start_ns = 100;
+	tomb.from_exec = 1;
+	tomb.exited = 1;
+	memcpy(tomb.exe, "/usr/bin/old", 13);
+	CHECK(bpf_map_update_elem(fd, &key, &tomb, BPF_ANY) == 0, "entropy tomb");
+
+	memset(&live, 0, sizeof(live));
+	live.tgid = 42;
+	live.start_ns = 200;
+	live.from_exec = 0;
+	memcpy(live.exe, "/usr/bin/new", 13);
+	CHECK(bpf_map_update_elem(fd2, &key, &live, BPF_ANY) == 0, "lsm live");
+
+	hit = proc_cache_resolve(&c, 42);
+	CHECK(hit != NULL, "resolve split maps");
+	CHECK(hit && strcmp(hit->exe, "/usr/bin/new") == 0, "live beats tombstone");
+	CHECK(hit && !hit->exited, "reuse is live");
+	CHECK(hit && hit->start_ns == 200, "reuse start_ns");
+
+	close(fd);
+	close(fd2);
+}
+
 int main(void)
 {
 	test_put_get_exit();
@@ -147,5 +198,6 @@ int main(void)
 	test_slot_cap();
 	test_proc_fs_skip();
 	test_resolve_rereads_map();
+	test_split_map_prefers_live();
 	return check_finish("test_proc");
 }

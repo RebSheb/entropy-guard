@@ -15,8 +15,12 @@
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
 
+#include "proc.h"
+
 extern const unsigned char entropy_bpf_o[];
 extern const unsigned int entropy_bpf_o_len;
+extern const unsigned char lsm_bpf_o[];
+extern const unsigned int lsm_bpf_o_len;
 
 static int libbpf_silent(enum libbpf_print_level level, const char *fmt,
 			 va_list args)
@@ -91,6 +95,55 @@ int main(void)
 		fprintf(stderr, "FAIL: expected maps missing\n");
 		bpf_object__close(obj);
 		return 1;
+	}
+
+	{
+		struct bpf_object *lsm = NULL;
+		struct bpf_map *ent_map, *lsm_map;
+		struct eg_proc_ident in, out;
+		__u32 key = 4242;
+		int ent_fd, lsm_fd;
+
+		ent_map = bpf_object__find_map_by_name(obj, "proc_ident");
+		ent_fd = ent_map ? bpf_map__fd(ent_map) : -1;
+		lsm = bpf_object__open_mem(lsm_bpf_o, lsm_bpf_o_len, NULL);
+		if (!lsm || ent_fd < 0) {
+			fprintf(stderr, "FAIL: LSM object or entropy proc_ident missing\n");
+			bpf_object__close(lsm);
+			bpf_object__close(obj);
+			return 1;
+		}
+		lsm_map = bpf_object__find_map_by_name(lsm, "proc_ident");
+		if (!lsm_map || bpf_map__reuse_fd(lsm_map, ent_fd) != 0) {
+			fprintf(stderr, "FAIL: LSM proc_ident reuse\n");
+			bpf_object__close(lsm);
+			bpf_object__close(obj);
+			return 1;
+		}
+		err = bpf_object__load(lsm);
+		if (err) {
+			fprintf(stderr, "FAIL: LSM bpf_object__load (%d): %s\n", err,
+				strerror(err < 0 ? -err : err));
+			bpf_object__close(lsm);
+			bpf_object__close(obj);
+			return 1;
+		}
+		lsm_map = bpf_object__find_map_by_name(lsm, "proc_ident");
+		lsm_fd = lsm_map ? bpf_map__fd(lsm_map) : -1;
+		memset(&in, 0, sizeof(in));
+		in.tgid = key;
+		in.start_ns = 7;
+		memcpy(in.exe, "/usr/bin/shared", 16);
+		if (lsm_fd < 0 ||
+		    bpf_map_update_elem(ent_fd, &key, &in, BPF_ANY) != 0 ||
+		    bpf_map_lookup_elem(lsm_fd, &key, &out) != 0 ||
+		    out.start_ns != 7 || strcmp(out.exe, "/usr/bin/shared") != 0) {
+			fprintf(stderr, "FAIL: shared proc_ident map\n");
+			bpf_object__close(lsm);
+			bpf_object__close(obj);
+			return 1;
+		}
+		bpf_object__close(lsm);
 	}
 
 	printf("ok: BPF object loaded (no attach) as uid=%d\n", getuid());
