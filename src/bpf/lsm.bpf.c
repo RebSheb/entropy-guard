@@ -245,11 +245,13 @@ static __always_inline void eg_lsm_proc_ensure(void)
 	if (tgid == 0)
 		return;
 	prev = bpf_map_lookup_elem(&proc_ident, &tgid);
-	if (prev)
+	/* Shared with the entropy object: exec/fork/exit already filled this. */
+	if (prev && !prev->exited)
 		return;
 	t = (struct task_struct___eg *)bpf_get_current_task_btf();
 	if (!t)
 		return;
+	/* Tombstone reuse: do not keep the previous process exe or from_exec. */
 	id.tgid = tgid;
 	id.uid = (__u32)bpf_get_current_uid_gid();
 	parent = BPF_CORE_READ(t, real_parent);
@@ -257,6 +259,7 @@ static __always_inline void eg_lsm_proc_ensure(void)
 	if (bpf_core_field_exists(t->start_boottime))
 		id.start_ns = BPF_CORE_READ(t, start_boottime);
 	id.seen_ns = bpf_ktime_get_ns();
+	id.exited = 0;
 	bpf_probe_read_kernel_str(id.comm, sizeof(id.comm), t->comm);
 	mm = BPF_CORE_READ(t, mm);
 	exe = mm ? BPF_CORE_READ(mm, exe_file) : NULL;

@@ -107,7 +107,7 @@ Windows also flush when the thread-group leader exits, so short-lived writers ar
 
 ## Process identity cache
 
-A small exec/fork/exit cache records binary path, parent tgid, and start time. Allowlists (`--allow-exe`), canary attribution, parent rollup, and log lines use that cache first. Resolve re-reads the BPF map so a later exec or tgid reuse replaces the cached binary. `/proc` is a seed at daemon start and a fallback while the process is still alive, and only when the kernel tgid matches `getpid()`. Leader exit keeps a tombstone so a late LSM or canary event can still name the writer. Exec events are **not** logged one-by-one.
+A small exec/fork/exit cache records binary path, parent tgid, and start time. Allowlists (`--allow-exe`), canary attribution, parent rollup, and log lines use that cache first. Resolve re-reads the BPF map so a later exec or tgid reuse replaces the cached binary. `/proc` is a seed at daemon start and a fallback while the process is still alive, and only when the kernel tgid matches `getpid()`. Leader exit keeps a tombstone so a late LSM or canary event can still name the writer. Exec events are **not** logged one-by-one. The LSM object reuses the entropy `proc_ident` map so exec/fork/exit stay visible after an LSM touch. A tombstone is replaced on the next write or LSM event from a reused tgid.
 
 ## File ledger
 

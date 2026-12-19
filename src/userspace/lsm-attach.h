@@ -35,6 +35,8 @@ struct lsm_opts {
 	void *on_event_user;
 	lsm_ident_fn ident; /* optional process-cache lookup for logs */
 	void *ident_user;
+	int proc_ident_fd; /* reuse entropy proc_ident map, or -1 */
+	int proc_ok; /* 1 if /proc/<tgid> matches kernel tgid */
 };
 
 struct lsm_state {
@@ -54,6 +56,7 @@ struct lsm_state {
 	void *on_event_user;
 	lsm_ident_fn ident;
 	void *ident_user;
+	int proc_ok;
 };
 
 int lsm_setup(struct lsm_state *st, const struct lsm_opts *opts);

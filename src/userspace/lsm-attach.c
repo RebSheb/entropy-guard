@@ -111,7 +111,8 @@ static int handle_lsm_event(void *ctx, void *data, size_t data_sz)
 	json_escape(e->comm, comm, sizeof(comm));
 	{
 		struct eg_container *c =
-			eg_container_resolve(&lsm_ctr, e->cgroup_id, e->tgid);
+			eg_container_resolve(&lsm_ctr, e->cgroup_id,
+					     st->proc_ok ? e->tgid : 0);
 		unsigned uid_ns = e->uid;
 		int in_ns = e->in_userns;
 		unsigned mapped = e->uid;
@@ -127,7 +128,8 @@ static int handle_lsm_event(void *ctx, void *data, size_t data_sz)
 		if (st->ident)
 			st->ident(st->ident_user, e->tgid, exe, sizeof(exe), &ppid);
 
-		if (eg_uid_map_of_tgid(e->tgid, e->uid, &mapped, &mapped_ns) == 0) {
+		if (st->proc_ok &&
+		    eg_uid_map_of_tgid(e->tgid, e->uid, &mapped, &mapped_ns) == 0) {
 			uid_ns = mapped;
 			in_ns = e->in_userns || mapped_ns;
 		}
@@ -209,6 +211,7 @@ int lsm_setup(struct lsm_state *st, const struct lsm_opts *opts)
 	st->ident = opts->ident;
 	st->ident_user = opts->ident_user;
 	st->skip_tgid = opts->skip_tgid;
+	st->proc_ok = opts->proc_ok;
 
 	st->obj = bpf_object__open_mem(lsm_bpf_o, lsm_bpf_o_len, NULL);
 	if (!st->obj) {
@@ -216,6 +219,17 @@ int lsm_setup(struct lsm_state *st, const struct lsm_opts *opts)
 		fprintf(stderr, "failed to open LSM BPF object: %s\n",
 			strerror(-err));
 		return err;
+	}
+
+	if (opts->proc_ident_fd >= 0) {
+		struct bpf_map *proc_map =
+			bpf_object__find_map_by_name(st->obj, "proc_ident");
+
+		if (proc_map &&
+		    bpf_map__reuse_fd(proc_map, opts->proc_ident_fd) != 0) {
+			fprintf(stderr,
+				"warning: LSM proc_ident reuse failed; using a separate map\n");
+		}
 	}
 
 	err = bpf_object__load(st->obj);

@@ -541,7 +541,8 @@ static void emit_freeze(const struct tgid_score *s, const struct freeze_result *
 static struct eg_container *observe_container(struct tgid_score *s, __u32 tgid,
 					     __u64 cgid)
 {
-	struct eg_container *c = eg_container_resolve(&g_ctr, cgid, tgid);
+	struct eg_container *c = eg_container_resolve(&g_ctr, cgid,
+						     g_proc.proc_fs_ok ? tgid : 0);
 
 	if (!s)
 		return c;
@@ -572,7 +573,13 @@ static int note_identity(struct tgid_score *s, __u32 tgid)
 
 	if (!s || tgid == 0)
 		return 0;
-	ticks = freeze_start_ticks(tgid);
+	if (g_proc.proc_fs_ok) {
+		ticks = freeze_start_ticks(tgid);
+	} else {
+		const struct eg_proc_ident *id = proc_cache_resolve(&g_proc, tgid);
+
+		ticks = id ? id->start_ns : 0;
+	}
 	if (!ticks)
 		return 0;
 	if (s->start_ticks && s->start_ticks != ticks) {
@@ -626,7 +633,8 @@ static void act_on_tgid(struct tgid_score *s, const char *reason,
 		struct eg_cg_info live;
 
 		/* Live /proc cgroup, not the cache. Empty path: pidfd only. */
-		if (eg_proc_cgroup(s->tgid, raw, sizeof(raw)) == 0 &&
+		if (g_proc.proc_fs_ok &&
+		    eg_proc_cgroup(s->tgid, raw, sizeof(raw)) == 0 &&
 		    eg_cgroup_parse(raw, &live) == 0 && live.container &&
 		    live.id[0] && live.path[0]) {
 			int mismatch = 0;
@@ -1081,14 +1089,16 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 	json_escape(e->comm, comm, sizeof(comm));
 	comm_out = comm[0] ? comm : e->comm;
 	(void)proc_cache_resolve(&g_proc, e->tgid);
-	ctr = eg_container_resolve(&g_ctr, e->cgroup_id, e->tgid);
+	ctr = eg_container_resolve(&g_ctr, e->cgroup_id,
+				   g_proc.proc_fs_ok ? e->tgid : 0);
 	uid_ns = e->uid;
 	in_ns = e->in_userns;
 	{
 		unsigned mapped = e->uid;
 		int mapped_ns = 0;
 
-		if (eg_uid_map_of_tgid(e->tgid, e->uid, &mapped, &mapped_ns) == 0) {
+		if (g_proc.proc_fs_ok &&
+		    eg_uid_map_of_tgid(e->tgid, e->uid, &mapped, &mapped_ns) == 0) {
 			uid_ns = mapped;
 			in_ns = e->in_userns || mapped_ns;
 		}
@@ -1374,6 +1384,7 @@ int main(int argc, char **argv)
 	struct lsm_state lsm;
 	struct lsm_opts lsm_opts = {
 		.enable = true,
+		.proc_ident_fd = -1,
 	};
 	struct rlimit rlim = {
 		.rlim_cur = RLIM_INFINITY,
@@ -2035,6 +2046,8 @@ int main(int argc, char **argv)
 	lsm_opts.on_event_user = &g_ctx;
 	lsm_opts.ident = ident_lookup;
 	lsm_opts.ident_user = NULL;
+	lsm_opts.proc_ident_fd = g_proc.map_fd;
+	lsm_opts.proc_ok = g_proc.proc_fs_ok;
 	err = lsm_setup(&lsm, &lsm_opts);
 	if (err)
 		goto out;

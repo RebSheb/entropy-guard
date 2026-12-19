@@ -250,23 +250,28 @@ static int bpf_lookup(struct proc_cache *c, __u32 tgid, struct eg_proc_ident *ou
 	if (!c || !out)
 		return -ENOENT;
 	err = bpf_lookup_fd(c->map_fd, tgid, out);
-	if (err == 0 && out->exe[0] == '/')
-		return 0;
 	if (bpf_lookup_fd(c->map_fd2, tgid, &alt) == 0) {
-		if (err != 0)
+		/* Split maps: a live LSM fill beats an entropy tombstone. */
+		if (err != 0 || (out->exited && !alt.exited) ||
+		    (out->start_ns && alt.start_ns &&
+		     alt.start_ns != out->start_ns && !alt.exited)) {
 			*out = alt;
-		else {
-			if (!out->exe[0] && alt.exe[0])
-				memcpy(out->exe, alt.exe, sizeof(out->exe));
-			if (!out->ppid)
-				out->ppid = alt.ppid;
-			if (!out->comm[0] && alt.comm[0])
-				memcpy(out->comm, alt.comm, sizeof(out->comm));
-			if (!out->start_ns)
-				out->start_ns = alt.start_ns;
+			return 0;
 		}
+		if (out->exe[0] == '/')
+			return 0;
+		if (!out->exe[0] && alt.exe[0])
+			memcpy(out->exe, alt.exe, sizeof(out->exe));
+		if (!out->ppid)
+			out->ppid = alt.ppid;
+		if (!out->comm[0] && alt.comm[0])
+			memcpy(out->comm, alt.comm, sizeof(out->comm));
+		if (!out->start_ns)
+			out->start_ns = alt.start_ns;
 		return 0;
 	}
+	if (err == 0 && out->exe[0] == '/')
+		return 0;
 	return err;
 }
 

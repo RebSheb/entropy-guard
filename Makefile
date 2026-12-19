@@ -103,8 +103,8 @@ $(TEST_WINDOW): tests/test_window.c tests/check.h src/userspace/tgid_window.h \
 $(TEST_SAMPLE): tests/test_sample.c tests/check.h src/bpf/sample.h src/bpf/entropy.h
 	$(CC) $(CFLAGS) -I src/bpf -I tests -o $@ tests/test_sample.c
 
-$(TEST_BPF_LOAD): tests/test_bpf_load.c $(EMBED_C)
-	$(CC) $(CFLAGS) -I src/bpf -o $@ tests/test_bpf_load.c $(EMBED_C) $(LDFLAGS)
+$(TEST_BPF_LOAD): tests/test_bpf_load.c $(EMBED_C) $(LSM_EMBED_C) src/bpf/proc.h
+	$(CC) $(CFLAGS) -I src/bpf -o $@ tests/test_bpf_load.c $(EMBED_C) $(LSM_EMBED_C) $(LDFLAGS)
 
 $(TEST_SCORE): tests/test_score.c tests/check.h src/userspace/score.h \
 		src/userspace/agg.h src/userspace/cgroup_path.h \
