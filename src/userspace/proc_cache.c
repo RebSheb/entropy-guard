@@ -58,6 +58,7 @@ void proc_cache_init(struct proc_cache *c)
 	memset(c, 0, sizeof(*c));
 	c->map_fd = -1;
 	c->map_fd2 = -1;
+	c->proc_fs_ok = 1;
 }
 
 void proc_cache_bind_map(struct proc_cache *c, int map_fd)
@@ -70,6 +71,12 @@ void proc_cache_bind_map2(struct proc_cache *c, int map_fd)
 {
 	if (c)
 		c->map_fd2 = map_fd;
+}
+
+void proc_cache_set_proc_fs(struct proc_cache *c, int ok)
+{
+	if (c)
+		c->proc_fs_ok = ok ? 1 : 0;
 }
 
 static struct eg_proc_ident *slot_of(struct proc_cache *c, __u32 tgid)
@@ -263,52 +270,100 @@ static int bpf_lookup(struct proc_cache *c, __u32 tgid, struct eg_proc_ident *ou
 	return err;
 }
 
+static int maps_bound(const struct proc_cache *c)
+{
+	return c && (c->map_fd >= 0 || c->map_fd2 >= 0);
+}
+
+static int same_task(const struct eg_proc_ident *a, const struct eg_proc_ident *b)
+{
+	if (!a || !b)
+		return 0;
+	if (a->start_ns && b->start_ns && a->start_ns != b->start_ns)
+		return 0;
+	return 1;
+}
+
+static void fill_missing(struct eg_proc_ident *dst, const struct eg_proc_ident *src)
+{
+	if (!dst || !src)
+		return;
+	if (!dst->ppid)
+		dst->ppid = src->ppid;
+	if (!dst->exe[0] && src->exe[0])
+		copy_str(dst->exe, sizeof(dst->exe), src->exe);
+	if (!dst->comm[0] && src->comm[0])
+		copy_str(dst->comm, sizeof(dst->comm), src->comm);
+	if (!dst->start_ns)
+		dst->start_ns = src->start_ns;
+	if (!dst->uid)
+		dst->uid = src->uid;
+}
+
+static void fill_from_proc(struct proc_cache *c, __u32 tgid,
+			   struct eg_proc_ident *id)
+{
+	struct eg_proc_ident live;
+
+	if (!c || !id || !c->proc_fs_ok || id->exited)
+		return;
+	if (id->exe[0] == '/')
+		return;
+	if (proc_cache_read_proc(tgid, &live) != 0)
+		return;
+	if (live.exe[0])
+		copy_str(id->exe, sizeof(id->exe), live.exe);
+	if (!id->ppid)
+		id->ppid = live.ppid;
+	if (!id->comm[0] && live.comm[0])
+		copy_str(id->comm, sizeof(id->comm), live.comm);
+}
+
 const struct eg_proc_ident *proc_cache_resolve(struct proc_cache *c, __u32 tgid)
 {
 	struct eg_proc_ident tmp;
 	const struct eg_proc_ident *hit;
-	int abs_exe;
 
 	if (!c || tgid == 0)
 		return NULL;
 	hit = proc_cache_get(c, tgid);
-	if (hit && hit->exe[0] == '/')
-		return hit;
 
-	if (bpf_lookup(c, tgid, &tmp) == 0) {
-		if (hit) {
-			if (!tmp.ppid)
-				tmp.ppid = hit->ppid;
-			if (!tmp.exe[0] && hit->exe[0])
-				copy_str(tmp.exe, sizeof(tmp.exe), hit->exe);
-			if (!tmp.comm[0] && hit->comm[0])
-				copy_str(tmp.comm, sizeof(tmp.comm), hit->comm);
-			if (!tmp.start_ns)
-				tmp.start_ns = hit->start_ns;
-		}
-		abs_exe = tmp.exe[0] == '/';
-		if (!abs_exe && !tmp.exited) {
-			struct eg_proc_ident live;
-
-			if (proc_cache_read_proc(tgid, &live) == 0) {
-				if (live.exe[0])
-					copy_str(tmp.exe, sizeof(tmp.exe), live.exe);
-				if (!tmp.ppid)
-					tmp.ppid = live.ppid;
-				if (!tmp.comm[0] && live.comm[0])
-					copy_str(tmp.comm, sizeof(tmp.comm),
-						 live.comm);
-			}
-		}
+	if (maps_bound(c) && bpf_lookup(c, tgid, &tmp) == 0) {
+		if (hit && same_task(hit, &tmp) && !tmp.from_exec &&
+		    tmp.exe[0] != '/' && hit->exe[0] == '/')
+			copy_str(tmp.exe, sizeof(tmp.exe), hit->exe);
+		if (hit && same_task(hit, &tmp))
+			fill_missing(&tmp, hit);
+		fill_from_proc(c, tgid, &tmp);
 		return proc_cache_put(c, &tmp);
 	}
+
+	if (!maps_bound(c) && hit && hit->exe[0] == '/')
+		return hit;
 
 	if (hit && hit->exited)
 		return hit;
 
-	if (proc_cache_read_proc(tgid, &tmp) == 0)
+	if (c->proc_fs_ok && hit && !hit->exited && hit->exe[0] != '/' &&
+	    proc_cache_read_proc(tgid, &tmp) == 0) {
+		fill_missing(&tmp, hit);
 		return proc_cache_put(c, &tmp);
-	return hit;
+	}
+
+	if (hit && maps_bound(c) && c->proc_fs_ok && !hit->exited &&
+	    proc_cache_read_proc(tgid, &tmp) == 0) {
+		if (hit->start_ns)
+			tmp.start_ns = hit->start_ns;
+		tmp.from_exec = hit->from_exec;
+		return proc_cache_put(c, &tmp);
+	}
+
+	if (hit)
+		return hit;
+
+	if (c->proc_fs_ok && proc_cache_read_proc(tgid, &tmp) == 0)
+		return proc_cache_put(c, &tmp);
+	return NULL;
 }
 
 unsigned proc_cache_seed_proc(struct proc_cache *c)
@@ -317,7 +372,7 @@ unsigned proc_cache_seed_proc(struct proc_cache *c)
 	struct dirent *de;
 	unsigned n = 0;
 
-	if (!c)
+	if (!c || !c->proc_fs_ok)
 		return 0;
 	d = opendir("/proc");
 	if (!d)

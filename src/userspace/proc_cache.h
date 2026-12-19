@@ -21,6 +21,7 @@ struct proc_cache {
 	struct eg_proc_ident slots[PROC_CACHE_SLOTS];
 	int map_fd; /* entropy BPF proc_ident map, or -1 */
 	int map_fd2; /* LSM BPF proc_ident map, or -1 */
+	int proc_fs_ok; /* 1 if /proc/<tgid> is the kernel tgid */
 	unsigned nlive;
 	unsigned ntomb;
 };
@@ -28,6 +29,7 @@ struct proc_cache {
 void proc_cache_init(struct proc_cache *c);
 void proc_cache_bind_map(struct proc_cache *c, int map_fd);
 void proc_cache_bind_map2(struct proc_cache *c, int map_fd);
+void proc_cache_set_proc_fs(struct proc_cache *c, int ok);
 
 /* Insert or replace. Used by tests and by resolve. */
 struct eg_proc_ident *proc_cache_put(struct proc_cache *c,
@@ -36,7 +38,10 @@ struct eg_proc_ident *proc_cache_put(struct proc_cache *c,
 const struct eg_proc_ident *proc_cache_get(const struct proc_cache *c,
 					   __u32 tgid);
 
-/* Cache, then BPF map, then /proc if the tgid is still alive. */
+/* BPF map first when bound, then cache, then /proc if tgid is still alive
+ * and /proc ids match kernel tgids. Exec is not logged, so a bound map is
+ * re-read on every resolve.
+ */
 const struct eg_proc_ident *proc_cache_resolve(struct proc_cache *c, __u32 tgid);
 
 /* Walk /proc once at daemon start so processes that exec'd earlier have a slot. */
