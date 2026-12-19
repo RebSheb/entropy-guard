@@ -573,7 +573,13 @@ static int note_identity(struct tgid_score *s, __u32 tgid)
 
 	if (!s || tgid == 0)
 		return 0;
-	ticks = freeze_start_ticks(tgid);
+	if (g_proc.proc_fs_ok) {
+		ticks = freeze_start_ticks(tgid);
+	} else {
+		const struct eg_proc_ident *id = proc_cache_resolve(&g_proc, tgid);
+
+		ticks = id ? id->start_ns : 0;
+	}
 	if (!ticks)
 		return 0;
 	if (s->start_ticks && s->start_ticks != ticks) {
