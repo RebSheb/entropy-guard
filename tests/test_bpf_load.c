@@ -128,6 +128,17 @@ int main(void)
 			bpf_object__close(obj);
 			return 1;
 		}
+		if (!bpf_object__find_program_by_name(lsm, "eg_file_permission") ||
+		    !bpf_object__find_program_by_name(lsm, "eg_inode_unlink") ||
+		    !bpf_object__find_program_by_name(lsm, "eg_inode_rename") ||
+		    !bpf_object__find_program_by_name(lsm, "eg_file_open") ||
+		    !bpf_object__find_program_by_name(lsm, "eg_mmap_file") ||
+		    !bpf_object__find_map_by_name(lsm, "read_opens")) {
+			fprintf(stderr, "FAIL: expected LSM programs or maps missing\n");
+			bpf_object__close(lsm);
+			bpf_object__close(obj);
+			return 1;
+		}
 		lsm_map = bpf_object__find_map_by_name(lsm, "proc_ident");
 		lsm_fd = lsm_map ? bpf_map__fd(lsm_map) : -1;
 		memset(&in, 0, sizeof(in));

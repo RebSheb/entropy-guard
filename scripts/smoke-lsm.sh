@@ -36,7 +36,7 @@ if ! kill -0 "${PID}" 2>/dev/null; then
 	cat "${ERR}" >&2
 	exit 1
 fi
-if ! grep -q "LSM: attached file_permission, inode_unlink, inode_rename (observe-only" "${ERR}"; then
+if ! grep -q "LSM: attached file_permission, inode_unlink, inode_rename, file_open, mmap_file (observe-only" "${ERR}"; then
 	echo "LSM did not attach; stderr:" >&2
 	cat "${ERR}" >&2
 	exit 1
@@ -61,6 +61,11 @@ if ! grep -q '"op":"file_permission"' "${JSONL}"; then
 	grep '"kind":"lsm"' "${JSONL}" || true
 	exit 1
 fi
+if ! grep -q '"op":"file_open"' "${JSONL}"; then
+	echo "missing file_open event" >&2
+	grep '"kind":"lsm"' "${JSONL}" || true
+	exit 1
+fi
 if ! grep -q '"op":"inode_rename"' "${JSONL}"; then
 	echo "missing inode_rename event" >&2
 	grep '"kind":"lsm"' "${JSONL}" || true
@@ -77,7 +82,7 @@ if grep -q '"denied":1' "${JSONL}"; then
 fi
 
 echo "observe-only LSM events:"
-grep '"kind":"lsm"' "${JSONL}" | head -n 20
+grep '"kind":"lsm"' "${JSONL}" | head -n 20 || true
 
 # --- scoped deny: tgid from LSM logs (kernel tgid, not getpid() in a pid ns) ---
 WORKDIR="$(mktemp -d /tmp/entropy-guard-lsm-deny.XXXXXX)"
@@ -184,4 +189,4 @@ if ! grep -q '"denied":1' "${JSONL}"; then
 	exit 1
 fi
 
-echo "smoke-lsm: ok (observe-only logs file_permission/unlink/rename; scoped --lsm-deny returns EPERM)"
+echo "smoke-lsm: ok (observe-only logs file_permission/open/unlink/rename; scoped --lsm-deny returns EPERM)"

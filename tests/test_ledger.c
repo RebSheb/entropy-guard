@@ -26,17 +26,32 @@ static void test_ops_and_top(void)
 	CHECK_EQ_U(ledger_note(&l, 10, 300, 1, "/tmp/Invoice-aa.pdf", "",
 			       LEDGER_OP_CANARY, 4, "enc"),
 		   0);
-	CHECK_EQ_U(l.total, 4);
+	CHECK_EQ_U(ledger_note(&l, 10, 100, 1, "doc.pdf", "", LEDGER_OP_OPEN, 5,
+			       "enc"),
+		   0);
+	CHECK_EQ_U(ledger_note(&l, 10, 100, 1, "doc.pdf", "",
+			       LEDGER_OP_READ_OVERWRITE, 6, "enc"),
+		   0);
+	CHECK_EQ_U(ledger_note(&l, 10, 101, 1, "map.bin", "", LEDGER_OP_MMAP, 7,
+			       "enc"),
+		   0);
+	CHECK_EQ_U(l.total, 7);
 	CHECK_EQ_U(l.rewrites, 1);
 	CHECK_EQ_U(l.renames, 1);
 	CHECK_EQ_U(l.unlinks, 1);
 	CHECK_EQ_U(l.canaries, 1);
+	CHECK_EQ_U(l.opens, 1);
+	CHECK_EQ_U(l.read_overwrites, 1);
+	CHECK_EQ_U(l.mmaps, 1);
 	CHECK(strcmp(ledger_op_name(LEDGER_OP_REWRITE), "rewrite") == 0, "op name");
+	CHECK(strcmp(ledger_op_name(LEDGER_OP_READ_OVERWRITE), "read_overwrite") ==
+		      0,
+	      "read_overwrite name");
 
 	n = ledger_top(&l, top, LEDGER_TOP);
 	CHECK(n >= 2, "two tgids");
 	CHECK_EQ_U(top[0].tgid, 10);
-	CHECK_EQ_U(top[0].n, 3);
+	CHECK_EQ_U(top[0].n, 6);
 
 	for (i = 0; i < LEDGER_RECENT + 4; i++)
 		ledger_note(&l, 12, 400 + i, 1, "x", "", LEDGER_OP_REWRITE, 10 + i,
@@ -64,6 +79,13 @@ static void test_from_lsm_and_file(void)
 	memcpy(e.name, "secret.odt", 11);
 	memcpy(e.comm, "rm", 3);
 	CHECK_EQ_U(ledger_from_lsm(&l, &e), 0);
+	e.op = LSM_OP_FILE_OPEN;
+	memcpy(e.name, "notes.odt", 10);
+	CHECK_EQ_U(ledger_from_lsm(&l, &e), 0);
+	e.op = LSM_OP_READ_OVERWRITE;
+	CHECK_EQ_U(ledger_from_lsm(&l, &e), 0);
+	e.op = LSM_OP_MMAP_FILE;
+	CHECK_EQ_U(ledger_from_lsm(&l, &e), 0);
 	ledger_close(&l);
 
 	fp = fopen(path, "r");
@@ -73,6 +95,12 @@ static void test_from_lsm_and_file(void)
 	CHECK(strstr(line, "\"op\":\"unlink\"") != NULL, "unlink op");
 	CHECK(strstr(line, "\"inode\":77") != NULL, "inode");
 	CHECK(strstr(line, "secret.odt") != NULL, "path");
+	CHECK(fgets(line, sizeof(line), fp) != NULL, "open line");
+	CHECK(strstr(line, "\"op\":\"open\"") != NULL, "open op");
+	CHECK(fgets(line, sizeof(line), fp) != NULL, "overwrite line");
+	CHECK(strstr(line, "\"op\":\"read_overwrite\"") != NULL, "overwrite op");
+	CHECK(fgets(line, sizeof(line), fp) != NULL, "mmap line");
+	CHECK(strstr(line, "\"op\":\"mmap\"") != NULL, "mmap op");
 	fclose(fp);
 	unlink(path);
 }
