@@ -56,7 +56,7 @@ Sampling entropy needs the **write buffer**. LSM file hooks (`security_file_perm
 - **Entropy (always):** `fentry/vfs_write` — covers `write()` / `pwrite()`. `fentry/vfs_iter_write` covers `writev` / `pwritev` / `pwritev2` (the first iovec is sampled; the whole iter length counts). A per-CPU owner flag skips `vfs_iter_write` while the same task is inside `vfs_write`, so a kernel that nests them is not counted twice. Log-only, never returns `-EPERM`.
 - **Path scope:** `fentry/security_file_permission` walks dentry ancestors by host dev+inode (`bpf_loop`, depth 24). It does not use `bpf_d_path`.
 - **Deny path (attached, observe-only):** BPF LSM `lsm/file_permission` (kernel `security_file_permission`), `lsm/inode_unlink`, `lsm/inode_rename`. Logs deniable events. Does **not** return `-EPERM` unless `--lsm-deny --lsm-deny-tgid PID` (off by default; blanket deny is refused).
-- **Open and overwrite (observe-only):** BPF LSM `lsm/file_open` records a regular-file open (1s per-tgid cooldown unless `--lsm-every`) and remembers a read of that inode by that tgid. A later `MAY_WRITE` or writable shared `mmap` of the same inode within 60s emits `read_overwrite`. Open itself does not score.
+- **Open and overwrite (observe-only):** BPF LSM `lsm/file_open` records a regular-file open (1s per-tgid cooldown unless `--lsm-every`) and remembers a read of that inode by that tgid and `start_boottime`. A later `MAY_WRITE` or writable shared `mmap` of the same inode within 60s emits `read_overwrite`. Open itself does not score. A reused tgid does not inherit the previous process's read.
 - **mmap (observe-only):** BPF LSM `lsm/mmap_file` logs `PROT_WRITE|MAP_SHARED` maps of regular files. Page-fault hooks are not used. Shannon still needs a write buffer, so mmap stores are identity only.
 
 io_uring writes and splice-to-file still take `security_file_permission`, so rewrite, ledger, and canary attribution already see them. Extra `io_write` / `do_splice` programs would add kernel-version-sensitive cost without a new monitor identity. Shannon of those writes stays a VFS-fentry gap. NFS/SMB-specific paths remain uncovered.
@@ -231,9 +231,9 @@ Each entropy window and each LSM event updates a per-tgid rolling integer. Decay
 | `entropy_max` only | max hot, mean not | 12 (not separately flagged) |
 | `write_rate` | `writes` ≥ `--writes-hot` **8** | **15** with entropy in the same window; **¼** of that when the window is rate-only |
 | `inode_rate` | `unique_inodes` ≥ `--inodes-hot` **4** | **15** with entropy; **¼** when rate-only |
-| `rewrite` | LSM `file_permission` MAY_WRITE/APPEND (existing-file rewrite proxy) | **6** |
-| `read_overwrite` | same tgid read that inode, then wrote or mapped it writable within 60s | **12** |
-| `mmap` | LSM `mmap_file` with `PROT_WRITE` and `MAP_SHARED` | **6** |
+| `rewrite` | LSM `file_permission` MAY_WRITE/APPEND (existing-file rewrite proxy) | `--weight-rewrite` **6** |
+| `read_overwrite` | same tgid read that inode, then wrote or mapped it writable within 60s | `--weight-read-overwrite` **12** |
+| `mmap` | LSM `mmap_file` with `PROT_WRITE` and `MAP_SHARED` | `--weight-mmap` **6** |
 | `rename` | LSM rename, same extension | **4** |
 | `rename_ext` | LSM rename, last `.suffix` changed (names copied on the rename hook only) | **18** |
 | `unlink` | LSM unlink | **8** |
@@ -313,7 +313,7 @@ Prometheus names look like `entropy_guard_windows_total`, `entropy_guard_high_en
 
 entropy-guard records inode and the kernel device id (`major << 20 | minor`, not the glibc `st_dev` encoding). A hit is the same inode and either the same device or the same basename. When the process may use fanotify, a close or modify also records the writer tgid. Otherwise inotify and stat still trip the path, and the tgid may be 0 until an LSM event names it. A path trip with a tgid scores that tgid. Files are created and snapshotted first; watches are armed afterwards, and events from the daemon tgid are ignored, so startup does not trip the decoys. Files are removed on process exit.
 
-A canary overrides a comm-only ignore. An exe or cgroup ignore, and `--allow-container` ignore, still suppress the trip, and `nofreeze` still means no `SIGSTOP`. The write hook records the tgid that wrote a canary inode, so an inotify path trip can name that tgid. LSM `mmap_file` also names a writable shared map of a canary. A mere `file_open` of a decoy does not trip. `splice` can still leave tgid 0 when the path never enters `vfs_write`.
+A canary overrides a comm-only ignore. An exe or cgroup ignore, and `--allow-container` ignore, still suppress the trip, and `nofreeze` still means no `SIGSTOP`. The write hook records the tgid that wrote a canary inode, so an inotify path trip can name that tgid. LSM `mmap_file` also names a writable shared map of a canary. A mere `file_open` of a decoy does not trip and does not record that opener as the writer. `splice` can still leave tgid 0 when the path never enters `vfs_write`.
 
 Put canaries in directories Rob actually cares about (home, documents), not only `/tmp`, so a real encryptor would hit them. They are decoys; do not store secrets in them. Indexers that rewrite files in those dirs can false-trip — start without `--freeze`.
 

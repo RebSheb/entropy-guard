@@ -170,9 +170,10 @@ struct eg_read_key {
 	__u32 tgid;
 	__u32 dev;
 	__u64 ino;
+	__u64 start_ns; /* task start_boottime; tgid reuse must not inherit a read */
 };
 
-/* tgid+inode opened for read. A later write of that inode is overwrite. */
+/* tgid+start+inode opened for read. A later write of that inode is overwrite. */
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 8192);
@@ -372,12 +373,22 @@ static __always_inline int cooled_tgid(void *map, const struct lsm_cfg *cfg,
 	return 0;
 }
 
+static __always_inline __u64 eg_task_start_ns(void)
+{
+	struct task_struct___eg *t = (void *)bpf_get_current_task_btf();
+
+	if (!t || !bpf_core_field_exists(t->start_boottime))
+		return 0;
+	return BPF_CORE_READ(t, start_boottime);
+}
+
 static __always_inline void fill_read_key(struct eg_read_key *k,
 					  struct inode___eg *inode, __u32 tgid)
 {
 	k->tgid = tgid;
 	k->ino = inode ? BPF_CORE_READ(inode, i_ino) : 0;
 	k->dev = inode ? (__u32)BPF_CORE_READ(inode, i_sb, s_dev) : 0;
+	k->start_ns = eg_task_start_ns();
 }
 
 static __always_inline void note_read_open(struct inode___eg *inode, __u32 tgid)

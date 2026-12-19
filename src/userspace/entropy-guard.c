@@ -90,6 +90,8 @@ enum {
 	OPT_WEIGHT_RENAME_EXT,
 	OPT_WEIGHT_UNLINK,
 	OPT_WEIGHT_UNLINK_HOT,
+	OPT_WEIGHT_READ_OVERWRITE,
+	OPT_WEIGHT_MMAP,
 	OPT_CANARY_DIR,
 	OPT_CANARY_COUNT,
 	OPT_FREEZE,
@@ -961,11 +963,15 @@ static void on_lsm_score(void *user, const struct lsm_event *e)
 	if (!e || e->tgid == self_tgid)
 		return;
 
-	c = canary_match_inode(&g_ctx.canaries, e->inode, e->dev, e->tgid,
-			       e->name[0] ? e->name : NULL);
-	/* A mere open of a decoy is not a trip; write, mmap, and overwrite are. */
-	if (c && e->op != LSM_OP_FILE_OPEN)
-		trip_canary(c, e->tgid, e->comm, "lsm");
+	/* A mere open of a decoy is not a trip and must not stamp last_tgid.
+	 * canary_match_inode records the tgid even when the caller skips the trip.
+	 */
+	if (e->op != LSM_OP_FILE_OPEN) {
+		c = canary_match_inode(&g_ctx.canaries, e->inode, e->dev, e->tgid,
+				       e->name[0] ? e->name : NULL);
+		if (c)
+			trip_canary(c, e->tgid, e->comm, "lsm");
+	}
 
 	(void)ledger_from_lsm(&g_ledger, e);
 	{
@@ -1242,6 +1248,8 @@ static void usage(const char *argv0)
 		"      --weight-rename-ext N Extension-changing rename (default 18)\n"
 		"      --weight-unlink N    Unlink (default 8)\n"
 		"      --weight-unlink-hot N Unlink after high-entropy (default 22)\n"
+		"      --weight-read-overwrite N  Read-then-overwrite (default 12)\n"
+		"      --weight-mmap N      Writable shared mmap (default 6)\n"
 		"      --canary-dir PATH    Plant decoy canaries (repeatable; not real files)\n"
 		"      --canary-count N     Canaries per --canary-dir (default 2)\n"
 		"      --freeze             SIGSTOP tgid on action/canary (default: log would-freeze)\n"
@@ -1361,6 +1369,8 @@ int main(int argc, char **argv)
 		{ "weight-rename-ext", required_argument, NULL, OPT_WEIGHT_RENAME_EXT },
 		{ "weight-unlink", required_argument, NULL, OPT_WEIGHT_UNLINK },
 		{ "weight-unlink-hot", required_argument, NULL, OPT_WEIGHT_UNLINK_HOT },
+		{ "weight-read-overwrite", required_argument, NULL, OPT_WEIGHT_READ_OVERWRITE },
+		{ "weight-mmap", required_argument, NULL, OPT_WEIGHT_MMAP },
 		{ "canary-dir", required_argument, NULL, OPT_CANARY_DIR },
 		{ "canary-count", required_argument, NULL, OPT_CANARY_COUNT },
 		{ "freeze", no_argument, NULL, OPT_FREEZE },
@@ -1569,6 +1579,12 @@ int main(int argc, char **argv)
 			break;
 		case OPT_WEIGHT_UNLINK_HOT:
 			g_ctx.score.w_unlink_hot = (__u32)strtoul(optarg, NULL, 10);
+			break;
+		case OPT_WEIGHT_READ_OVERWRITE:
+			g_ctx.score.w_read_overwrite = (__u32)strtoul(optarg, NULL, 10);
+			break;
+		case OPT_WEIGHT_MMAP:
+			g_ctx.score.w_mmap = (__u32)strtoul(optarg, NULL, 10);
 			break;
 		case OPT_CANARY_DIR:
 			if (n_canary_dirs >= MAX_CANARY_DIRS) {

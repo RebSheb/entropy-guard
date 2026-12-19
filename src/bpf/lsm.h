@@ -27,7 +27,8 @@ enum lsm_op {
 };
 
 /* file_open records a read; a later write of the same inode by the same
- * tgid within this TTL is read-then-overwrite. mmap_file uses the same map.
+ * tgid and start_boottime within this TTL is read-then-overwrite.
+ * mmap_file uses the same map. tgid reuse must not inherit the old read.
  */
 #define LSM_READ_OPEN_TTL_NS 60000000000ULL
 #define LSM_FMODE_READ 0x1u
@@ -42,7 +43,7 @@ struct lsm_cfg {
 	__u32 skip_tgid;
 	__u32 deny;	  /* 0 = observe-only (default). 1 = consult deny_tgids. */
 	__u32 deny_tgid;  /* legacy, ignored. Blanket deny is refused. */
-	__u32 log_every;  /* 0 = 1s cooldown on file_permission logs. 1 = every event. */
+	__u32 log_every;  /* 0 = 1s cooldown on file_permission/open/mmap logs. 1 = every event. */
 };
 
 struct lsm_event {
