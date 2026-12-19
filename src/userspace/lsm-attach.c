@@ -30,6 +30,12 @@ static const char *op_name(__u16 op)
 		return "inode_unlink";
 	case LSM_OP_INODE_RENAME:
 		return "inode_rename";
+	case LSM_OP_FILE_OPEN:
+		return "file_open";
+	case LSM_OP_READ_OVERWRITE:
+		return "read_overwrite";
+	case LSM_OP_MMAP_FILE:
+		return "mmap_file";
 	default:
 		return "unknown";
 	}
@@ -340,11 +346,11 @@ int lsm_setup(struct lsm_state *st, const struct lsm_opts *opts)
 			goto fail;
 		}
 		fprintf(stderr,
-			"entropy-guard LSM: attached file_permission, inode_unlink, inode_rename; -EPERM for tgid %u until cleared\n",
+			"entropy-guard LSM: attached file_permission, inode_unlink, inode_rename, file_open, mmap_file; -EPERM for tgid %u until cleared\n",
 			opts->deny_tgid);
 	} else {
 		fprintf(stderr,
-			"entropy-guard LSM: attached file_permission, inode_unlink, inode_rename (observe-only, no -EPERM)\n");
+			"entropy-guard LSM: attached file_permission, inode_unlink, inode_rename, file_open, mmap_file (observe-only, no -EPERM)\n");
 	}
 	return 0;
 

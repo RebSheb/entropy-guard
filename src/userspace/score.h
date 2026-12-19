@@ -30,6 +30,8 @@
 #define SCORE_SIG_CANARY (1u << 9)
 #define SCORE_SIG_ESCALATED (1u << 10)
 #define SCORE_SIG_MAGIC (1u << 11)
+#define SCORE_SIG_READ_OVERWRITE (1u << 12)
+#define SCORE_SIG_MMAP (1u << 13)
 
 enum score_level {
 	SCORE_LEVEL_NONE = 0,
@@ -51,6 +53,8 @@ struct score_cfg {
 	__u32 w_unlink_hot;
 	__u32 w_canary;
 	__u32 w_magic; /* per flip, capped at 3 flips in one window */
+	__u32 w_read_overwrite;
+	__u32 w_mmap;
 	__u16 entropy_max_mbit;
 	__u16 entropy_mean_mbit;
 	__u32 writes_hot;
@@ -108,6 +112,8 @@ static inline struct score_cfg score_cfg_default(void)
 	c.w_unlink_hot = 22;
 	c.w_canary = 1000;
 	c.w_magic = 25;
+	c.w_read_overwrite = 12;
+	c.w_mmap = 6;
 	c.entropy_max_mbit = 7000; /* 7.000 bits/byte */
 	c.entropy_mean_mbit = 5500;
 	c.writes_hot = 8;
@@ -444,7 +450,8 @@ static inline __u32 score_from_lsm(const struct lsm_event *e,
 				*sigs_out = 0;
 			return 0;
 		}
-	} else if (e->op == LSM_OP_FILE_PERMISSION) {
+	} else if (e->op == LSM_OP_FILE_PERMISSION ||
+		   e->op == LSM_OP_READ_OVERWRITE || e->op == LSM_OP_MMAP_FILE) {
 		if (!prior || !prior->entropy_seen) {
 			if (sigs_out)
 				*sigs_out = 0;
@@ -455,6 +462,12 @@ static inline __u32 score_from_lsm(const struct lsm_event *e,
 	if (e->op == LSM_OP_FILE_PERMISSION) {
 		sigs |= SCORE_SIG_REWRITE;
 		pts += cfg->w_rewrite;
+	} else if (e->op == LSM_OP_READ_OVERWRITE) {
+		sigs |= SCORE_SIG_READ_OVERWRITE;
+		pts += cfg->w_read_overwrite;
+	} else if (e->op == LSM_OP_MMAP_FILE) {
+		sigs |= SCORE_SIG_MMAP;
+		pts += cfg->w_mmap;
 	} else if (e->op == LSM_OP_INODE_RENAME) {
 		if (score_ext_changed(e->name, e->name2)) {
 			sigs |= SCORE_SIG_RENAME_EXT;
@@ -509,6 +522,8 @@ static inline void score_sigs_format(__u32 sigs, char *buf, size_t buf_sz)
 		{ SCORE_SIG_CANARY, "canary" },
 		{ SCORE_SIG_ESCALATED, "escalated" },
 		{ SCORE_SIG_MAGIC, "magic" },
+		{ SCORE_SIG_READ_OVERWRITE, "read_overwrite" },
+		{ SCORE_SIG_MMAP, "mmap" },
 	};
 	size_t o = 0;
 	unsigned i;

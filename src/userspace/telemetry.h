@@ -141,6 +141,9 @@ struct telemetry {
 	__u64 ledger_renames;
 	__u64 ledger_unlinks;
 	__u64 ledger_canaries;
+	__u64 ledger_opens;
+	__u64 ledger_read_overwrites;
+	__u64 ledger_mmaps;
 	struct telem_ledger_top ledger_top[TELEM_TOP];
 	struct telem_ledger_ex ledger_ex[TELEM_LEDGER_EX];
 	__u8 ledger_ex_i;
@@ -464,6 +467,12 @@ static inline void telemetry_on_ledger(struct telemetry *t, __u32 tgid,
 		t->ledger_unlinks++;
 	else if (op == 4)
 		t->ledger_canaries++;
+	else if (op == 5)
+		t->ledger_opens++;
+	else if (op == 6)
+		t->ledger_read_overwrites++;
+	else if (op == 7)
+		t->ledger_mmaps++;
 	ex = &t->ledger_ex[t->ledger_ex_i % TELEM_LEDGER_EX];
 	memset(ex, 0, sizeof(*ex));
 	ex->tgid = tgid;
@@ -635,7 +644,7 @@ static inline size_t telemetry_render_status(const struct telemetry *t, char *bu
 		__u64 up = (t->start_s && now >= t->start_s) ? now - t->start_s : 0;
 
 		snprintf(line, sizeof(line),
-			 "windows=%llu high_entropy_windows=%llu canary_trips=%llu freezes_dry_run=%llu freezes_real=%llu freezes_allowlisted=%llu magic_flips=%llu warns=%llu actions=%llu proc_cache=%llu proc_live=%llu ledger=%llu rewrite=%llu rename=%llu unlink=%llu canary_ledger=%llu uptime_s=%llu last_update_s=%llu last_scrape_s=%llu\n",
+			 "windows=%llu high_entropy_windows=%llu canary_trips=%llu freezes_dry_run=%llu freezes_real=%llu freezes_allowlisted=%llu magic_flips=%llu warns=%llu actions=%llu proc_cache=%llu proc_live=%llu ledger=%llu rewrite=%llu rename=%llu unlink=%llu canary_ledger=%llu open=%llu read_overwrite=%llu mmap=%llu uptime_s=%llu last_update_s=%llu last_scrape_s=%llu\n",
 			 (unsigned long long)t->windows,
 			 (unsigned long long)t->high_entropy_windows,
 			 (unsigned long long)t->canary_trips,
@@ -651,6 +660,9 @@ static inline size_t telemetry_render_status(const struct telemetry *t, char *bu
 			 (unsigned long long)t->ledger_renames,
 			 (unsigned long long)t->ledger_unlinks,
 			 (unsigned long long)t->ledger_canaries,
+			 (unsigned long long)t->ledger_opens,
+			 (unsigned long long)t->ledger_read_overwrites,
+			 (unsigned long long)t->ledger_mmaps,
 			 (unsigned long long)up, (unsigned long long)t->last_update_s,
 			 (unsigned long long)t->last_scrape_s);
 		telem_append(buf, sz, &used, line);
@@ -745,6 +757,12 @@ static inline size_t telemetry_render_status(const struct telemetry *t, char *bu
 			opn = "unlink";
 		else if (ex->op == 4)
 			opn = "canary";
+		else if (ex->op == 5)
+			opn = "open";
+		else if (ex->op == 6)
+			opn = "read_overwrite";
+		else if (ex->op == 7)
+			opn = "mmap";
 		snprintf(line, sizeof(line),
 			 "ledger_example tgid=%u op=%s inode=%llu path=%s\n",
 			 ex->tgid, opn, (unsigned long long)ex->inode,
@@ -806,6 +824,12 @@ static inline size_t telemetry_render_metrics(const struct telemetry *t, char *b
 		      ledger_unlinks);
 	TELEM_COUNTER("ledger_canaries_total", "Ledger canary records",
 		      ledger_canaries);
+	TELEM_COUNTER("ledger_opens_total", "Ledger open records", ledger_opens);
+	TELEM_COUNTER("ledger_read_overwrites_total",
+		      "Ledger read-then-overwrite records",
+		      ledger_read_overwrites);
+	TELEM_COUNTER("ledger_mmaps_total", "Ledger writable shared mmap records",
+		      ledger_mmaps);
 #undef TELEM_COUNTER
 
 	snprintf(line, sizeof(line),

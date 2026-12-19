@@ -963,7 +963,8 @@ static void on_lsm_score(void *user, const struct lsm_event *e)
 
 	c = canary_match_inode(&g_ctx.canaries, e->inode, e->dev, e->tgid,
 			       e->name[0] ? e->name : NULL);
-	if (c)
+	/* A mere open of a decoy is not a trip; write, mmap, and overwrite are. */
+	if (c && e->op != LSM_OP_FILE_OPEN)
 		trip_canary(c, e->tgid, e->comm, "lsm");
 
 	(void)ledger_from_lsm(&g_ledger, e);
@@ -976,6 +977,12 @@ static void on_lsm_score(void *user, const struct lsm_event *e)
 			lop = LEDGER_OP_RENAME;
 		else if (e->op == LSM_OP_INODE_UNLINK)
 			lop = LEDGER_OP_UNLINK;
+		else if (e->op == LSM_OP_FILE_OPEN)
+			lop = LEDGER_OP_OPEN;
+		else if (e->op == LSM_OP_READ_OVERWRITE)
+			lop = LEDGER_OP_READ_OVERWRITE;
+		else if (e->op == LSM_OP_MMAP_FILE)
+			lop = LEDGER_OP_MMAP;
 		if (lop) {
 			telem_lock();
 			telemetry_on_ledger(&g_telem, e->tgid, e->inode, e->dev, lop,
@@ -1218,7 +1225,7 @@ static void usage(const char *argv0)
 		"      --escalate-bits X    Every-write Shannon after a sample >= X bits/byte (default 6.0; 0 = never)\n"
 		"      --sample-all         Shannon every vfs_write (same as --profile detect)\n"
 		"      --no-lsm             Do not attach BPF LSM (vfs_write entropy only)\n"
-		"      --lsm-every          Log every file_permission MAY_WRITE (default: 1s/tgid)\n"
+		"      --lsm-every          Log every LSM file_permission/open/mmap (default: 1s/tgid)\n"
 		"      --lsm-deny           Return -EPERM (off by default; requires --lsm-deny-tgid)\n"
 		"      --lsm-deny-tgid PID  Kernel tgid to deny (from logs; blanket deny refused)\n"
 		"      --score-warn N       Rolling-score warn threshold (default 40)\n"
@@ -2139,8 +2146,9 @@ int main(int argc, char **argv)
 			__u32 tgid = hit->last_tgid;
 
 			/* inotify has no writer. The write hook recorded one
-			 * when it sampled the canary inode. mmap and splice
-			 * still leave tgid 0: those paths do not enter vfs_write.
+			 * when it sampled the canary inode. mmap_file LSM can
+			 * also name the writer. splice may still leave tgid 0
+			 * when the path never enters vfs_write or LSM.
 			 */
 			if (tgid == self_tgid)
 				continue;

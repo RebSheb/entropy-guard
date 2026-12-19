@@ -21,7 +21,18 @@ enum lsm_op {
 	LSM_OP_FILE_PERMISSION = 1,
 	LSM_OP_INODE_UNLINK = 2,
 	LSM_OP_INODE_RENAME = 3,
+	LSM_OP_FILE_OPEN = 4,
+	LSM_OP_READ_OVERWRITE = 5,
+	LSM_OP_MMAP_FILE = 6,
 };
+
+/* file_open records a read; a later write of the same inode by the same
+ * tgid within this TTL is read-then-overwrite. mmap_file uses the same map.
+ */
+#define LSM_READ_OPEN_TTL_NS 60000000000ULL
+#define LSM_FMODE_READ 0x1u
+#define LSM_PROT_WRITE 0x2u
+#define LSM_MAP_SHARED 0x01u
 
 /* Userspace config written into the lsm_cfg array (key 0).
  * Scoped deny is the deny_tgids map (tgid -> expiry ktime, 0 = until
@@ -41,7 +52,7 @@ struct lsm_event {
 	__u32 pid;
 	__u32 tgid;
 	__u32 uid;
-	__u32 mask; /* file_permission MAY_* bits; 0 on unlink/rename */
+	__u32 mask; /* file_permission MAY_* bits; f_mode on open; prot on mmap */
 	__u32 dev;
 	__u16 op;     /* enum lsm_op */
 	__u16 denied; /* 1 if the program returned -EPERM */
