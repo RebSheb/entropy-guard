@@ -1,6 +1,6 @@
 # entropy-guard
 
-Rob's personal Linux ransomware **detector prototype**.
+Rob's personal Linux host filesystem **monitor / detector**. Shannon entropy of writes is one signal, alongside rewrite, rename, unlink, magic flips, and canaries.
 
 Never run real ransomware samples against this. Isolated throwaway VM only if Rob asks.
 
@@ -12,16 +12,16 @@ The eBPF object still carries a GPL-compatible `license` section (`Dual BSD/GPL`
 
 ## Goal
 
-Measure how noisy **Shannon entropy of writes** looks on a real machine, then (optionally) freeze a process that looks like ransomware.
+Watch which process touched which file, score ransomware-like bursts (entropy is one input), and keep an observe-only record that a later undo path can use.
 
-**Default is still observe/log-only.** Behaviour scoring and canary trips always log. `SIGSTOP`, cgroup freeze, and scoped LSM `-EPERM` stay off until Rob passes explicit flags.
+**Default is still observe/log-only.** Behaviour scoring and canary trips always log. `SIGSTOP`, cgroup freeze, and scoped LSM `-EPERM` stay off until Rob passes explicit flags. Snapshot undo is still queued.
 
 ## Agreed design
 
 1. **Near-zero overhead via sampling.** Cheap entropy sketch on a small slice; escalate Shannon density only when a process looks hot. Scoring is **userspace**, not in the eBPF write path.
 2. **Combine entropy with behaviour** (this tree): high-entropy windows + write/inode rate, LSM MAY_WRITE rewrites, extension-changing renames, unlinks especially after high entropy, decoy canary files, and a file-type flip taken from the same 256-byte Shannon sample (no extra read).
 3. **On detection (opt-in):** freeze with `SIGSTOP` and optional cgroup v2 freezer; optionally enable the existing **scoped** LSM deny for that tgid. No blanket deny.
-4. **Snapshot-backed undo** on Btrfs/ZFS — later.
+4. **Snapshot-backed undo** on Btrfs/ZFS — later. The file ledger is the observe-only resume point; freeze/deny stay off by default.
 5. **Partial / intermittent encryption** still has to be visible (every Nth 4 KB block, header-only) — sampling policy, later.
 
 This tree samples Shannon (not every write), can escalate one tgid to every-write Shannon after a hot sample, emits **windows**, and folds those windows plus LSM events into a rolling per-tgid **score**. Scores also roll up per **container cgroup** and per **parent/session** so a fork-per-file writer still crosses warn.
@@ -41,6 +41,8 @@ CO-RE eBPF program + userspace reader:
 | Header type from the existing 256-byte sample; per-inode last type | Shannon on every write; a second buffer copy for magic |
 | Path and process allowlists (opt-in; default still sees every regular file) | Freezing an allowlisted process |
 | Localhost `/metrics` and `entropy-guard status` (JSONL/journald stay the log) | A dashboard or anything that writes the disk on the hot path |
+| Process identity cache (exec/fork/exit): binary, parent, start time | A per-exec log firehose; full ancestor chain to pid 1 |
+| File ledger `{tgid, inode, dev, path, op}` on rewrite, rename, unlink, canary | Snapshot undo, pre-images, or write blocking |
 | Ring buffer: one window summary per tgid interval | Per-write telemetry |
 | journald + JSONL/text under `/var/log/entropy-guard/`; stdout in the foreground | pipes, sockets, mmap, io_uring `write_iter` |
 | Regular files only | Blocking unless `--lsm-deny` / `--freeze-deny` names a tgid |
@@ -103,6 +105,14 @@ sudo ./entropy-guard --sample-first-k 0 --sample-inode-cap 0 --sample-every 0  #
 
 Windows also flush when the thread-group leader exits, so short-lived writers are not stuck waiting for the timer.
 
+## Process identity cache
+
+A small exec/fork/exit cache records binary path, parent tgid, and start time. Allowlists (`--allow-exe`), canary attribution, parent rollup, and log lines use that cache first. Resolve re-reads the BPF map so a later exec or tgid reuse replaces the cached binary. `/proc` is a seed at daemon start and a fallback while the process is still alive, and only when the kernel tgid matches `getpid()`. Leader exit keeps a tombstone so a late LSM or canary event can still name the writer. Exec events are **not** logged one-by-one.
+
+## File ledger
+
+On rewrite (LSM `file_permission` MAY_WRITE), rename, unlink, and canary, userspace records `{tgid, inode, dev, path, op}` to `/var/log/entropy-guard/ledger.jsonl` (or `--log-dir`). Path is the basename from the LSM dentry, or the canary’s full path. The ledger is durable enough for a later undo; this tree does **not** snapshot or restore files. Rewrite records follow the same 1s per-tgid LSM cooldown unless `--lsm-every`.
+
 ## Kernel requirements
 
 Required to **load and run** this prototype:
@@ -159,8 +169,10 @@ make test
 | `tests/test_scope` | Watch/ignore prefixes, canary-under-ignore, `/tmp` vs `/tmp2`, deep paths, dev+inode walk (including a 9th ancestor and fail-open), overlay upperdir, process ignore vs nofreeze, workstation/server presets, motd exe prefix, config lines | no |
 | `tests/test_cgroup` | Container cgroup parse (leaf and nested libpod/docker/containerd/crio, k8s pod nesting), freeze refusal, image/name allow rules, uid_map | no |
 | `tests/test_pwritev2` | `pwritev2` of two iovecs; the sampler keeps the first 256 bytes of the first segment | no |
-| `tests/test_telemetry` | Per-tgid window series, warn/action/magic counts, Prometheus text, same-ktime merge | no |
-| `tests/test_bpf_load` | `bpf_object__load` of the embedded CO-RE object (verifier), including `eg_file_permission` and `entropy_vfs_iter_write`. **No fentry attach.** | BTF + privilege; otherwise **SKIP** (exit 0) |
+| `tests/test_telemetry` | Per-tgid window series, warn/action/magic counts, Prometheus text, same-ktime merge, process-cache and ledger gauges | no |
+| `tests/test_proc` | Process cache put/get, exit tombstone, `/proc` seed of self, slot cap | no |
+| `tests/test_ledger` | Ledger ops, top-tgid rank, LSM unlink mapping, JSONL durability | no |
+| `tests/test_bpf_load` | `bpf_object__load` of the embedded CO-RE object (verifier), including `eg_file_permission`, `entropy_vfs_iter_write`, and the exec/fork/exit cache programs. **No fentry attach.** | BTF + privilege; otherwise **SKIP** (exit 0) |
 | `make smoke` / `scripts/smoke.sh` | Attach `fentry/vfs_write`, benign `dd` from `/dev/urandom` and `/dev/zero` | BTF **and** root (or `CAP_BPF`+`CAP_PERFMON`). SKIP if missing |
 | `make smoke-podman` / `scripts/smoke-podman.sh` | Dry-run only. Rootless and, with passwordless sudo, rootful podman: postgres and nginx, own layer, named volume, bind mount, dummy `urandom` overwrite and rename to `.locked`. Requires a `container_id` on the log when podman runs. Skips with exit 0 when `podman` is missing | podman; does not pass `--freeze` |
 | `scripts/smoke-lsm.sh` | Observe-only LSM events, then a scoped `--lsm-deny` tgid | BTF, root, and BPF LSM. Not required for `make test` |
@@ -276,15 +288,15 @@ Workstation preset (not loaded unless you ask): watch `/home`, `/root`, `/etc`, 
 
 ## Telemetry
 
-JSONL and journald stay the source of truth (one object per window, magic flip, score, canary, freeze). The in-memory view is for a human or a scraper on the same machine, and it is not written to disk on the write path:
+JSONL and journald stay the source of truth (one object per window, magic flip, score, canary, freeze). Window, LSM, score, and canary lines carry `exe` and `ppid` when the process cache knows them. Ledger records go to `ledger.jsonl`. The in-memory view is for a human or a scraper on the same machine, and it is not written to disk on the write path:
 
-- counters: windows, canary trips, freezes dry-run vs real vs allowlisted, magic flips, warns, actions, ring-buffer drops, unread ring bytes
+- counters: windows, canary trips, freezes dry-run vs real vs allowlisted, magic flips, warns, actions, ring-buffer drops, unread ring bytes, process-cache size, ledger events by op
 - container identity: `bpf_get_current_cgroup_id` on each window and LSM event. Userspace maps docker, podman (rootful and rootless `user@UID.service/.../libpod-<id>.scope`), and containerd/crio scopes to an id, name, and image (cached). The parser walks **up** from the leaf, so `.../libpod-<id>.scope/container` and a k8s pod slice with a nested container scope still resolve. JSONL carries `cgroup_id`, `container_id`, `container_name`, `container_image`, `uid_ns`, and `in_userns`. `uid` is the init-namespace uid from the kernel; `uid_ns` is that uid through `/proc/<pid>/uid_map`; `in_userns` is 1 when `cred->user_ns` is not the init user namespace. `/status` prints container lines. Prometheus adds `entropy_guard_container_windows_total` for eight containers; a new id replaces the slot with the fewest windows. Existing tgid series are unchanged. A bare 64-hex cgroupfs leaf under `docker/`, `kubepods/`, or `crio` is a container id. `uid_ns` is 0 in the BPF event and filled in userspace.
 - top hot tgids (entropy max, then bytes): comm, latest entropy, warn and action counts, magic-flip count
 - up to 8 recent windows per tgid (`idx` 0 is oldest): entropy max, bytes, writes, magic flips
 - last few magic-flip examples (tgid, inode, from, to)
 
-Prometheus names look like `entropy_guard_windows_total`, `entropy_guard_high_entropy_windows_total` (threshold `--high-entropy-bits`, default **7.0** millibits 7000 — not 7.5; a 256-byte sample of random data typically sits around 7.1–7.5 and only hits 8.000 if every byte value appears once), `entropy_guard_tgid_score` and `entropy_guard_container_score` (gauges 0–100, top eight), `entropy_guard_freezes_denied_total{reason=}`, `entropy_guard_ringbuf_drops_total`, `entropy_guard_ringbuf_lag_bytes` (**gauge**), `entropy_guard_uptime_seconds`, `entropy_guard_last_update_timestamp_seconds`, `entropy_guard_metrics_last_scrape_timestamp_seconds`, and `entropy_guard_tgid_series_entropy_max_mbit{tgid,comm,idx}` with `idx` 0 oldest. Label cardinality for those series is capped at eight. The ring keeps 32 tgids. A second emit of the same window (the escalate re-emit) updates that series point instead of counting it twice, and the score for that window is replaced rather than added. `/metrics` is served on its own thread with short read and write deadlines, so a client that stops reading cannot stall the ring-buffer loop.
+Prometheus names look like `entropy_guard_windows_total`, `entropy_guard_high_entropy_windows_total` (threshold `--high-entropy-bits`, default **7.0** millibits 7000 — not 7.5; a 256-byte sample of random data typically sits around 7.1–7.5 and only hits 8.000 if every byte value appears once), `entropy_guard_tgid_score` and `entropy_guard_container_score` (gauges 0–100, top eight), `entropy_guard_freezes_denied_total{reason=}`, `entropy_guard_ringbuf_drops_total`, `entropy_guard_ringbuf_lag_bytes` (**gauge**), `entropy_guard_uptime_seconds`, `entropy_guard_last_update_timestamp_seconds`, `entropy_guard_metrics_last_scrape_timestamp_seconds`, `entropy_guard_proc_cache_entries`, `entropy_guard_ledger_events_total` (and rewrite/rename/unlink/canary counters), `entropy_guard_ledger_tgid_ops` (top eight tgids), and `entropy_guard_tgid_series_entropy_max_mbit{tgid,comm,idx}` with `idx` 0 oldest. Label cardinality for those series is capped at eight. Paths and inodes are not metric labels. The ring keeps 32 tgids. A second emit of the same window (the escalate re-emit) updates that series point instead of counting it twice, and the score for that window is replaced rather than added. `/metrics` is served on its own thread with short read and write deadlines, so a client that stops reading cannot stall the ring-buffer loop.
 
 ## Canary files (decoys)
 
@@ -325,7 +337,7 @@ The daemon skips its own tgid only. `comm=entropy-guard` is not a skip. A proces
 3. **Thresholds.** Raise `--score-warn` / `--score-action`, or drop `--weight-magic` / other weights, until benign jobs stay below action. A single re-encode should log `kind=magic` and stay under action. Confirm a canary write logs `kind=canary` and a dry-run freeze.
 4. **`--freeze`.** Only after dry-run looks right. Optionally `--cgroup-freeze` and/or `--freeze-deny`. Still never run ransomware samples; benign checks are `dd`, a canary touch, `mv file file.enc` for `rename_ext`, and overwriting a small PDF with high-entropy bytes at offset 0 for a magic flip.
 
-The daemon skips its own `tgid` in both eBPF and userspace, so logging JSONL to a regular file does not recurse. A process that sets its `comm` to `entropy-guard` is not skipped.
+The daemon skips its own kernel `tgid` in both eBPF and userspace, so logging JSONL to a regular file does not recurse. The skip value is the init-namespace tgid from BPF (`getpid()` can differ in a pid namespace). A process that sets its `comm` to `entropy-guard` is not skipped.
 
 Ctrl-C detaches and exits. Nothing is pinned to bpffs.
 
@@ -364,6 +376,7 @@ src/bpf/sample.h          # Shannon sample/escalate policy (probe + tests)
 src/bpf/shannon.h         # histogram + Q16.16 Shannon (probe + tests)
 src/bpf/magic.h           # header classify + flip decision (probe + tests)
 src/bpf/scope.h           # path/process allowlist match (probe + tests)
+src/bpf/proc.h            # exec/fork/exit identity record
 src/bpf/lsm.bpf.c         # BPF LSM observe-only (future -EPERM)
 src/bpf/lsm.h             # LSM event / config
 src/bpf/log2_q16.h        # Q16.16 log2 table
@@ -383,6 +396,8 @@ src/userspace/freeze.h
 src/userspace/cgroup_path.h  # container cgroup parse + freeze refusal
 src/userspace/container.h    # cgroup id → id/name/image cache
 src/userspace/uidns.h        # /proc uid_map
+src/userspace/proc_cache.c   # process identity cache
+src/userspace/ledger.c       # observe-only file ledger
 src/userspace/iov_sample.h   # first-segment vectored-write sample
 src/userspace/tgid_window.h  # per-tgid count/mean/max (tests)
 examples/workstation.conf    # opt-in desktop scope (same as --scope workstation)
@@ -400,6 +415,8 @@ tests/test_cgroup.c
 tests/test_pwritev2.c
 tests/test_telemetry.c
 tests/test_bpf_load.c
+tests/test_proc.c
+tests/test_ledger.c
 scripts/embed.py
 scripts/smoke.sh          # attach smoke; needs BTF + root
 scripts/smoke-podman.sh   # dry-run podman smoke; skips if podman is missing

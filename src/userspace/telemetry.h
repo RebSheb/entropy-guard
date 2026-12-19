@@ -91,6 +91,24 @@ struct telem_ctr {
 	__u8 in_use;
 };
 
+#define TELEM_LEDGER_EX 8
+
+struct telem_ledger_ex {
+	__u64 inode;
+	__u32 tgid;
+	__u32 dev;
+	__u8 op;
+	__u8 _pad[3];
+	char path[48];
+};
+
+struct telem_ledger_top {
+	__u32 tgid;
+	__u32 n;
+	char comm[ENTROPY_COMM_LEN];
+	__u8 in_use;
+};
+
 struct telemetry {
 	struct telem_proc procs[TELEM_TGIDS];
 	struct telem_ctr ctrs[TELEM_CTRS];
@@ -116,6 +134,17 @@ struct telemetry {
 	struct telem_score tgid_scores[TELEM_TOP];
 	struct telem_ctr_score ctr_scores[TELEM_TOP];
 	struct telem_why freeze_denied[TELEM_FREEZE_WHY];
+	__u64 proc_cache_entries;
+	__u64 proc_cache_live;
+	__u64 ledger_events;
+	__u64 ledger_rewrites;
+	__u64 ledger_renames;
+	__u64 ledger_unlinks;
+	__u64 ledger_canaries;
+	struct telem_ledger_top ledger_top[TELEM_TOP];
+	struct telem_ledger_ex ledger_ex[TELEM_LEDGER_EX];
+	__u8 ledger_ex_i;
+	__u8 _pad_led[7];
 };
 
 static inline __u64 telem_now_s(void)
@@ -407,6 +436,66 @@ static inline void telemetry_set_tgid_score(struct telemetry *t, unsigned i,
 	telem_copy_comm(t->tgid_scores[i].comm, comm);
 }
 
+static inline void telemetry_set_proc_cache(struct telemetry *t, __u64 entries,
+					    __u64 live)
+{
+	if (!t)
+		return;
+	t->proc_cache_entries = entries;
+	t->proc_cache_live = live;
+	telemetry_touch(t);
+}
+
+static inline void telemetry_on_ledger(struct telemetry *t, __u32 tgid,
+				       __u64 inode, __u32 dev, __u8 op,
+				       const char *path)
+{
+	struct telem_ledger_ex *ex;
+	unsigned i;
+
+	if (!t)
+		return;
+	t->ledger_events++;
+	if (op == 1)
+		t->ledger_rewrites++;
+	else if (op == 2)
+		t->ledger_renames++;
+	else if (op == 3)
+		t->ledger_unlinks++;
+	else if (op == 4)
+		t->ledger_canaries++;
+	ex = &t->ledger_ex[t->ledger_ex_i % TELEM_LEDGER_EX];
+	memset(ex, 0, sizeof(*ex));
+	ex->tgid = tgid;
+	ex->inode = inode;
+	ex->dev = dev;
+	ex->op = op;
+	if (path) {
+		for (i = 0; i + 1 < sizeof(ex->path) && path[i]; i++)
+			ex->path[i] = path[i];
+	}
+	t->ledger_ex_i = (__u8)((t->ledger_ex_i + 1) % TELEM_LEDGER_EX);
+	telemetry_touch(t);
+}
+
+static inline void telemetry_clear_ledger_top(struct telemetry *t)
+{
+	if (t)
+		memset(t->ledger_top, 0, sizeof(t->ledger_top));
+}
+
+static inline void telemetry_set_ledger_top(struct telemetry *t, unsigned i,
+					    __u32 tgid, __u32 n, const char *comm)
+{
+	if (!t || i >= TELEM_TOP || !tgid)
+		return;
+	memset(&t->ledger_top[i], 0, sizeof(t->ledger_top[i]));
+	t->ledger_top[i].in_use = 1;
+	t->ledger_top[i].tgid = tgid;
+	t->ledger_top[i].n = n;
+	telem_copy_comm(t->ledger_top[i].comm, comm);
+}
+
 static inline void telemetry_set_ctr_score(struct telemetry *t, unsigned i,
 					   __u32 score, const char *id,
 					   const char *name, const char *image)
@@ -533,7 +622,7 @@ static inline size_t telemetry_render_status(const struct telemetry *t, char *bu
 	unsigned order[TELEM_TGIDS];
 	unsigned n = 0, i, shown;
 	size_t used = 0;
-	char line[512];
+	char line[768];
 	char comm[ENTROPY_COMM_LEN * 2];
 
 	if (!buf || sz == 0)
@@ -546,7 +635,7 @@ static inline size_t telemetry_render_status(const struct telemetry *t, char *bu
 		__u64 up = (t->start_s && now >= t->start_s) ? now - t->start_s : 0;
 
 		snprintf(line, sizeof(line),
-			 "windows=%llu high_entropy_windows=%llu canary_trips=%llu freezes_dry_run=%llu freezes_real=%llu freezes_allowlisted=%llu magic_flips=%llu warns=%llu actions=%llu uptime_s=%llu last_update_s=%llu last_scrape_s=%llu\n",
+			 "windows=%llu high_entropy_windows=%llu canary_trips=%llu freezes_dry_run=%llu freezes_real=%llu freezes_allowlisted=%llu magic_flips=%llu warns=%llu actions=%llu proc_cache=%llu proc_live=%llu ledger=%llu rewrite=%llu rename=%llu unlink=%llu canary_ledger=%llu uptime_s=%llu last_update_s=%llu last_scrape_s=%llu\n",
 			 (unsigned long long)t->windows,
 			 (unsigned long long)t->high_entropy_windows,
 			 (unsigned long long)t->canary_trips,
@@ -555,6 +644,13 @@ static inline size_t telemetry_render_status(const struct telemetry *t, char *bu
 			 (unsigned long long)t->freezes_allowlisted,
 			 (unsigned long long)t->magic_flips,
 			 (unsigned long long)t->warns, (unsigned long long)t->actions,
+			 (unsigned long long)t->proc_cache_entries,
+			 (unsigned long long)t->proc_cache_live,
+			 (unsigned long long)t->ledger_events,
+			 (unsigned long long)t->ledger_rewrites,
+			 (unsigned long long)t->ledger_renames,
+			 (unsigned long long)t->ledger_unlinks,
+			 (unsigned long long)t->ledger_canaries,
 			 (unsigned long long)up, (unsigned long long)t->last_update_s,
 			 (unsigned long long)t->last_scrape_s);
 		telem_append(buf, sz, &used, line);
@@ -623,6 +719,39 @@ static inline size_t telemetry_render_status(const struct telemetry *t, char *bu
 		if (telem_append(buf, sz, &used, line) != 0)
 			break;
 	}
+	for (i = 0; i < TELEM_TOP; i++) {
+		const struct telem_ledger_top *lt = &t->ledger_top[i];
+
+		if (!lt->in_use)
+			continue;
+		telem_escape_label(lt->comm, comm, sizeof(comm));
+		snprintf(line, sizeof(line),
+			 "ledger_top tgid=%u comm=%s ops=%u\n", lt->tgid,
+			 comm[0] ? comm : "-", lt->n);
+		if (telem_append(buf, sz, &used, line) != 0)
+			break;
+	}
+	for (i = 0; i < TELEM_LEDGER_EX; i++) {
+		const struct telem_ledger_ex *ex = &t->ledger_ex[i];
+		const char *opn = "unknown";
+
+		if (!ex->inode && !ex->tgid)
+			continue;
+		if (ex->op == 1)
+			opn = "rewrite";
+		else if (ex->op == 2)
+			opn = "rename";
+		else if (ex->op == 3)
+			opn = "unlink";
+		else if (ex->op == 4)
+			opn = "canary";
+		snprintf(line, sizeof(line),
+			 "ledger_example tgid=%u op=%s inode=%llu path=%s\n",
+			 ex->tgid, opn, (unsigned long long)ex->inode,
+			 ex->path[0] ? ex->path : "-");
+		if (telem_append(buf, sz, &used, line) != 0)
+			break;
+	}
 	return used;
 }
 
@@ -668,7 +797,28 @@ static inline size_t telemetry_render_metrics(const struct telemetry *t, char *b
 	TELEM_COUNTER("high_entropy_windows_total",
 		      "Windows whose entropy_max met the high-entropy threshold",
 		      high_entropy_windows);
+	TELEM_COUNTER("ledger_events_total", "File ledger records", ledger_events);
+	TELEM_COUNTER("ledger_rewrites_total", "Ledger rewrite records",
+		      ledger_rewrites);
+	TELEM_COUNTER("ledger_renames_total", "Ledger rename records",
+		      ledger_renames);
+	TELEM_COUNTER("ledger_unlinks_total", "Ledger unlink records",
+		      ledger_unlinks);
+	TELEM_COUNTER("ledger_canaries_total", "Ledger canary records",
+		      ledger_canaries);
 #undef TELEM_COUNTER
+
+	snprintf(line, sizeof(line),
+		 "# HELP entropy_guard_proc_cache_entries Process identity cache slots in use\n"
+		 "# TYPE entropy_guard_proc_cache_entries gauge\n"
+		 "entropy_guard_proc_cache_entries %llu\n"
+		 "# HELP entropy_guard_proc_cache_live Process identity cache slots still running\n"
+		 "# TYPE entropy_guard_proc_cache_live gauge\n"
+		 "entropy_guard_proc_cache_live %llu\n",
+		 (unsigned long long)t->proc_cache_entries,
+		 (unsigned long long)t->proc_cache_live);
+	if (telem_append(buf, sz, &used, line) != 0)
+		return used;
 
 	snprintf(line, sizeof(line),
 		 "# HELP entropy_guard_ringbuf_lag_bytes Unread bytes in the entropy ring buffer\n"
@@ -808,6 +958,23 @@ static inline size_t telemetry_render_metrics(const struct telemetry *t, char *b
 		snprintf(line, sizeof(line),
 			 "entropy_guard_freezes_denied_total{reason=\"%s\"} %llu\n",
 			 why[0] ? why : "refused", (unsigned long long)w->n);
+		if (telem_append(buf, sz, &used, line) != 0)
+			return used;
+	}
+	snprintf(line, sizeof(line),
+		 "# HELP entropy_guard_ledger_tgid_ops File-ledger operations for the top tgids\n"
+		 "# TYPE entropy_guard_ledger_tgid_ops gauge\n");
+	if (telem_append(buf, sz, &used, line) != 0)
+		return used;
+	for (i = 0; i < TELEM_TOP; i++) {
+		const struct telem_ledger_top *lt = &t->ledger_top[i];
+
+		if (!lt->in_use)
+			continue;
+		telem_escape_label(lt->comm, comm, sizeof(comm));
+		snprintf(line, sizeof(line),
+			 "entropy_guard_ledger_tgid_ops{tgid=\"%u\",comm=\"%s\"} %u\n",
+			 lt->tgid, comm[0] ? comm : "-", lt->n);
 		if (telem_append(buf, sz, &used, line) != 0)
 			return used;
 	}

@@ -39,9 +39,11 @@
 #include "metrics.h"
 #include "container.h"
 #include "uidns.h"
+#include "proc_cache.h"
+#include "ledger.h"
 
 #define DEFAULT_LOG_DIR "/var/log/entropy-guard"
-#define MAX_BPF_LINKS 8
+#define MAX_BPF_LINKS 12
 
 extern const unsigned char entropy_bpf_o[];
 extern const unsigned int entropy_bpf_o_len;
@@ -126,6 +128,8 @@ struct eg_ctx {
 static struct eg_ctx g_ctx;
 static struct scope_set g_scope;
 static struct telemetry g_telem;
+static struct proc_cache g_proc;
+static struct ledger g_ledger;
 static const char *metrics_addr = METRICS_DEFAULT_ADDR;
 static int metrics_on = 1;
 static pthread_mutex_t telem_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -150,6 +154,8 @@ static void telem_unlock(void)
 {
 	pthread_mutex_unlock(&telem_mu);
 }
+
+static void telem_fill_ledger_proc(void);
 
 static void telem_fill_scores(void)
 {
@@ -203,6 +209,53 @@ static void telem_fill_scores(void)
 		telemetry_set_ctr_score(&g_telem, i, s->score,
 					s->label[0] ? s->label : "-", NULL, NULL);
 	}
+	telem_fill_ledger_proc();
+}
+
+static void telem_fill_ledger_proc(void)
+{
+	struct ledger_tgid top[LEDGER_TOP];
+	unsigned nt = ledger_top(&g_ledger, top, LEDGER_TOP);
+	unsigned i;
+
+	telemetry_clear_ledger_top(&g_telem);
+	for (i = 0; i < nt; i++)
+		telemetry_set_ledger_top(&g_telem, i, top[i].tgid, top[i].n,
+					 top[i].comm);
+	telemetry_set_proc_cache(&g_telem, proc_cache_count(&g_proc),
+				 g_proc.nlive);
+}
+
+static void ident_lookup(void *user, __u32 tgid, char *exe, size_t exe_sz,
+			 __u32 *ppid)
+{
+	const struct eg_proc_ident *id;
+
+	(void)user;
+	if (exe && exe_sz)
+		exe[0] = '\0';
+	if (ppid)
+		*ppid = 0;
+	id = proc_cache_resolve(&g_proc, tgid);
+	if (!id)
+		return;
+	if (exe && exe_sz && id->exe[0])
+		snprintf(exe, exe_sz, "%s", id->exe);
+	if (ppid)
+		*ppid = id->ppid;
+}
+
+static void fill_parent_from_cache(struct tgid_score *s, __u32 tgid)
+{
+	const struct eg_proc_ident *id;
+
+	if (!s || tgid == 0)
+		return;
+	id = proc_cache_resolve(&g_proc, tgid);
+	if (id && id->ppid)
+		s->ppid = id->ppid;
+	if (!s->ppid && !s->pgrp && g_proc.proc_fs_ok)
+		(void)freeze_ppid_pgrp(tgid, &s->ppid, &s->pgrp);
 }
 
 static void telem_snap(struct telemetry *dst, void *user)
@@ -236,15 +289,22 @@ static int scope_kind_for(__u32 tgid, const char *comm, int *comm_only,
 		return EG_PROC_TRACK;
 	}
 	if (g_scope.cfg.check_exe && tgid) {
-		snprintf(proc, sizeof(proc), "/proc/%u/exe", tgid);
-		n = readlink(proc, exe_path, sizeof(exe_path) - 1);
-		if (n > 0) {
-			exe_path[n] = '\0';
-			if (eg_walk_from_path(exe_path, &exe) == 0)
-				have_exe = 1;
+		const struct eg_proc_ident *id = proc_cache_resolve(&g_proc, tgid);
+
+		if (id && id->exe[0] == '/' &&
+		    eg_walk_from_path(id->exe, &exe) == 0) {
+			have_exe = 1;
+		} else if (g_proc.proc_fs_ok) {
+			snprintf(proc, sizeof(proc), "/proc/%u/exe", tgid);
+			n = readlink(proc, exe_path, sizeof(exe_path) - 1);
+			if (n > 0) {
+				exe_path[n] = '\0';
+				if (eg_walk_from_path(exe_path, &exe) == 0)
+					have_exe = 1;
+			}
 		}
 	}
-	if (g_scope.cfg.check_cgroup && tgid) {
+	if (g_scope.cfg.check_cgroup && tgid && g_proc.proc_fs_ok) {
 		FILE *fp;
 		char line[512];
 
@@ -297,6 +357,22 @@ static int scope_kind_event(__u32 tgid, const char *comm, int nofreeze)
 }
 
 static void json_escape(const char *in, char *out, size_t out_sz);
+
+static __u32 kernel_tgid_of_self(struct bpf_object *obj)
+{
+	struct bpf_program *prog;
+	LIBBPF_OPTS(bpf_test_run_opts, opts);
+	int err;
+
+	prog = obj ? bpf_object__find_program_by_name(obj, "entropy_kernel_tgid")
+		   : NULL;
+	if (!prog)
+		return (__u32)getpid();
+	err = bpf_prog_test_run_opts(bpf_program__fd(prog), &opts);
+	if (err || opts.retval <= 0)
+		return (__u32)getpid();
+	return (__u32)opts.retval;
+}
 
 static void on_signal(int sig)
 {
@@ -374,20 +450,30 @@ static void emit_score(const struct tgid_score *s, const char *level,
 {
 	char comm[ENTROPY_COMM_LEN * 2];
 	char sigbuf[160];
-	char text[768];
-	char json[896];
+	char text[1024];
+	char json[1280];
 	int prio = (strcmp(level, "action") == 0) ? 3 : 4;
 
 	json_escape(s->comm, comm, sizeof(comm));
 	score_sigs_format(sigs, sigbuf, sizeof(sigbuf));
-	snprintf(text, sizeof(text),
-		 "score level=%s tgid=%u uid=%u comm=%s score=%u peak=%u delta=%u signals=%s",
-		 level, s->tgid, s->uid, comm[0] ? comm : s->comm, s->score,
-		 s->peak, s->last_delta, sigbuf[0] ? sigbuf : "-");
-	snprintf(json, sizeof(json),
-		 "{\"kind\":\"score\",\"level\":\"%s\",\"tgid\":%u,\"uid\":%u,\"comm\":\"%s\",\"score\":%u,\"peak\":%u,\"delta\":%u,\"signals\":\"%s\"}",
-		 level, s->tgid, s->uid, comm, s->score, s->peak, s->last_delta,
-		 sigbuf);
+	{
+		char exe[EG_PROC_EXE_LEN * 2];
+		char exe_raw[EG_PROC_EXE_LEN];
+		__u32 ppid = 0;
+
+		exe_raw[0] = '\0';
+		ident_lookup(NULL, s->tgid, exe_raw, sizeof(exe_raw), &ppid);
+		json_escape(exe_raw, exe, sizeof(exe));
+		snprintf(text, sizeof(text),
+			 "score level=%s tgid=%u ppid=%u uid=%u comm=%s exe=%s score=%u peak=%u delta=%u signals=%s",
+			 level, s->tgid, ppid, s->uid, comm[0] ? comm : s->comm,
+			 exe_raw[0] ? exe_raw : "-", s->score, s->peak,
+			 s->last_delta, sigbuf[0] ? sigbuf : "-");
+		snprintf(json, sizeof(json),
+			 "{\"kind\":\"score\",\"level\":\"%s\",\"tgid\":%u,\"ppid\":%u,\"uid\":%u,\"comm\":\"%s\",\"exe\":\"%s\",\"score\":%u,\"peak\":%u,\"delta\":%u,\"signals\":\"%s\"}",
+			 level, s->tgid, ppid, s->uid, comm, exe, s->score,
+			 s->peak, s->last_delta, sigbuf);
+	}
 	emit_record(text, json, prio);
 }
 
@@ -396,17 +482,29 @@ static void emit_canary(const struct canary *c, __u32 tgid, const char *comm,
 {
 	char cj[ENTROPY_COMM_LEN * 2];
 	char path[CANARY_PATH_LEN * 2];
-	char text[896];
-	char json[1024];
+	char text[1280];
+	char json[1536];
 
-	json_escape(comm ? comm : "", cj, sizeof(cj));
-	json_escape(c->path, path, sizeof(path));
-	snprintf(text, sizeof(text),
-		 "canary trip via=%s tgid=%u comm=%s path=%s inode=%llu", via,
-		 tgid, cj[0] ? cj : "-", path, (unsigned long long)c->ino);
-	snprintf(json, sizeof(json),
-		 "{\"kind\":\"canary\",\"via\":\"%s\",\"tgid\":%u,\"comm\":\"%s\",\"path\":\"%s\",\"inode\":%llu}",
-		 via, tgid, cj, path, (unsigned long long)c->ino);
+	{
+		char exe[EG_PROC_EXE_LEN * 2];
+		char exe_raw[EG_PROC_EXE_LEN];
+		__u32 ppid = 0;
+
+		exe_raw[0] = '\0';
+		ident_lookup(NULL, tgid, exe_raw, sizeof(exe_raw), &ppid);
+		json_escape(comm ? comm : "", cj, sizeof(cj));
+		json_escape(c->path, path, sizeof(path));
+		json_escape(exe_raw, exe, sizeof(exe));
+		snprintf(text, sizeof(text),
+			 "canary trip via=%s tgid=%u ppid=%u comm=%s exe=%s path=%s inode=%llu",
+			 via, tgid, ppid, cj[0] ? cj : "-",
+			 exe_raw[0] ? exe_raw : "-", path,
+			 (unsigned long long)c->ino);
+		snprintf(json, sizeof(json),
+			 "{\"kind\":\"canary\",\"via\":\"%s\",\"tgid\":%u,\"ppid\":%u,\"comm\":\"%s\",\"exe\":\"%s\",\"path\":\"%s\",\"inode\":%llu}",
+			 via, tgid, ppid, cj, exe, path,
+			 (unsigned long long)c->ino);
+	}
 	emit_record(text, json, 3);
 }
 
@@ -754,8 +852,7 @@ static void on_window_score(const struct entropy_event *e)
 	}
 	if (kind == EG_PROC_NOFREEZE)
 		s->nofreeze = 1;
-	if (!s->ppid && !s->pgrp)
-		(void)freeze_ppid_pgrp(e->tgid, &s->ppid, &s->pgrp);
+	fill_parent_from_cache(s, e->tgid);
 	{
 		struct eg_container *c = observe_container(s, e->tgid, e->cgroup_id);
 
@@ -790,7 +887,20 @@ static void trip_canary(struct canary *c, __u32 tgid, const char *comm,
 	if (c->acted)
 		return;
 	c->acted = 1;
-	emit_canary(c, id, comm, via);
+	{
+		const struct eg_proc_ident *pid = id ? proc_cache_resolve(&g_proc, id) : NULL;
+		const char *ccomm = comm;
+
+		if ((!ccomm || !ccomm[0]) && pid && pid->comm[0])
+			ccomm = pid->comm;
+		emit_canary(c, id, ccomm, via);
+		ledger_note(&g_ledger, id, c->ino, c->dev, c->path, "",
+			    LEDGER_OP_CANARY, mono_ns(), ccomm);
+		telem_lock();
+		telemetry_on_ledger(&g_telem, id, c->ino, c->dev, LEDGER_OP_CANARY,
+				    c->path);
+		telem_unlock();
+	}
 	telem_lock();
 	telemetry_on_canary(&g_telem);
 	telem_unlock();
@@ -817,6 +927,7 @@ static void trip_canary(struct canary *c, __u32 tgid, const char *comm,
 		}
 		score_add(s, &g_ctx.score, g_ctx.score.w_canary, SCORE_SIG_CANARY,
 			  mono_ns(), s->uid, comm);
+		fill_parent_from_cache(s, id);
 		if (kind == EG_PROC_NOFREEZE || nofreeze)
 			s->nofreeze = 1;
 		s->actioned = 1;
@@ -847,6 +958,24 @@ static void on_lsm_score(void *user, const struct lsm_event *e)
 	if (c)
 		trip_canary(c, e->tgid, e->comm, "lsm");
 
+	(void)ledger_from_lsm(&g_ledger, e);
+	{
+		__u8 lop = 0;
+
+		if (e->op == LSM_OP_FILE_PERMISSION)
+			lop = LEDGER_OP_REWRITE;
+		else if (e->op == LSM_OP_INODE_RENAME)
+			lop = LEDGER_OP_RENAME;
+		else if (e->op == LSM_OP_INODE_UNLINK)
+			lop = LEDGER_OP_UNLINK;
+		if (lop) {
+			telem_lock();
+			telemetry_on_ledger(&g_telem, e->tgid, e->inode, e->dev, lop,
+					    e->name[0] ? e->name : "");
+			telem_unlock();
+		}
+	}
+
 	if (scope_kind_for(e->tgid, e->comm, NULL, NULL) == EG_PROC_IGNORE)
 		return;
 
@@ -871,8 +1000,7 @@ static void on_lsm_score(void *user, const struct lsm_event *e)
 		return;
 	score_add(s, &g_ctx.score, pts, sigs, e->ktime_ns, e->uid, e->comm);
 	after_score(s);
-	if (!s->ppid && !s->pgrp)
-		(void)freeze_ppid_pgrp(e->tgid, &s->ppid, &s->pgrp);
+	fill_parent_from_cache(s, e->tgid);
 	fold_agg(s, pts, sigs, e->ktime_ns, observe_container(s, e->tgid, e->cgroup_id));
 }
 
@@ -914,8 +1042,8 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 {
 	const struct entropy_event *e = data;
 	char comm[ENTROPY_COMM_LEN * 2];
-	char text[1792];
-	char json[2304];
+	char text[2048];
+	char json[2560];
 	char cid[160], cname[160], cimage[288];
 	const char *comm_out;
 	struct eg_container *ctr;
@@ -932,6 +1060,7 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 		if (g_ctx.lsm)
 			(void)lsm_deny_del(g_ctx.lsm, e->tgid);
 		freeze_forget(e->tgid);
+		proc_cache_note_exit(&g_proc, e->tgid);
 		return 0;
 	}
 
@@ -951,6 +1080,7 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 
 	json_escape(e->comm, comm, sizeof(comm));
 	comm_out = comm[0] ? comm : e->comm;
+	(void)proc_cache_resolve(&g_proc, e->tgid);
 	ctr = eg_container_resolve(&g_ctr, e->cgroup_id, e->tgid);
 	uid_ns = e->uid;
 	in_ns = e->in_userns;
@@ -967,34 +1097,46 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 	json_escape(ctr && ctr->name[0] ? ctr->name : "", cname, sizeof(cname));
 	json_escape(ctr && ctr->image[0] ? ctr->image : "", cimage, sizeof(cimage));
 
-	snprintf(text, sizeof(text),
-		 "ktime_ns=%llu window_ns=%llu pid=%u tgid=%u uid=%u uid_ns=%u in_userns=%d comm=%s bytes=%llu writes=%u samples=%u unique_inodes=%u unique_capped=%u escalated=%u entropy_max=%u.%03u entropy_mean=%u.%03u magic_flips=%u magic_from=%s magic_to=%s magic_ino=%llu nofreeze=%u cgroup=%llu container=%s name=%s image=%s",
-		 (unsigned long long)e->ktime_ns,
-		 (unsigned long long)e->window_ns, e->pid, e->tgid, e->uid,
-		 uid_ns, in_ns, comm_out, (unsigned long long)e->bytes, e->writes,
-		 e->samples, e->unique_inodes, e->unique_capped, e->escalated,
-		 e->entropy_max_mbit / 1000, e->entropy_max_mbit % 1000,
-		 e->entropy_mean_mbit / 1000, e->entropy_mean_mbit % 1000,
-		 e->magic_flips, eg_magic_name(e->magic_from),
-		 eg_magic_name(e->magic_to), (unsigned long long)e->magic_ino,
-		 e->nofreeze, (unsigned long long)e->cgroup_id,
-		 cid[0] ? cid : "-", cname[0] ? cname : "-",
-		 cimage[0] ? cimage : "-");
+	{
+		char exe_raw[EG_PROC_EXE_LEN];
+		char exe_j[EG_PROC_EXE_LEN * 2];
+		__u32 ppid = 0;
 
-	snprintf(json, sizeof(json),
-		 "{\"kind\":\"window\",\"ktime_ns\":%llu,\"window_ns\":%llu,\"pid\":%u,\"tgid\":%u,\"uid\":%u,\"uid_ns\":%u,\"in_userns\":%s,\"comm\":\"%s\",\"bytes\":%llu,\"writes\":%u,\"samples\":%u,\"unique_inodes\":%u,\"unique_capped\":%s,\"escalated\":%s,\"entropy_max\":%u.%03u,\"entropy_mean\":%u.%03u,\"magic_flips\":%u,\"magic_from\":\"%s\",\"magic_to\":\"%s\",\"magic_ino\":%llu,\"nofreeze\":%s,\"cgroup_id\":%llu,\"container_id\":\"%s\",\"container_name\":\"%s\",\"container_image\":\"%s\"}",
-		 (unsigned long long)e->ktime_ns,
-		 (unsigned long long)e->window_ns, e->pid, e->tgid, e->uid,
-		 uid_ns, in_ns ? "true" : "false", comm,
-		 (unsigned long long)e->bytes, e->writes, e->samples,
-		 e->unique_inodes, e->unique_capped ? "true" : "false",
-		 e->escalated ? "true" : "false",
-		 e->entropy_max_mbit / 1000, e->entropy_max_mbit % 1000,
-		 e->entropy_mean_mbit / 1000, e->entropy_mean_mbit % 1000,
-		 e->magic_flips, eg_magic_name(e->magic_from),
-		 eg_magic_name(e->magic_to), (unsigned long long)e->magic_ino,
-		 e->nofreeze ? "true" : "false",
-		 (unsigned long long)e->cgroup_id, cid, cname, cimage);
+		exe_raw[0] = '\0';
+		ident_lookup(NULL, e->tgid, exe_raw, sizeof(exe_raw), &ppid);
+		json_escape(exe_raw, exe_j, sizeof(exe_j));
+		snprintf(text, sizeof(text),
+			 "ktime_ns=%llu window_ns=%llu pid=%u tgid=%u ppid=%u uid=%u uid_ns=%u in_userns=%d comm=%s exe=%s bytes=%llu writes=%u samples=%u unique_inodes=%u unique_capped=%u escalated=%u entropy_max=%u.%03u entropy_mean=%u.%03u magic_flips=%u magic_from=%s magic_to=%s magic_ino=%llu nofreeze=%u cgroup=%llu container=%s name=%s image=%s",
+			 (unsigned long long)e->ktime_ns,
+			 (unsigned long long)e->window_ns, e->pid, e->tgid, ppid,
+			 e->uid, uid_ns, in_ns, comm_out,
+			 exe_raw[0] ? exe_raw : "-",
+			 (unsigned long long)e->bytes, e->writes, e->samples,
+			 e->unique_inodes, e->unique_capped, e->escalated,
+			 e->entropy_max_mbit / 1000, e->entropy_max_mbit % 1000,
+			 e->entropy_mean_mbit / 1000, e->entropy_mean_mbit % 1000,
+			 e->magic_flips, eg_magic_name(e->magic_from),
+			 eg_magic_name(e->magic_to),
+			 (unsigned long long)e->magic_ino, e->nofreeze,
+			 (unsigned long long)e->cgroup_id, cid[0] ? cid : "-",
+			 cname[0] ? cname : "-", cimage[0] ? cimage : "-");
+
+		snprintf(json, sizeof(json),
+			 "{\"kind\":\"window\",\"ktime_ns\":%llu,\"window_ns\":%llu,\"pid\":%u,\"tgid\":%u,\"ppid\":%u,\"uid\":%u,\"uid_ns\":%u,\"in_userns\":%s,\"comm\":\"%s\",\"exe\":\"%s\",\"bytes\":%llu,\"writes\":%u,\"samples\":%u,\"unique_inodes\":%u,\"unique_capped\":%s,\"escalated\":%s,\"entropy_max\":%u.%03u,\"entropy_mean\":%u.%03u,\"magic_flips\":%u,\"magic_from\":\"%s\",\"magic_to\":\"%s\",\"magic_ino\":%llu,\"nofreeze\":%s,\"cgroup_id\":%llu,\"container_id\":\"%s\",\"container_name\":\"%s\",\"container_image\":\"%s\"}",
+			 (unsigned long long)e->ktime_ns,
+			 (unsigned long long)e->window_ns, e->pid, e->tgid, ppid,
+			 e->uid, uid_ns, in_ns ? "true" : "false", comm, exe_j,
+			 (unsigned long long)e->bytes, e->writes, e->samples,
+			 e->unique_inodes, e->unique_capped ? "true" : "false",
+			 e->escalated ? "true" : "false",
+			 e->entropy_max_mbit / 1000, e->entropy_max_mbit % 1000,
+			 e->entropy_mean_mbit / 1000, e->entropy_mean_mbit % 1000,
+			 e->magic_flips, eg_magic_name(e->magic_from),
+			 eg_magic_name(e->magic_to),
+			 (unsigned long long)e->magic_ino,
+			 e->nofreeze ? "true" : "false",
+			 (unsigned long long)e->cgroup_id, cid, cname, cimage);
+	}
 
 	if (text_out) {
 		fputs(text, stdout);
@@ -1286,6 +1428,8 @@ int main(int argc, char **argv)
 	scope_set_init(&g_scope);
 	telemetry_init(&g_telem);
 	eg_container_cache_init(&g_ctr);
+	proc_cache_init(&g_proc);
+	ledger_init(&g_ledger);
 
 	while ((opt = getopt_long(argc, argv, "j:d:Fw:n:qh", long_opts, NULL)) != -1) {
 		switch (opt) {
@@ -1704,6 +1848,10 @@ int main(int argc, char **argv)
 			if (!text_fp)
 				fprintf(stderr, "warning: fopen %s: %s\n", path,
 					strerror(errno));
+			snprintf(path, sizeof(path), "%s/ledger.jsonl", log_dir);
+			if (ledger_open(&g_ledger, path) != 0)
+				fprintf(stderr, "warning: fopen %s: %s\n", path,
+					strerror(errno));
 		}
 	}
 
@@ -1727,7 +1875,12 @@ int main(int argc, char **argv)
 		goto out;
 	}
 
-	self_tgid = (__u32)getpid();
+	self_tgid = kernel_tgid_of_self(obj);
+	proc_cache_set_proc_fs(&g_proc, self_tgid == (__u32)getpid());
+	if (self_tgid != (__u32)getpid())
+		fprintf(stderr,
+			"entropy-guard: kernel tgid %u differs from getpid() %u (pid namespace); skip uses the kernel tgid\n",
+			self_tgid, (unsigned)getpid());
 	g_ctx.freeze.skip_tgid = self_tgid;
 	g_ctx.canaries.skip_tgid = self_tgid;
 	freeze_arm(&g_ctx.freeze);
@@ -1815,12 +1968,17 @@ int main(int argc, char **argv)
 		m = bpf_object__find_map_by_name(obj, "canary_writer");
 		if (m)
 			canary_writer_fd = bpf_map__fd(m);
+		m = bpf_object__find_map_by_name(obj, "proc_ident");
+		if (m)
+			proc_cache_bind_map(&g_proc, bpf_map__fd(m));
 	}
 
 	bpf_object__for_each_program(prog, obj) {
 		const char *name = bpf_program__name(prog);
 		struct bpf_link *link;
 
+		if (name && strcmp(name, "entropy_kernel_tgid") == 0)
+			continue;
 		if (nlinks >= MAX_BPF_LINKS) {
 			fprintf(stderr, "too many BPF programs to attach\n");
 			err = -E2BIG;
@@ -1829,10 +1987,12 @@ int main(int argc, char **argv)
 		link = bpf_program__attach(prog);
 		if (!link) {
 			err = -errno;
-			if (name && strcmp(name, "entropy_task_exit") == 0) {
+			if (name && (strcmp(name, "entropy_task_exit") == 0 ||
+				     strcmp(name, "entropy_task_exec") == 0 ||
+				     strcmp(name, "entropy_task_fork") == 0)) {
 				fprintf(stderr,
-					"warning: process-exit flush not attached (%s); windows still flush on the %lums timer\n",
-					strerror(-err), window_ms);
+					"warning: %s not attached (%s); process cache falls back to /proc on a miss\n",
+					name, strerror(-err));
 				err = 0;
 				continue;
 			}
@@ -1873,10 +2033,15 @@ int main(int argc, char **argv)
 	lsm_opts.jsonl_fp = jsonl_fp;
 	lsm_opts.on_event = on_lsm_score;
 	lsm_opts.on_event_user = &g_ctx;
+	lsm_opts.ident = ident_lookup;
+	lsm_opts.ident_user = NULL;
 	err = lsm_setup(&lsm, &lsm_opts);
 	if (err)
 		goto out;
 	g_ctx.lsm = &lsm;
+	if (lsm.proc_fd >= 0)
+		proc_cache_bind_map2(&g_proc, lsm.proc_fd);
+	(void)proc_cache_seed_proc(&g_proc);
 
 	for (i = 0; i < n_canary_dirs; i++) {
 		if (canary_add_dir(&g_ctx.canaries, canary_dirs[i],
@@ -1921,7 +2086,7 @@ int main(int argc, char **argv)
 	}
 
 	fprintf(stderr,
-		"entropy-guard: 256-byte samples, %lums windows, profile=%s first_k=%u inode_cap=%u every=%u escalate=%u.%03u sample_all=%u score warn=%u action=%u freeze=%s cgroup=%s freeze_deny=%s canaries=%u paths=%u procs=%u magic_high=%u.%03u metrics=%s (skip tgid=%u). Default is observe/log; --freeze to SIGSTOP. Ctrl-C to stop.\n",
+		"entropy-guard: 256-byte samples, %lums windows, profile=%s first_k=%u inode_cap=%u every=%u escalate=%u.%03u sample_all=%u score warn=%u action=%u freeze=%s cgroup=%s freeze_deny=%s canaries=%u paths=%u procs=%u magic_high=%u.%03u metrics=%s proc_cache=%u (skip tgid=%u). Default is observe/log; --freeze to SIGSTOP. Ctrl-C to stop.\n",
 		window_ms, profile, sample.first_k, sample.inode_cap,
 		sample.every_n, sample.escalate_mbit / 1000,
 		sample.escalate_mbit % 1000, sample.sample_all,
@@ -1932,7 +2097,8 @@ int main(int argc, char **argv)
 		g_scope.cfg.npath, g_scope.cfg.nproc,
 		g_scope.cfg.magic_high_mbit / 1000,
 		g_scope.cfg.magic_high_mbit % 1000,
-		metrics_on ? metrics_addr : "off", self_tgid);
+		metrics_on ? metrics_addr : "off", proc_cache_count(&g_proc),
+		self_tgid);
 
 	while (!exiting) {
 		struct canary *hit;
@@ -1981,7 +2147,7 @@ int main(int argc, char **argv)
 			}
 			trip_canary(hit, tgid, "", "path");
 		}
-		if (drops_fd >= 0 || g_rb) {
+		{
 			__u32 dk = 0;
 			__u64 ent = 0, lsm_d = 0;
 
@@ -1990,7 +2156,9 @@ int main(int argc, char **argv)
 			if (g_ctx.lsm)
 				(void)lsm_drops_read(g_ctx.lsm, &lsm_d);
 			telem_lock();
-			g_telem.ringbuf_drops = ent + lsm_d;
+			telem_fill_ledger_proc();
+			if (drops_fd >= 0 || g_ctx.lsm)
+				g_telem.ringbuf_drops = ent + lsm_d;
 			if (g_rb) {
 				struct ring *rg = ring_buffer__ring(g_rb, 0);
 
@@ -2017,5 +2185,6 @@ out:
 		fclose(jsonl_fp);
 	if (text_fp)
 		fclose(text_fp);
+	ledger_close(&g_ledger);
 	return err ? 1 : 0;
 }

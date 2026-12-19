@@ -15,6 +15,7 @@
 #include <linux/bpf.h>
 
 #include "lsm.h"
+#include "proc.h"
 
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
@@ -35,10 +36,6 @@ struct inode___eg {
 	struct super_block___eg *i_sb;
 } __attribute__((preserve_access_index));
 
-struct file___eg {
-	struct inode___eg *f_inode;
-} __attribute__((preserve_access_index));
-
 struct qstr___eg {
 	const unsigned char *name;
 } __attribute__((preserve_access_index));
@@ -46,6 +43,15 @@ struct qstr___eg {
 struct dentry___eg {
 	struct inode___eg *d_inode;
 	struct qstr___eg d_name;
+} __attribute__((preserve_access_index));
+
+struct path___eg {
+	struct dentry___eg *dentry;
+} __attribute__((preserve_access_index));
+
+struct file___eg {
+	struct inode___eg *f_inode;
+	struct path___eg f_path;
 } __attribute__((preserve_access_index));
 
 struct user_namespace___eg {
@@ -56,8 +62,18 @@ struct cred___eg {
 	struct user_namespace___eg *user_ns;
 } __attribute__((preserve_access_index));
 
+struct mm_struct___eg {
+	struct file___eg *exe_file;
+} __attribute__((preserve_access_index));
+
 struct task_struct___eg {
+	struct mm_struct___eg *mm;
 	struct cred___eg *real_cred;
+	int pid;
+	int tgid;
+	struct task_struct___eg *real_parent;
+	__u64 start_boottime;
+	char comm[16];
 } __attribute__((preserve_access_index));
 
 struct file;
@@ -131,6 +147,13 @@ struct {
 	__type(key, __u32);
 	__type(value, __u64);
 } lsm_drops SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, EG_PROC_MAP_ENTRIES);
+	__type(key, __u32);
+	__type(value, struct eg_proc_ident);
+} proc_ident SEC(".maps");
 
 static __always_inline const struct lsm_cfg *cfg_get(void)
 {
@@ -207,6 +230,43 @@ static __always_inline void copy_dname(struct dentry___eg *d, char *dst)
 	bpf_probe_read_kernel_str(dst, LSM_NAME_LEN, p);
 }
 
+static __always_inline void eg_lsm_proc_ensure(void)
+{
+	struct task_struct___eg *t;
+	struct eg_proc_ident id = {};
+	struct eg_proc_ident *prev;
+	struct mm_struct___eg *mm;
+	struct file___eg *exe;
+	struct dentry___eg *dent;
+	const unsigned char *name;
+	struct task_struct___eg *parent;
+	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
+
+	if (tgid == 0)
+		return;
+	prev = bpf_map_lookup_elem(&proc_ident, &tgid);
+	if (prev)
+		return;
+	t = (struct task_struct___eg *)bpf_get_current_task_btf();
+	if (!t)
+		return;
+	id.tgid = tgid;
+	id.uid = (__u32)bpf_get_current_uid_gid();
+	parent = BPF_CORE_READ(t, real_parent);
+	id.ppid = parent ? (__u32)BPF_CORE_READ(parent, tgid) : 0;
+	if (bpf_core_field_exists(t->start_boottime))
+		id.start_ns = BPF_CORE_READ(t, start_boottime);
+	id.seen_ns = bpf_ktime_get_ns();
+	bpf_probe_read_kernel_str(id.comm, sizeof(id.comm), t->comm);
+	mm = BPF_CORE_READ(t, mm);
+	exe = mm ? BPF_CORE_READ(mm, exe_file) : NULL;
+	dent = exe ? BPF_CORE_READ(exe, f_path.dentry) : NULL;
+	name = dent ? BPF_CORE_READ(dent, d_name.name) : NULL;
+	if (name)
+		bpf_probe_read_kernel_str(id.exe, sizeof(id.exe), name);
+	bpf_map_update_elem(&proc_ident, &tgid, &id, BPF_ANY);
+}
+
 static __always_inline void emit_lsm(struct inode___eg *inode,
 				     struct inode___eg *inode2, __u16 op,
 				     __u32 mask, int denied,
@@ -215,6 +275,8 @@ static __always_inline void emit_lsm(struct inode___eg *inode,
 {
 	struct lsm_event *e;
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
+
+	eg_lsm_proc_ensure();
 
 	e = bpf_ringbuf_reserve(&lsm_events, sizeof(*e), 0);
 	if (!e) {
@@ -245,7 +307,7 @@ static __always_inline void emit_lsm(struct inode___eg *inode,
 
 static __always_inline void log_file_perm(struct inode___eg *inode, __u32 mask,
 					  const struct lsm_cfg *cfg, __u32 tgid,
-					  int denied)
+					  int denied, struct dentry___eg *d)
 {
 	__u64 now, *last;
 
@@ -256,7 +318,7 @@ static __always_inline void log_file_perm(struct inode___eg *inode, __u32 mask,
 			return;
 		bpf_map_update_elem(&lsm_perm_last, &tgid, &now, BPF_ANY);
 	}
-	emit_lsm(inode, NULL, LSM_OP_FILE_PERMISSION, mask, denied, NULL, NULL);
+	emit_lsm(inode, NULL, LSM_OP_FILE_PERMISSION, mask, denied, d, NULL);
 }
 
 SEC("lsm/file_permission")
@@ -283,7 +345,8 @@ int BPF_PROG(eg_file_permission, struct file *file, int mask)
 		return 0;
 
 	denied = should_deny(cfg, tgid);
-	log_file_perm(inode, (__u32)mask, cfg, tgid, denied);
+	log_file_perm(inode, (__u32)mask, cfg, tgid, denied,
+		      BPF_CORE_READ(f, f_path.dentry));
 	return lsm_ret(denied);
 }
 

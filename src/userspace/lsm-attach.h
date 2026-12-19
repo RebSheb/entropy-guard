@@ -7,6 +7,7 @@
 #define ENTROPY_GUARD_LSM_ATTACH_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdint.h>
 
@@ -19,6 +20,8 @@ struct ring_buffer;
 #define LSM_MAX_LINKS 8
 
 typedef void (*lsm_event_fn)(void *user, const struct lsm_event *e);
+typedef void (*lsm_ident_fn)(void *user, __u32 tgid, char *exe, size_t exe_sz,
+			     __u32 *ppid);
 
 struct lsm_opts {
 	__u32 skip_tgid;
@@ -30,6 +33,8 @@ struct lsm_opts {
 	FILE *jsonl_fp;
 	lsm_event_fn on_event; /* optional userspace scoring hook */
 	void *on_event_user;
+	lsm_ident_fn ident; /* optional process-cache lookup for logs */
+	void *ident_user;
 };
 
 struct lsm_state {
@@ -43,9 +48,12 @@ struct lsm_state {
 	int cfg_fd;
 	int deny_fd;
 	int drops_fd;
+	int proc_fd;
 	__u32 skip_tgid;
 	lsm_event_fn on_event;
 	void *on_event_user;
+	lsm_ident_fn ident;
+	void *ident_user;
 };
 
 int lsm_setup(struct lsm_state *st, const struct lsm_opts *opts);
