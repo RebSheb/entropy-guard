@@ -103,6 +103,8 @@ static int handle_lsm_event(void *ctx, void *data, size_t data_sz)
 
 	if (data_sz < sizeof(*e))
 		return 0;
+	if (st->skip_tgid && e->tgid == st->skip_tgid)
+		return 0;
 
 	maj = dev_major(e->dev);
 	min = dev_minor(e->dev);
@@ -117,6 +119,13 @@ static int handle_lsm_event(void *ctx, void *data, size_t data_sz)
 		const char *cid = c && c->id[0] ? c->id : "";
 		const char *cname = c && c->name[0] ? c->name : "";
 		const char *cimage = c && c->image[0] ? c->image : "";
+		char exe[128];
+		char exe_j[256];
+		__u32 ppid = 0;
+
+		exe[0] = '\0';
+		if (st->ident)
+			st->ident(st->ident_user, e->tgid, exe, sizeof(exe), &ppid);
 
 		if (eg_uid_map_of_tgid(e->tgid, e->uid, &mapped, &mapped_ns) == 0) {
 			uid_ns = mapped;
@@ -124,11 +133,11 @@ static int handle_lsm_event(void *ctx, void *data, size_t data_sz)
 		}
 
 		if (st->text_out) {
-			printf("lsm ktime_ns=%llu op=%s pid=%u tgid=%u uid=%u uid_ns=%u in_userns=%d comm=%s mask=0x%x inode=%llu inode2=%llu dev=%u:%u denied=%u name=%s name2=%s cgroup=%llu container=%s image=%s\n",
+			printf("lsm ktime_ns=%llu op=%s pid=%u tgid=%u ppid=%u uid=%u uid_ns=%u in_userns=%d comm=%s exe=%s mask=0x%x inode=%llu inode2=%llu dev=%u:%u denied=%u name=%s name2=%s cgroup=%llu container=%s image=%s\n",
 			       (unsigned long long)e->ktime_ns, op_name(e->op),
-			       e->pid, e->tgid, e->uid, uid_ns, in_ns,
-			       comm[0] ? comm : e->comm, e->mask,
-			       (unsigned long long)e->inode,
+			       e->pid, e->tgid, ppid, e->uid, uid_ns, in_ns,
+			       comm[0] ? comm : e->comm, exe[0] ? exe : "-",
+			       e->mask, (unsigned long long)e->inode,
 			       (unsigned long long)e->inode2, maj, min, e->denied,
 			       e->name[0] ? e->name : "-",
 			       e->name2[0] ? e->name2 : "-",
@@ -146,11 +155,12 @@ static int handle_lsm_event(void *ctx, void *data, size_t data_sz)
 			json_escape(cid, jid, sizeof(jid));
 			json_escape(cname, jname, sizeof(jname));
 			json_escape(cimage, jimage, sizeof(jimage));
+			json_escape(exe, exe_j, sizeof(exe_j));
 			fprintf(st->jsonl_fp,
-				"{\"kind\":\"lsm\",\"ktime_ns\":%llu,\"op\":\"%s\",\"pid\":%u,\"tgid\":%u,\"uid\":%u,\"uid_ns\":%u,\"in_userns\":%s,\"comm\":\"%s\",\"mask\":%u,\"inode\":%llu,\"inode2\":%llu,\"dev\":\"%u:%u\",\"denied\":%u,\"name\":\"%s\",\"name2\":\"%s\",\"cgroup_id\":%llu,\"container_id\":\"%s\",\"container_name\":\"%s\",\"container_image\":\"%s\"}\n",
+				"{\"kind\":\"lsm\",\"ktime_ns\":%llu,\"op\":\"%s\",\"pid\":%u,\"tgid\":%u,\"ppid\":%u,\"uid\":%u,\"uid_ns\":%u,\"in_userns\":%s,\"comm\":\"%s\",\"exe\":\"%s\",\"mask\":%u,\"inode\":%llu,\"inode2\":%llu,\"dev\":\"%u:%u\",\"denied\":%u,\"name\":\"%s\",\"name2\":\"%s\",\"cgroup_id\":%llu,\"container_id\":\"%s\",\"container_name\":\"%s\",\"container_image\":\"%s\"}\n",
 				(unsigned long long)e->ktime_ns, op_name(e->op),
-				e->pid, e->tgid, e->uid, uid_ns,
-				in_ns ? "true" : "false", comm, e->mask,
+				e->pid, e->tgid, ppid, e->uid, uid_ns,
+				in_ns ? "true" : "false", comm, exe_j, e->mask,
 				(unsigned long long)e->inode,
 				(unsigned long long)e->inode2, maj, min, e->denied,
 				n1, n2, (unsigned long long)e->cgroup_id, jid,
@@ -188,6 +198,7 @@ int lsm_setup(struct lsm_state *st, const struct lsm_opts *opts)
 	st->cfg_fd = -1;
 	st->deny_fd = -1;
 	st->drops_fd = -1;
+	st->proc_fd = -1;
 	if (!opts->enable)
 		return 0;
 
@@ -195,6 +206,8 @@ int lsm_setup(struct lsm_state *st, const struct lsm_opts *opts)
 	st->jsonl_fp = opts->jsonl_fp;
 	st->on_event = opts->on_event;
 	st->on_event_user = opts->on_event_user;
+	st->ident = opts->ident;
+	st->ident_user = opts->ident_user;
 	st->skip_tgid = opts->skip_tgid;
 
 	st->obj = bpf_object__open_mem(lsm_bpf_o, lsm_bpf_o_len, NULL);
@@ -295,6 +308,13 @@ int lsm_setup(struct lsm_state *st, const struct lsm_opts *opts)
 			st->deny_fd = bpf_map__fd(deny_map);
 		if (drop_map)
 			st->drops_fd = bpf_map__fd(drop_map);
+		{
+			struct bpf_map *proc_map =
+				bpf_object__find_map_by_name(st->obj, "proc_ident");
+
+			if (proc_map)
+				st->proc_fd = bpf_map__fd(proc_map);
+		}
 	}
 
 	st->attached = 1;
@@ -411,4 +431,5 @@ void lsm_teardown(struct lsm_state *st)
 	}
 	st->attached = 0;
 	st->cfg_fd = -1;
+	st->proc_fd = -1;
 }

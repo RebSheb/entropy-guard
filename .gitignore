@@ -14,3 +14,5 @@
 /tests/test_telemetry
 /tests/test_cgroup
 /tests/test_pwritev2
+/tests/test_proc
+/tests/test_ledger

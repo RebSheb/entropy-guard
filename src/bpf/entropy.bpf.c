@@ -21,8 +21,11 @@
 #include "sample.h"
 #include "magic.h"
 #include "scope.h"
+#include "proc.h"
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
+
+static __always_inline void eg_proc_ensure(void);
 
 typedef unsigned short umode_t;
 typedef __s64 loff_t;
@@ -77,6 +80,15 @@ struct cred___eg {
 struct task_struct___eg {
 	struct mm_struct___eg *mm;
 	struct cred___eg *real_cred;
+	int pid;
+	int tgid;
+	struct task_struct___eg *real_parent;
+	__u64 start_boottime;
+	char comm[16];
+} __attribute__((preserve_access_index));
+
+struct linux_binprm___eg {
+	const char *filename;
 } __attribute__((preserve_access_index));
 
 struct iovec___eg {
@@ -274,6 +286,14 @@ struct {
 	__type(key, __u32);
 	__type(value, __u32);
 } proc_exe_cache SEC(".maps");
+
+/* Binary, parent, and start time keyed by tgid. Filled on fork/exec. */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, EG_PROC_MAP_ENTRIES);
+	__type(key, __u32);
+	__type(value, struct eg_proc_ident);
+} proc_ident SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -1412,6 +1432,7 @@ eg_write_account(struct file *file, const char *buf, unsigned long count,
 	skip = bpf_map_lookup_elem(&skip_tgid, &key);
 	if (skip && *skip != 0 && *skip == tgid)
 		return 0;
+	eg_proc_ensure();
 
 	scope = get_scope_cfg();
 	if (scope && scope->nproc) {
@@ -1607,12 +1628,155 @@ int BPF_PROG(entropy_vfs_iter_write, struct file *file, struct iov_iter *iter,
 	return eg_write_account(file, base, total, sample_len, ppos);
 }
 
+static __always_inline void eg_copy_exe_from_task(struct task_struct___eg *t,
+						char *dst)
+{
+	struct mm_struct___eg *mm;
+	struct file___eg *exe;
+	struct dentry___eg *dent;
+	const unsigned char *name;
+
+	if (!dst)
+		return;
+	dst[0] = 0;
+	if (!t)
+		return;
+	mm = BPF_CORE_READ(t, mm);
+	exe = mm ? BPF_CORE_READ(mm, exe_file) : NULL;
+	dent = exe ? BPF_CORE_READ(exe, f_path.dentry) : NULL;
+	name = dent ? BPF_CORE_READ(dent, d_name.name) : NULL;
+	if (name)
+		bpf_probe_read_kernel_str(dst, EG_PROC_EXE_LEN, name);
+}
+
+static __always_inline void eg_proc_fill_task(struct eg_proc_ident *id,
+					     struct task_struct___eg *t)
+{
+	struct task_struct___eg *parent;
+
+	if (!id || !t)
+		return;
+	id->tgid = (__u32)BPF_CORE_READ(t, tgid);
+	id->uid = (__u32)bpf_get_current_uid_gid();
+	parent = BPF_CORE_READ(t, real_parent);
+	id->ppid = parent ? (__u32)BPF_CORE_READ(parent, tgid) : 0;
+	if (bpf_core_field_exists(t->start_boottime))
+		id->start_ns = BPF_CORE_READ(t, start_boottime);
+	else
+		id->start_ns = bpf_ktime_get_ns();
+	id->seen_ns = bpf_ktime_get_ns();
+	id->exited = 0;
+	bpf_probe_read_kernel_str(id->comm, sizeof(id->comm), t->comm);
+}
+
+static __always_inline void eg_proc_store(struct eg_proc_ident *id)
+{
+	__u32 tgid;
+
+	if (!id || id->tgid == 0)
+		return;
+	tgid = id->tgid;
+	bpf_map_update_elem(&proc_ident, &tgid, id, BPF_ANY);
+}
+
+/* First write from a process that exec'd before attach still gets a slot. */
+static __always_inline void eg_proc_ensure(void)
+{
+	struct task_struct___eg *t;
+	struct eg_proc_ident id = {};
+	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
+
+	if (tgid == 0 || bpf_map_lookup_elem(&proc_ident, &tgid))
+		return;
+	t = (struct task_struct___eg *)bpf_get_current_task_btf();
+	if (!t)
+		return;
+	eg_proc_fill_task(&id, t);
+	eg_copy_exe_from_task(t, id.exe);
+	eg_proc_store(&id);
+}
+
+/* Record parent and start time at fork. Exe is copied from the parent until exec. */
+SEC("tp_btf/sched_process_fork")
+int BPF_PROG(entropy_task_fork, struct task_struct *parent,
+	     struct task_struct *child)
+{
+	struct task_struct___eg *p = (struct task_struct___eg *)parent;
+	struct task_struct___eg *c = (struct task_struct___eg *)child;
+	struct eg_proc_ident id = {};
+	struct eg_proc_ident *prev;
+	__u32 ptgid, ctgid, cpid;
+
+	if (!c)
+		return 0;
+	cpid = (__u32)BPF_CORE_READ(c, pid);
+	ctgid = (__u32)BPF_CORE_READ(c, tgid);
+	if (cpid == 0 || cpid != ctgid)
+		return 0;
+	ptgid = p ? (__u32)BPF_CORE_READ(p, tgid) : 0;
+	prev = ptgid ? bpf_map_lookup_elem(&proc_ident, &ptgid) : NULL;
+	if (prev)
+		id = *prev;
+	eg_proc_fill_task(&id, c);
+	id.ppid = ptgid;
+	id.from_exec = 0;
+	if (prev && prev->exe[0])
+		__builtin_memcpy(id.exe, prev->exe, EG_PROC_EXE_LEN);
+	else
+		eg_copy_exe_from_task(c, id.exe);
+	eg_proc_store(&id);
+	return 0;
+}
+
+/* Binary path is taken here so later allowlists and logs are not /proc-only. */
+SEC("tp_btf/sched_process_exec")
+int BPF_PROG(entropy_task_exec, struct task_struct *p, int old_pid,
+	     struct linux_binprm *bprm)
+{
+	struct task_struct___eg *t = (struct task_struct___eg *)p;
+	struct linux_binprm___eg *bp = (struct linux_binprm___eg *)bprm;
+	struct eg_proc_ident id = {};
+	struct eg_proc_ident *prev;
+	const char *filename;
+	__u32 tgid;
+
+	(void)old_pid;
+	if (!t)
+		return 0;
+	tgid = (__u32)BPF_CORE_READ(t, tgid);
+	if (tgid == 0)
+		return 0;
+	prev = bpf_map_lookup_elem(&proc_ident, &tgid);
+	if (prev)
+		id = *prev;
+	eg_proc_fill_task(&id, t);
+	id.from_exec = 1;
+	filename = bp ? BPF_CORE_READ(bp, filename) : NULL;
+	if (filename)
+		bpf_probe_read_kernel_str(id.exe, sizeof(id.exe), filename);
+	if (!id.exe[0] || id.exe[0] != '/')
+		eg_copy_exe_from_task(t, id.exe);
+	eg_proc_store(&id);
+	return 0;
+}
+
+/* bpf_get_current_pid_tgid is the init-namespace tgid. Userspace getpid()
+ * can differ in a pid namespace; skip_tgid must use this value.
+ */
+SEC("syscall")
+int entropy_kernel_tgid(void *ctx)
+{
+	(void)ctx;
+	return (int)(bpf_get_current_pid_tgid() >> 32);
+}
+
 /* Flush the last window when the thread-group leader exits so short-lived
  * writers (dd, tests) do not wait for the timer. */
 SEC("tp_btf/sched_process_exit")
 int BPF_PROG(entropy_task_exit, void *p)
 {
 	struct tgid_window *w;
+	struct eg_proc_ident *ident;
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
 	__u32 pid = (__u32)pid_tgid;
 	__u32 tgid = pid_tgid >> 32;
@@ -1620,6 +1784,11 @@ int BPF_PROG(entropy_task_exit, void *p)
 	(void)p;
 	if (pid != tgid)
 		return 0;
+	ident = bpf_map_lookup_elem(&proc_ident, &tgid);
+	if (ident) {
+		ident->exited = 1;
+		ident->seen_ns = bpf_ktime_get_ns();
+	}
 	w = bpf_map_lookup_elem(&windows, &tgid);
 	if (w) {
 		emit_window(w);

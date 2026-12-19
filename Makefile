@@ -40,7 +40,8 @@ LSM_BPF_OBJ := src/bpf/lsm.bpf.o
 LSM_EMBED_C := src/userspace/lsm.bpf.embed.c
 USER_SRC := src/userspace/entropy-guard.c src/userspace/lsm-attach.c \
 	src/userspace/canary.c src/userspace/freeze.c \
-	src/userspace/metrics.c src/userspace/scope_load.c
+	src/userspace/metrics.c src/userspace/scope_load.c \
+	src/userspace/proc_cache.c src/userspace/ledger.c
 BIN := entropy-guard
 
 TEST_SHANNON := tests/test_shannon
@@ -55,20 +56,23 @@ TEST_SCOPE := tests/test_scope
 TEST_TELEM := tests/test_telemetry
 TEST_CGROUP := tests/test_cgroup
 TEST_PWRITE := tests/test_pwritev2
+TEST_PROC := tests/test_proc
+TEST_LEDGER := tests/test_ledger
 TEST_BINS := $(TEST_SHANNON) $(TEST_WINDOW) $(TEST_SAMPLE) $(TEST_BPF_LOAD) \
 	$(TEST_SCORE) $(TEST_CANARY) $(TEST_FREEZE) \
-	$(TEST_MAGIC) $(TEST_SCOPE) $(TEST_TELEM) $(TEST_CGROUP) $(TEST_PWRITE)
+	$(TEST_MAGIC) $(TEST_SCOPE) $(TEST_TELEM) $(TEST_CGROUP) $(TEST_PWRITE) \
+	$(TEST_PROC) $(TEST_LEDGER)
 
 .PHONY: all clean help test smoke smoke-podman
 
 all: $(BIN)
 
 $(BPF_OBJ): $(BPF_SRC) src/bpf/entropy.h src/bpf/log2_q16.h src/bpf/shannon.h \
-		src/bpf/sample.h src/bpf/magic.h src/bpf/scope.h
+		src/bpf/sample.h src/bpf/magic.h src/bpf/scope.h src/bpf/proc.h
 	$(CLANG) $(BPF_CFLAGS) -c $(BPF_SRC) -o $@
 	-@$(LLVM_STRIP) -g $@ 2>/dev/null || true
 
-$(LSM_BPF_OBJ): $(LSM_BPF_SRC) src/bpf/lsm.h
+$(LSM_BPF_OBJ): $(LSM_BPF_SRC) src/bpf/lsm.h src/bpf/proc.h
 	$(CLANG) $(BPF_CFLAGS) -c $(LSM_BPF_SRC) -o $@
 	-@$(LLVM_STRIP) -g $@ 2>/dev/null || true
 
@@ -83,7 +87,8 @@ $(BIN): $(USER_SRC) $(EMBED_C) $(LSM_EMBED_C) src/bpf/entropy.h src/bpf/lsm.h \
 		src/userspace/lsm-attach.h src/userspace/score.h \
 		src/userspace/agg.h src/userspace/canary.h src/userspace/freeze.h \
 		src/userspace/telemetry.h src/userspace/metrics.h \
-		src/userspace/scope_parse.h src/userspace/scope_load.h
+		src/userspace/scope_parse.h src/userspace/scope_load.h \
+		src/userspace/proc_cache.h src/userspace/ledger.h src/bpf/proc.h
 	$(CC) $(CFLAGS) $(SYSTEMD_CFLAGS) -I src/bpf -I src/userspace -o $@ \
 		$(USER_SRC) $(EMBED_C) $(LSM_EMBED_C) $(LDFLAGS)
 
@@ -134,6 +139,16 @@ $(TEST_CGROUP): tests/test_cgroup.c tests/check.h src/userspace/cgroup_path.h \
 $(TEST_PWRITE): tests/test_pwritev2.c tests/check.h src/userspace/iov_sample.h
 	$(CC) $(CFLAGS) -I src/userspace -I tests -o $@ tests/test_pwritev2.c
 
+$(TEST_PROC): tests/test_proc.c tests/check.h src/userspace/proc_cache.c \
+		src/userspace/proc_cache.h src/bpf/proc.h
+	$(CC) $(CFLAGS) -I src/bpf -I src/userspace -I tests -o $@ \
+		tests/test_proc.c src/userspace/proc_cache.c -lbpf -lelf -lz
+
+$(TEST_LEDGER): tests/test_ledger.c tests/check.h src/userspace/ledger.c \
+		src/userspace/ledger.h src/bpf/lsm.h
+	$(CC) $(CFLAGS) -I src/bpf -I src/userspace -I tests -o $@ \
+		tests/test_ledger.c src/userspace/ledger.c
+
 test: $(TEST_BINS) $(BIN)
 	$(TEST_SHANNON)
 	$(TEST_WINDOW)
@@ -146,6 +161,8 @@ test: $(TEST_BINS) $(BIN)
 	$(TEST_TELEM)
 	$(TEST_CGROUP)
 	$(TEST_PWRITE)
+	$(TEST_PROC)
+	$(TEST_LEDGER)
 	@if [ "$$(id -u)" -eq 0 ]; then \
 		$(TEST_BPF_LOAD); \
 	elif sudo -n true >/dev/null 2>&1; then \
