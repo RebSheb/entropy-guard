@@ -155,6 +155,8 @@ static void telem_unlock(void)
 	pthread_mutex_unlock(&telem_mu);
 }
 
+static void telem_fill_ledger_proc(void);
+
 static void telem_fill_scores(void)
 {
 	unsigned order[SCORE_SLOTS];
@@ -207,17 +209,21 @@ static void telem_fill_scores(void)
 		telemetry_set_ctr_score(&g_telem, i, s->score,
 					s->label[0] ? s->label : "-", NULL, NULL);
 	}
-	{
-		struct ledger_tgid top[LEDGER_TOP];
-		unsigned nt = ledger_top(&g_ledger, top, LEDGER_TOP);
+	telem_fill_ledger_proc();
+}
 
-		telemetry_clear_ledger_top(&g_telem);
-		for (i = 0; i < nt; i++)
-			telemetry_set_ledger_top(&g_telem, i, top[i].tgid, top[i].n,
-						 top[i].comm);
-		telemetry_set_proc_cache(&g_telem, proc_cache_count(&g_proc),
-					 g_proc.nlive);
-	}
+static void telem_fill_ledger_proc(void)
+{
+	struct ledger_tgid top[LEDGER_TOP];
+	unsigned nt = ledger_top(&g_ledger, top, LEDGER_TOP);
+	unsigned i;
+
+	telemetry_clear_ledger_top(&g_telem);
+	for (i = 0; i < nt; i++)
+		telemetry_set_ledger_top(&g_telem, i, top[i].tgid, top[i].n,
+					 top[i].comm);
+	telemetry_set_proc_cache(&g_telem, proc_cache_count(&g_proc),
+				 g_proc.nlive);
 }
 
 static void ident_lookup(void *user, __u32 tgid, char *exe, size_t exe_sz,
@@ -248,7 +254,7 @@ static void fill_parent_from_cache(struct tgid_score *s, __u32 tgid)
 	id = proc_cache_resolve(&g_proc, tgid);
 	if (id && id->ppid)
 		s->ppid = id->ppid;
-	if (!s->ppid && !s->pgrp)
+	if (!s->ppid && !s->pgrp && g_proc.proc_fs_ok)
 		(void)freeze_ppid_pgrp(tgid, &s->ppid, &s->pgrp);
 }
 
@@ -288,7 +294,7 @@ static int scope_kind_for(__u32 tgid, const char *comm, int *comm_only,
 		if (id && id->exe[0] == '/' &&
 		    eg_walk_from_path(id->exe, &exe) == 0) {
 			have_exe = 1;
-		} else {
+		} else if (g_proc.proc_fs_ok) {
 			snprintf(proc, sizeof(proc), "/proc/%u/exe", tgid);
 			n = readlink(proc, exe_path, sizeof(exe_path) - 1);
 			if (n > 0) {
@@ -298,7 +304,7 @@ static int scope_kind_for(__u32 tgid, const char *comm, int *comm_only,
 			}
 		}
 	}
-	if (g_scope.cfg.check_cgroup && tgid) {
+	if (g_scope.cfg.check_cgroup && tgid && g_proc.proc_fs_ok) {
 		FILE *fp;
 		char line[512];
 
@@ -1870,6 +1876,7 @@ int main(int argc, char **argv)
 	}
 
 	self_tgid = kernel_tgid_of_self(obj);
+	proc_cache_set_proc_fs(&g_proc, self_tgid == (__u32)getpid());
 	if (self_tgid != (__u32)getpid())
 		fprintf(stderr,
 			"entropy-guard: kernel tgid %u differs from getpid() %u (pid namespace); skip uses the kernel tgid\n",
@@ -2034,8 +2041,7 @@ int main(int argc, char **argv)
 	g_ctx.lsm = &lsm;
 	if (lsm.proc_fd >= 0)
 		proc_cache_bind_map2(&g_proc, lsm.proc_fd);
-	if (self_tgid == (__u32)getpid())
-		(void)proc_cache_seed_proc(&g_proc);
+	(void)proc_cache_seed_proc(&g_proc);
 
 	for (i = 0; i < n_canary_dirs; i++) {
 		if (canary_add_dir(&g_ctx.canaries, canary_dirs[i],
@@ -2141,7 +2147,7 @@ int main(int argc, char **argv)
 			}
 			trip_canary(hit, tgid, "", "path");
 		}
-		if (drops_fd >= 0 || g_rb) {
+		{
 			__u32 dk = 0;
 			__u64 ent = 0, lsm_d = 0;
 
@@ -2150,7 +2156,9 @@ int main(int argc, char **argv)
 			if (g_ctx.lsm)
 				(void)lsm_drops_read(g_ctx.lsm, &lsm_d);
 			telem_lock();
-			g_telem.ringbuf_drops = ent + lsm_d;
+			telem_fill_ledger_proc();
+			if (drops_fd >= 0 || g_ctx.lsm)
+				g_telem.ringbuf_drops = ent + lsm_d;
 			if (g_rb) {
 				struct ring *rg = ring_buffer__ring(g_rb, 0);
 
