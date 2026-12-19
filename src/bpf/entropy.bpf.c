@@ -1679,14 +1679,20 @@ static __always_inline void eg_proc_store(struct eg_proc_ident *id)
 	bpf_map_update_elem(&proc_ident, &tgid, id, BPF_ANY);
 }
 
-/* First write from a process that exec'd before attach still gets a slot. */
+/* First write from a process that exec'd before attach still gets a slot.
+ * A tombstone is not a live slot: tgid reuse must replace the old ident.
+ */
 static __always_inline void eg_proc_ensure(void)
 {
 	struct task_struct___eg *t;
 	struct eg_proc_ident id = {};
+	struct eg_proc_ident *prev;
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
 
-	if (tgid == 0 || bpf_map_lookup_elem(&proc_ident, &tgid))
+	if (tgid == 0)
+		return;
+	prev = bpf_map_lookup_elem(&proc_ident, &tgid);
+	if (prev && !prev->exited)
 		return;
 	t = (struct task_struct___eg *)bpf_get_current_task_btf();
 	if (!t)

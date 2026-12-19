@@ -251,8 +251,7 @@ static __always_inline void eg_lsm_proc_ensure(void)
 	t = (struct task_struct___eg *)bpf_get_current_task_btf();
 	if (!t)
 		return;
-	if (prev)
-		id = *prev;
+	/* Tombstone reuse: do not keep the previous process exe or from_exec. */
 	id.tgid = tgid;
 	id.uid = (__u32)bpf_get_current_uid_gid();
 	parent = BPF_CORE_READ(t, real_parent);
