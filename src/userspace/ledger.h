@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Dual BSD/GPL
  *
  * Observe-only file ledger: {tgid, inode, dev, path, op} on rewrite,
- * rename, unlink, and canary. Durable JSONL for a later undo path.
+ * rename, unlink, canary, open, read-then-overwrite, and mmap.
  * Nothing here restores files or blocks writes.
  *
  * Copyright (c) 2026. All rights reserved. Personal project; not open source.
@@ -25,6 +25,9 @@ enum ledger_op {
 	LEDGER_OP_RENAME = 2,
 	LEDGER_OP_UNLINK = 3,
 	LEDGER_OP_CANARY = 4,
+	LEDGER_OP_OPEN = 5,
+	LEDGER_OP_READ_OVERWRITE = 6,
+	LEDGER_OP_MMAP = 7,
 };
 
 struct ledger_ent {
@@ -54,6 +57,9 @@ struct ledger {
 	__u64 renames;
 	__u64 unlinks;
 	__u64 canaries;
+	__u64 opens;
+	__u64 read_overwrites;
+	__u64 mmaps;
 	__u64 total;
 	FILE *fp;
 };

@@ -55,6 +55,9 @@ static void test_series_and_counters(void)
 	telemetry_on_freeze(&t, 1);
 	telemetry_set_proc_cache(&t, 12, 9);
 	telemetry_on_ledger(&t, 9, 42, 1, 1, "doc.pdf");
+	telemetry_on_ledger(&t, 9, 43, 1, 5, "doc.pdf");
+	telemetry_on_ledger(&t, 9, 43, 1, 6, "doc.pdf");
+	telemetry_on_ledger(&t, 9, 44, 1, 7, "map.bin");
 	telemetry_set_ledger_top(&t, 0, 9, 3, "dd");
 
 	CHECK_EQ_U(t.windows, 3); /* two for tgid 9, one for 3; re-emit merged */
@@ -92,10 +95,19 @@ static void test_series_and_counters(void)
 	      "high-entropy counter");
 	CHECK(strstr(metrics, "entropy_guard_proc_cache_entries 12") != NULL,
 	      "proc cache gauge");
-	CHECK(strstr(metrics, "entropy_guard_ledger_events_total 1") != NULL,
+	CHECK(strstr(metrics, "entropy_guard_ledger_events_total 4") != NULL,
 	      "ledger counter");
+	CHECK(strstr(metrics, "entropy_guard_ledger_opens_total 1") != NULL,
+	      "ledger open counter");
+	CHECK(strstr(metrics, "entropy_guard_ledger_read_overwrites_total 1") !=
+		      NULL,
+	      "ledger overwrite counter");
+	CHECK(strstr(metrics, "entropy_guard_ledger_mmaps_total 1") != NULL,
+	      "ledger mmap counter");
 	CHECK(strstr(status, "ledger_example tgid=9 op=rewrite") != NULL,
 	      "ledger example");
+	CHECK(strstr(status, "op=read_overwrite") != NULL, "overwrite example");
+	CHECK(strstr(status, "op=mmap") != NULL, "mmap example");
 	CHECK(strstr(status, "ledger_top tgid=9") != NULL, "ledger top");
 	telemetry_set_tgid_score(&t, 0, 9, 90, "dd");
 	telemetry_set_ctr_score(&t, 0, 80, "abc", "web", "nginx");

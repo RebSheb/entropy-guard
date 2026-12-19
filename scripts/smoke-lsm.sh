@@ -36,13 +36,27 @@ if ! kill -0 "${PID}" 2>/dev/null; then
 	cat "${ERR}" >&2
 	exit 1
 fi
-if ! grep -q "LSM: attached file_permission, inode_unlink, inode_rename (observe-only" "${ERR}"; then
+if ! grep -q "LSM: attached file_permission, inode_unlink, inode_rename, file_open, mmap_file (observe-only" "${ERR}"; then
 	echo "LSM did not attach; stderr:" >&2
 	cat "${ERR}" >&2
 	exit 1
 fi
 
 echo observe-ok >"${TARGET}"
+# Same-process read then overwrite, then a writable shared mmap.
+python3 - "${TARGET}" <<'PY'
+import mmap, os, sys
+p = sys.argv[1]
+with open(p, "r") as f:
+    f.read()
+with open(p, "w") as f:
+    f.write("observe-overwrite\n")
+fd = os.open(p, os.O_RDWR)
+mm = mmap.mmap(fd, 0, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+mm[0] = mm[0]
+mm.close()
+os.close(fd)
+PY
 mv "${TARGET}" "${RENAMED}"
 rm -f "${RENAMED}"
 sleep 1
@@ -58,6 +72,21 @@ if ! grep -q '"kind":"lsm"' "${JSONL}"; then
 fi
 if ! grep -q '"op":"file_permission"' "${JSONL}"; then
 	echo "missing file_permission event" >&2
+	grep '"kind":"lsm"' "${JSONL}" || true
+	exit 1
+fi
+if ! grep -q '"op":"file_open"' "${JSONL}"; then
+	echo "missing file_open event" >&2
+	grep '"kind":"lsm"' "${JSONL}" || true
+	exit 1
+fi
+if ! grep -q '"op":"read_overwrite"' "${JSONL}"; then
+	echo "missing read_overwrite event" >&2
+	grep '"kind":"lsm"' "${JSONL}" || true
+	exit 1
+fi
+if ! grep -q '"op":"mmap_file"' "${JSONL}"; then
+	echo "missing mmap_file event" >&2
 	grep '"kind":"lsm"' "${JSONL}" || true
 	exit 1
 fi
@@ -77,7 +106,7 @@ if grep -q '"denied":1' "${JSONL}"; then
 fi
 
 echo "observe-only LSM events:"
-grep '"kind":"lsm"' "${JSONL}" | head -n 20
+grep '"kind":"lsm"' "${JSONL}" | head -n 20 || true
 
 # --- scoped deny: tgid from LSM logs (kernel tgid, not getpid() in a pid ns) ---
 WORKDIR="$(mktemp -d /tmp/entropy-guard-lsm-deny.XXXXXX)"
@@ -184,4 +213,4 @@ if ! grep -q '"denied":1' "${JSONL}"; then
 	exit 1
 fi
 
-echo "smoke-lsm: ok (observe-only logs file_permission/unlink/rename; scoped --lsm-deny returns EPERM)"
+echo "smoke-lsm: ok (observe-only logs file_permission/open/overwrite/mmap/unlink/rename; scoped --lsm-deny returns EPERM)"

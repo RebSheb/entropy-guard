@@ -83,6 +83,12 @@ const char *ledger_op_name(__u8 op)
 		return "unlink";
 	case LEDGER_OP_CANARY:
 		return "canary";
+	case LEDGER_OP_OPEN:
+		return "open";
+	case LEDGER_OP_READ_OVERWRITE:
+		return "read_overwrite";
+	case LEDGER_OP_MMAP:
+		return "mmap";
 	default:
 		return "unknown";
 	}
@@ -126,7 +132,7 @@ int ledger_note(struct ledger *l, __u32 tgid, __u64 inode, __u32 dev,
 	char jpath[LEDGER_PATH_LEN * 2];
 	char jpath2[LEDGER_PATH_LEN * 2];
 
-	if (!l || op < LEDGER_OP_REWRITE || op > LEDGER_OP_CANARY)
+	if (!l || op < LEDGER_OP_REWRITE || op > LEDGER_OP_MMAP)
 		return -1;
 
 	e = &l->recent[l->head % LEDGER_RECENT];
@@ -149,8 +155,14 @@ int ledger_note(struct ledger *l, __u32 tgid, __u64 inode, __u32 dev,
 		l->renames++;
 	else if (op == LEDGER_OP_UNLINK)
 		l->unlinks++;
-	else
+	else if (op == LEDGER_OP_CANARY)
 		l->canaries++;
+	else if (op == LEDGER_OP_OPEN)
+		l->opens++;
+	else if (op == LEDGER_OP_READ_OVERWRITE)
+		l->read_overwrites++;
+	else
+		l->mmaps++;
 
 	slot = tgid_slot(l, tgid);
 	if (slot) {
@@ -184,6 +196,12 @@ int ledger_from_lsm(struct ledger *l, const struct lsm_event *e)
 		op = LEDGER_OP_RENAME;
 	else if (e->op == LSM_OP_INODE_UNLINK)
 		op = LEDGER_OP_UNLINK;
+	else if (e->op == LSM_OP_FILE_OPEN)
+		op = LEDGER_OP_OPEN;
+	else if (e->op == LSM_OP_READ_OVERWRITE)
+		op = LEDGER_OP_READ_OVERWRITE;
+	else if (e->op == LSM_OP_MMAP_FILE)
+		op = LEDGER_OP_MMAP;
 	else
 		return -1;
 	return ledger_note(l, e->tgid, e->inode, e->dev,

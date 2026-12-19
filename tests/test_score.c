@@ -132,6 +132,24 @@ static void test_lsm_signals(void)
 	CHECK_EQ_U(sigs, SCORE_SIG_RENAME_EXT);
 	memcpy(un.comm, "postgres", 9);
 	CHECK_EQ_U(score_from_lsm(&un, &prior, &cfg, &sigs), cfg.w_unlink);
+
+	{
+		struct lsm_event open, rwo, mm;
+		struct tgid_score cold;
+
+		memset(&cold, 0, sizeof(cold));
+		open = fake_lsm(LSM_OP_FILE_OPEN, "a.txt", NULL);
+		rwo = fake_lsm(LSM_OP_READ_OVERWRITE, "a.txt", NULL);
+		mm = fake_lsm(LSM_OP_MMAP_FILE, "a.txt", NULL);
+		CHECK_EQ_U(score_from_lsm(&open, &prior, &cfg, &sigs), 0);
+		CHECK_EQ_U(score_from_lsm(&rwo, &cold, &cfg, &sigs), 0);
+		CHECK_EQ_U(score_from_lsm(&mm, &cold, &cfg, &sigs), 0);
+		CHECK_EQ_U(score_from_lsm(&rwo, &prior, &cfg, &sigs),
+			   cfg.w_read_overwrite);
+		CHECK_EQ_U(sigs, SCORE_SIG_READ_OVERWRITE);
+		CHECK_EQ_U(score_from_lsm(&mm, &prior, &cfg, &sigs), cfg.w_mmap);
+		CHECK_EQ_U(sigs, SCORE_SIG_MMAP);
+	}
 }
 
 static void test_rolling_and_thresholds(void)

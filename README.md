@@ -33,7 +33,7 @@ CO-RE eBPF program + userspace reader:
 | Does | Does not |
 |------|----------|
 | Attach `fentry/vfs_write` (entropy) | Default `-EPERM` / blanket deny |
-| Attach BPF LSM observe-only (`file_permission`, `inode_unlink`, `inode_rename`) | Snapshots / undo |
+| Attach BPF LSM observe-only (`file_permission`, `inode_unlink`, `inode_rename`, `file_open`, `mmap_file`) | Snapshots / undo |
 | Sample a **fixed 256-byte** slice when the policy says to | Copy the whole buffer; entropy on LSM hooks; Shannon on every write by default |
 | Byte histogram + Shannon **in eBPF** on a subset of writes (tunable) | Userspace crypto, libcrypto uprobes |
 | Per-tgid window (default **1s**): bytes, writes, Shannon samples, max/mean, inodes | One ring-buffer event per write; scoring in eBPF |
@@ -42,9 +42,9 @@ CO-RE eBPF program + userspace reader:
 | Path and process allowlists (opt-in; default still sees every regular file) | Freezing an allowlisted process |
 | Localhost `/metrics` and `entropy-guard status` (JSONL/journald stay the log) | A dashboard or anything that writes the disk on the hot path |
 | Process identity cache (exec/fork/exit): binary, parent, start time | A per-exec log firehose; full ancestor chain to pid 1 |
-| File ledger `{tgid, inode, dev, path, op}` on rewrite, rename, unlink, canary | Snapshot undo, pre-images, or write blocking |
+| File ledger `{tgid, inode, dev, path, op}` on rewrite, rename, unlink, canary, open, read-then-overwrite, mmap | Snapshot undo, pre-images, or write blocking |
 | Ring buffer: one window summary per tgid interval | Per-write telemetry |
-| journald + JSONL/text under `/var/log/entropy-guard/`; stdout in the foreground | pipes, sockets, mmap, io_uring `write_iter` |
+| journald + JSONL/text under `/var/log/entropy-guard/`; stdout in the foreground | Shannon on mmap stores, io_uring `write_iter`, or splice |
 | Regular files only | Blocking unless `--lsm-deny` / `--freeze-deny` names a tgid |
 
 Stack: **C + libbpf** (clang BPF backend + libbpf loader).
@@ -56,8 +56,10 @@ Sampling entropy needs the **write buffer**. LSM file hooks (`security_file_perm
 - **Entropy (always):** `fentry/vfs_write` — covers `write()` / `pwrite()`. `fentry/vfs_iter_write` covers `writev` / `pwritev` / `pwritev2` (the first iovec is sampled; the whole iter length counts). A per-CPU owner flag skips `vfs_iter_write` while the same task is inside `vfs_write`, so a kernel that nests them is not counted twice. Log-only, never returns `-EPERM`.
 - **Path scope:** `fentry/security_file_permission` walks dentry ancestors by host dev+inode (`bpf_loop`, depth 24). It does not use `bpf_d_path`.
 - **Deny path (attached, observe-only):** BPF LSM `lsm/file_permission` (kernel `security_file_permission`), `lsm/inode_unlink`, `lsm/inode_rename`. Logs deniable events. Does **not** return `-EPERM` unless `--lsm-deny --lsm-deny-tgid PID` (off by default; blanket deny is refused).
+- **Open and overwrite (observe-only):** BPF LSM `lsm/file_open` records a regular-file open (1s per-tgid cooldown unless `--lsm-every`) and remembers a read of that inode by that tgid and `start_boottime`. A later `MAY_WRITE` or writable shared `mmap` of the same inode within 60s emits `read_overwrite`. Open itself does not score. A reused tgid does not inherit the previous process's read.
+- **mmap (observe-only):** BPF LSM `lsm/mmap_file` logs `PROT_WRITE|MAP_SHARED` maps of regular files. Page-fault hooks are not used. Shannon still needs a write buffer, so mmap stores are identity only.
 
-Known coverage gaps (not blockers for a noise study): io_uring `write_iter`, `mmap` stores, NFS/SMB-specific paths. `mmap` and `splice` also leave a path-canary `tgid` at 0, because those paths do not enter `vfs_write`.
+io_uring writes and splice-to-file still take `security_file_permission`, so rewrite, ledger, and canary attribution already see them. Extra `io_write` / `do_splice` programs would add kernel-version-sensitive cost without a new monitor identity. Shannon of those writes stays a VFS-fentry gap. NFS/SMB-specific paths remain uncovered.
 
 ### BPF LSM: enable / disable
 
@@ -66,7 +68,7 @@ Default: LSM is **on**, observe-only.
 ```bash
 sudo ./entropy-guard                 # vfs_write entropy + LSM observe
 sudo ./entropy-guard --no-lsm        # disable LSM attach entirely
-sudo ./entropy-guard --lsm-every     # log every file_permission MAY_WRITE (default: 1s per tgid)
+sudo ./entropy-guard --lsm-every     # log every file_permission / open / mmap (default: 1s per tgid)
 # off-by-default deny, one kernel tgid only (the tgid= field in logs):
 sudo ./entropy-guard --lsm-deny --lsm-deny-tgid 12345
 ```
@@ -111,7 +113,7 @@ A small exec/fork/exit cache records binary path, parent tgid, and start time. A
 
 ## File ledger
 
-On rewrite (LSM `file_permission` MAY_WRITE), rename, unlink, and canary, userspace records `{tgid, inode, dev, path, op}` to `/var/log/entropy-guard/ledger.jsonl` (or `--log-dir`). Path is the basename from the LSM dentry, or the canary’s full path. The ledger is durable enough for a later undo; this tree does **not** snapshot or restore files. Rewrite records follow the same 1s per-tgid LSM cooldown unless `--lsm-every`.
+On rewrite (LSM `file_permission` MAY_WRITE), rename, unlink, canary, open, read-then-overwrite, and writable shared mmap, userspace records `{tgid, inode, dev, path, op}` to `/var/log/entropy-guard/ledger.jsonl` (or `--log-dir`). Path is the basename from the LSM dentry, or the canary’s full path. The ledger is durable enough for a later undo; this tree does **not** snapshot or restore files. Open, rewrite, overwrite, and mmap records follow the same 1s per-tgid LSM cooldown unless `--lsm-every`.
 
 ## Kernel requirements
 
@@ -162,7 +164,7 @@ make test
 | `tests/test_shannon` | Shannon sketch vs zeros, repeating byte, unique 0..255 (8.000), 50/50 (1.000), LCG high-entropy fixture vs independent `log2` | no |
 | `tests/test_window` | Per-tgid window math on fake per-write samples: write counts, byte totals, mean/max millibits, tgid isolation | no |
 | `tests/test_sample` | Balanced/detect/perf policy: which writes get Shannon | no |
-| `tests/test_score` | Rolling score math: entropy/rate weights, rate-only dampening, magic-flip weight (capped), LSM rewrite/rename/unlink, decay, warn vs action, canary, container/parent aggregates | no |
+| `tests/test_score` | Rolling score math: entropy/rate weights, rate-only dampening, magic-flip weight (capped), LSM rewrite/rename/unlink/open/overwrite/mmap, decay, warn vs action, canary, container/parent aggregates | no |
 | `tests/test_canary` | Distinctive name check, inode+dev match, temp-dir create does not self-trip, write trip after arm | no |
 | `tests/test_freeze` | Self-skip and dry-run (does not SIGSTOP other processes) | no |
 | `tests/test_magic` | Header classify (PDF, JPEG, PNG, ZIP, ELF, …) and flip rules: type change, high-entropy unknown, zero-fill does not erase | no |
@@ -171,8 +173,8 @@ make test
 | `tests/test_pwritev2` | `pwritev2` of two iovecs; the sampler keeps the first 256 bytes of the first segment | no |
 | `tests/test_telemetry` | Per-tgid window series, warn/action/magic counts, Prometheus text, same-ktime merge, process-cache and ledger gauges | no |
 | `tests/test_proc` | Process cache put/get, exit tombstone, `/proc` seed of self, slot cap | no |
-| `tests/test_ledger` | Ledger ops, top-tgid rank, LSM unlink mapping, JSONL durability | no |
-| `tests/test_bpf_load` | `bpf_object__load` of the embedded CO-RE object (verifier), including `eg_file_permission`, `entropy_vfs_iter_write`, and the exec/fork/exit cache programs. **No fentry attach.** | BTF + privilege; otherwise **SKIP** (exit 0) |
+| `tests/test_ledger` | Ledger ops, top-tgid rank, LSM unlink/open/overwrite/mmap mapping, JSONL durability | no |
+| `tests/test_bpf_load` | `bpf_object__load` of the embedded CO-RE object (verifier), including `eg_file_permission`, `eg_file_open`, `eg_mmap_file`, `entropy_vfs_iter_write`, and the exec/fork/exit cache programs. **No fentry attach.** | BTF + privilege; otherwise **SKIP** (exit 0) |
 | `make smoke` / `scripts/smoke.sh` | Attach `fentry/vfs_write`, benign `dd` from `/dev/urandom` and `/dev/zero` | BTF **and** root (or `CAP_BPF`+`CAP_PERFMON`). SKIP if missing |
 | `make smoke-podman` / `scripts/smoke-podman.sh` | Dry-run only. Rootless and, with passwordless sudo, rootful podman: postgres and nginx, own layer, named volume, bind mount, dummy `urandom` overwrite and rename to `.locked`. Requires a `container_id` on the log when podman runs. Skips with exit 0 when `podman` is missing | podman; does not pass `--freeze` |
 | `scripts/smoke-lsm.sh` | Observe-only LSM events, then a scoped `--lsm-deny` tgid | BTF, root, and BPF LSM. Not required for `make test` |
@@ -229,7 +231,9 @@ Each entropy window and each LSM event updates a per-tgid rolling integer. Decay
 | `entropy_max` only | max hot, mean not | 12 (not separately flagged) |
 | `write_rate` | `writes` ≥ `--writes-hot` **8** | **15** with entropy in the same window; **¼** of that when the window is rate-only |
 | `inode_rate` | `unique_inodes` ≥ `--inodes-hot` **4** | **15** with entropy; **¼** when rate-only |
-| `rewrite` | LSM `file_permission` MAY_WRITE/APPEND (existing-file rewrite proxy) | **6** |
+| `rewrite` | LSM `file_permission` MAY_WRITE/APPEND (existing-file rewrite proxy) | `--weight-rewrite` **6** |
+| `read_overwrite` | same tgid read that inode, then wrote or mapped it writable within 60s | `--weight-read-overwrite` **12** |
+| `mmap` | LSM `mmap_file` with `PROT_WRITE` and `MAP_SHARED` | `--weight-mmap` **6** |
 | `rename` | LSM rename, same extension | **4** |
 | `rename_ext` | LSM rename, last `.suffix` changed (names copied on the rename hook only) | **18** |
 | `unlink` | LSM unlink | **8** |
@@ -237,7 +241,7 @@ Each entropy window and each LSM event updates a per-tgid rolling integer. Decay
 | `magic` | recognised header flipped this window (see below); at most **3** flips count | `--weight-magic` **25** each |
 | `canary` | LSM or path touch of a decoy | **1000** (always action) |
 
-Thresholds: `--score-warn` **40** (log `level=warn`), `--score-action` **80** (log `level=action`, then freeze path). **Action requires an entropy signal or a canary.** Rename, unlink, and rewrite add nothing until a window has carried entropy, and a score that is only metadata or write-rate stays at warn. Process name, container name, and image are not exemptions: a writer whose `comm` is `postgres` still scores rename and unlink once entropy has been seen. To quiet a real database, use `--allow-exe` of that binary or `--allow-container id=<full id>:nofreeze`. JSONL `signals=` lists which bits contributed to the crossing. One magic flip (25) stays under warn; three (75) stay under action unless entropy or rate also add points. Tune weights if warn is too chatty on backups or compiles.
+Thresholds: `--score-warn` **40** (log `level=warn`), `--score-action` **80** (log `level=action`, then freeze path). **Action requires an entropy signal or a canary.** Rename, unlink, rewrite, read-then-overwrite, and mmap add nothing until a window has carried entropy, and a score that is only metadata or write-rate stays at warn. A plain `file_open` does not score. Process name, container name, and image are not exemptions: a writer whose `comm` is `postgres` still scores rename and unlink once entropy has been seen. To quiet a real database, use `--allow-exe` of that binary or `--allow-container id=<full id>:nofreeze`. JSONL `signals=` lists which bits contributed to the crossing. One magic flip (25) stays under warn; three (75) stay under action unless entropy or rate also add points. Tune weights if warn is too chatty on backups or compiles.
 
 Per-tgid scores also fold into a **container** aggregate (cgroup id) and a **parent** or **session** aggregate (parent tgid, else pgrp). A fork-per-file job that keeps each tgid under warn still crosses warn/action on the group. Those events set `agg=` and `members=` (member tgids). The freeze target is the container cgroup when `--cgroup-freeze` can name it, otherwise the parent; dry-run by default.
 
@@ -296,7 +300,7 @@ JSONL and journald stay the source of truth (one object per window, magic flip, 
 - up to 8 recent windows per tgid (`idx` 0 is oldest): entropy max, bytes, writes, magic flips
 - last few magic-flip examples (tgid, inode, from, to)
 
-Prometheus names look like `entropy_guard_windows_total`, `entropy_guard_high_entropy_windows_total` (threshold `--high-entropy-bits`, default **7.0** millibits 7000 — not 7.5; a 256-byte sample of random data typically sits around 7.1–7.5 and only hits 8.000 if every byte value appears once), `entropy_guard_tgid_score` and `entropy_guard_container_score` (gauges 0–100, top eight), `entropy_guard_freezes_denied_total{reason=}`, `entropy_guard_ringbuf_drops_total`, `entropy_guard_ringbuf_lag_bytes` (**gauge**), `entropy_guard_uptime_seconds`, `entropy_guard_last_update_timestamp_seconds`, `entropy_guard_metrics_last_scrape_timestamp_seconds`, `entropy_guard_proc_cache_entries`, `entropy_guard_ledger_events_total` (and rewrite/rename/unlink/canary counters), `entropy_guard_ledger_tgid_ops` (top eight tgids), and `entropy_guard_tgid_series_entropy_max_mbit{tgid,comm,idx}` with `idx` 0 oldest. Label cardinality for those series is capped at eight. Paths and inodes are not metric labels. The ring keeps 32 tgids. A second emit of the same window (the escalate re-emit) updates that series point instead of counting it twice, and the score for that window is replaced rather than added. `/metrics` is served on its own thread with short read and write deadlines, so a client that stops reading cannot stall the ring-buffer loop.
+Prometheus names look like `entropy_guard_windows_total`, `entropy_guard_high_entropy_windows_total` (threshold `--high-entropy-bits`, default **7.0** millibits 7000 — not 7.5; a 256-byte sample of random data typically sits around 7.1–7.5 and only hits 8.000 if every byte value appears once), `entropy_guard_tgid_score` and `entropy_guard_container_score` (gauges 0–100, top eight), `entropy_guard_freezes_denied_total{reason=}`, `entropy_guard_ringbuf_drops_total`, `entropy_guard_ringbuf_lag_bytes` (**gauge**), `entropy_guard_uptime_seconds`, `entropy_guard_last_update_timestamp_seconds`, `entropy_guard_metrics_last_scrape_timestamp_seconds`, `entropy_guard_proc_cache_entries`, `entropy_guard_ledger_events_total` (and rewrite/rename/unlink/canary/open/read_overwrite/mmap counters), `entropy_guard_ledger_tgid_ops` (top eight tgids), and `entropy_guard_tgid_series_entropy_max_mbit{tgid,comm,idx}` with `idx` 0 oldest. Label cardinality for those series is capped at eight. Paths and inodes are not metric labels. The ring keeps 32 tgids. A second emit of the same window (the escalate re-emit) updates that series point instead of counting it twice, and the score for that window is replaced rather than added. `/metrics` is served on its own thread with short read and write deadlines, so a client that stops reading cannot stall the ring-buffer loop.
 
 ## Canary files (decoys)
 
@@ -309,7 +313,7 @@ Prometheus names look like `entropy_guard_windows_total`, `entropy_guard_high_en
 
 entropy-guard records inode and the kernel device id (`major << 20 | minor`, not the glibc `st_dev` encoding). A hit is the same inode and either the same device or the same basename. When the process may use fanotify, a close or modify also records the writer tgid. Otherwise inotify and stat still trip the path, and the tgid may be 0 until an LSM event names it. A path trip with a tgid scores that tgid. Files are created and snapshotted first; watches are armed afterwards, and events from the daemon tgid are ignored, so startup does not trip the decoys. Files are removed on process exit.
 
-A canary overrides a comm-only ignore. An exe or cgroup ignore, and `--allow-container` ignore, still suppress the trip, and `nofreeze` still means no `SIGSTOP`. The write hook records the tgid that wrote a canary inode, so an inotify path trip can name that tgid. `mmap` and `splice` do not enter `vfs_write`, so those trips stay at tgid 0.
+A canary overrides a comm-only ignore. An exe or cgroup ignore, and `--allow-container` ignore, still suppress the trip, and `nofreeze` still means no `SIGSTOP`. The write hook records the tgid that wrote a canary inode, so an inotify path trip can name that tgid. LSM `mmap_file` also names a writable shared map of a canary. A mere `file_open` of a decoy does not trip and does not record that opener as the writer. `splice` can still leave tgid 0 when the path never enters `vfs_write`.
 
 Put canaries in directories Rob actually cares about (home, documents), not only `/tmp`, so a real encryptor would hit them. They are decoys; do not store secrets in them. Indexers that rewrite files in those dirs can false-trip — start without `--freeze`.
 
@@ -377,7 +381,7 @@ src/bpf/shannon.h         # histogram + Q16.16 Shannon (probe + tests)
 src/bpf/magic.h           # header classify + flip decision (probe + tests)
 src/bpf/scope.h           # path/process allowlist match (probe + tests)
 src/bpf/proc.h            # exec/fork/exit identity record
-src/bpf/lsm.bpf.c         # BPF LSM observe-only (future -EPERM)
+src/bpf/lsm.bpf.c         # BPF LSM observe-only (future -EPERM; open/mmap never deny)
 src/bpf/lsm.h             # LSM event / config
 src/bpf/log2_q16.h        # Q16.16 log2 table
 src/userspace/entropy-guard.c

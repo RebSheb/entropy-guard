@@ -7,6 +7,10 @@
  * entropy.bpf.c. These programs log deniable events and can return -EPERM
  * later for tgids present in deny_tgids when userspace sets deny=1.
  *
+ * Extra observe-only hooks: file_open (and an in-kernel read-open map),
+ * read-then-overwrite when that tgid later writes the same inode, and
+ * mmap_file for PROT_WRITE|MAP_SHARED. New hooks never return -EPERM.
+ *
  * Needs CONFIG_BPF_LSM=y and bpf on the active LSM list
  * (/sys/kernel/security/lsm; some distros need lsm=...,bpf on the cmdline).
  */
@@ -50,6 +54,7 @@ struct path___eg {
 } __attribute__((preserve_access_index));
 
 struct file___eg {
+	unsigned int f_mode;
 	struct inode___eg *f_inode;
 	struct path___eg f_path;
 } __attribute__((preserve_access_index));
@@ -107,6 +112,15 @@ static __always_inline __u8 eg_in_userns(void)
 #ifndef MAY_APPEND
 #define MAY_APPEND 0x00000008
 #endif
+#ifndef FMODE_READ
+#define FMODE_READ LSM_FMODE_READ
+#endif
+#ifndef PROT_WRITE
+#define PROT_WRITE LSM_PROT_WRITE
+#endif
+#ifndef MAP_SHARED
+#define MAP_SHARED LSM_MAP_SHARED
+#endif
 
 #define LSM_EPERM 1
 #define LSM_PERM_COOLDOWN_NS 1000000000ULL
@@ -130,6 +144,42 @@ struct {
 	__type(key, __u32);
 	__type(value, __u64);
 } lsm_perm_last SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u32);
+	__type(value, __u64);
+} lsm_open_last SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u32);
+	__type(value, __u64);
+} lsm_mmap_last SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u32);
+	__type(value, __u64);
+} lsm_rwo_last SEC(".maps");
+
+struct eg_read_key {
+	__u32 tgid;
+	__u32 dev;
+	__u64 ino;
+	__u64 start_ns; /* task start_boottime; tgid reuse must not inherit a read */
+};
+
+/* tgid+start+inode opened for read. A later write of that inode is overwrite. */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 8192);
+	__type(key, struct eg_read_key);
+	__type(value, __u64);
+} read_opens SEC(".maps");
 
 /* tgid -> expiry (bpf_ktime_get_ns). 0 means until userspace deletes it.
  * Missing key matches nobody. Several tgids can be denied at once.
@@ -308,19 +358,101 @@ static __always_inline void emit_lsm(struct inode___eg *inode,
 	bpf_ringbuf_submit(e, 0);
 }
 
+static __always_inline int cooled_tgid(void *map, const struct lsm_cfg *cfg,
+				      __u32 tgid)
+{
+	__u64 now, *last;
+
+	if (cfg && cfg->log_every)
+		return 0;
+	now = bpf_ktime_get_ns();
+	last = bpf_map_lookup_elem(map, &tgid);
+	if (last && now - *last < LSM_PERM_COOLDOWN_NS)
+		return 1;
+	bpf_map_update_elem(map, &tgid, &now, BPF_ANY);
+	return 0;
+}
+
+static __always_inline __u64 eg_task_start_ns(void)
+{
+	struct task_struct___eg *t = (void *)bpf_get_current_task_btf();
+
+	if (!t || !bpf_core_field_exists(t->start_boottime))
+		return 0;
+	return BPF_CORE_READ(t, start_boottime);
+}
+
+static __always_inline void fill_read_key(struct eg_read_key *k,
+					  struct inode___eg *inode, __u32 tgid)
+{
+	k->tgid = tgid;
+	k->ino = inode ? BPF_CORE_READ(inode, i_ino) : 0;
+	k->dev = inode ? (__u32)BPF_CORE_READ(inode, i_sb, s_dev) : 0;
+	k->start_ns = eg_task_start_ns();
+}
+
+static __always_inline void note_read_open(struct inode___eg *inode, __u32 tgid)
+{
+	struct eg_read_key k = {};
+	__u64 now;
+
+	if (!inode || tgid == 0)
+		return;
+	fill_read_key(&k, inode, tgid);
+	now = bpf_ktime_get_ns();
+	bpf_map_update_elem(&read_opens, &k, &now, BPF_ANY);
+}
+
+/* 1 if this tgid read the inode within the TTL. Does not consume the key. */
+static __always_inline int saw_read_open(struct inode___eg *inode, __u32 tgid)
+{
+	struct eg_read_key k = {};
+	__u64 *prev, now;
+
+	if (!inode || tgid == 0)
+		return 0;
+	fill_read_key(&k, inode, tgid);
+	prev = bpf_map_lookup_elem(&read_opens, &k);
+	if (!prev)
+		return 0;
+	now = bpf_ktime_get_ns();
+	if (now < *prev || now - *prev > LSM_READ_OPEN_TTL_NS) {
+		bpf_map_delete_elem(&read_opens, &k);
+		return 0;
+	}
+	return 1;
+}
+
+static __always_inline void drop_read_open(struct inode___eg *inode, __u32 tgid)
+{
+	struct eg_read_key k = {};
+
+	if (!inode || tgid == 0)
+		return;
+	fill_read_key(&k, inode, tgid);
+	bpf_map_delete_elem(&read_opens, &k);
+}
+
+static __always_inline void maybe_read_overwrite(struct inode___eg *inode,
+						 __u32 mask,
+						 const struct lsm_cfg *cfg,
+						 __u32 tgid,
+						 struct dentry___eg *d)
+{
+	if (!saw_read_open(inode, tgid))
+		return;
+	if (cooled_tgid(&lsm_rwo_last, cfg, tgid))
+		return;
+	emit_lsm(inode, NULL, LSM_OP_READ_OVERWRITE, mask, 0, d, NULL);
+	drop_read_open(inode, tgid);
+}
+
 static __always_inline void log_file_perm(struct inode___eg *inode, __u32 mask,
 					  const struct lsm_cfg *cfg, __u32 tgid,
 					  int denied, struct dentry___eg *d)
 {
-	__u64 now, *last;
-
-	if (cfg && !cfg->log_every) {
-		now = bpf_ktime_get_ns();
-		last = bpf_map_lookup_elem(&lsm_perm_last, &tgid);
-		if (last && now - *last < LSM_PERM_COOLDOWN_NS)
-			return;
-		bpf_map_update_elem(&lsm_perm_last, &tgid, &now, BPF_ANY);
-	}
+	if (cooled_tgid(&lsm_perm_last, cfg, tgid))
+		return;
 	emit_lsm(inode, NULL, LSM_OP_FILE_PERMISSION, mask, denied, d, NULL);
 }
 
@@ -350,7 +482,78 @@ int BPF_PROG(eg_file_permission, struct file *file, int mask)
 	denied = should_deny(cfg, tgid);
 	log_file_perm(inode, (__u32)mask, cfg, tgid, denied,
 		      BPF_CORE_READ(f, f_path.dentry));
+	maybe_read_overwrite(inode, (__u32)mask, cfg, tgid,
+			     BPF_CORE_READ(f, f_path.dentry));
 	return lsm_ret(denied);
+}
+
+SEC("lsm/file_open")
+int BPF_PROG(eg_file_open, struct file *file)
+{
+	const struct lsm_cfg *cfg;
+	struct file___eg *f = (struct file___eg *)file;
+	struct inode___eg *inode;
+	__u64 pid_tgid;
+	__u32 tgid, mode;
+
+	if (!f)
+		return 0;
+
+	cfg = cfg_get();
+	pid_tgid = bpf_get_current_pid_tgid();
+	tgid = pid_tgid >> 32;
+	if (cfg && cfg->skip_tgid && cfg->skip_tgid == tgid)
+		return 0;
+
+	inode = BPF_CORE_READ(f, f_inode);
+	if (!is_reg(inode))
+		return 0;
+
+	mode = 0;
+	if (bpf_core_field_exists(f->f_mode))
+		mode = BPF_CORE_READ(f, f_mode);
+	if (mode & FMODE_READ)
+		note_read_open(inode, tgid);
+
+	if (!cooled_tgid(&lsm_open_last, cfg, tgid))
+		emit_lsm(inode, NULL, LSM_OP_FILE_OPEN, mode, 0,
+			 BPF_CORE_READ(f, f_path.dentry), NULL);
+	return 0;
+}
+
+SEC("lsm/mmap_file")
+int BPF_PROG(eg_mmap_file, struct file *file, unsigned long reqprot,
+	     unsigned long prot, unsigned long flags)
+{
+	const struct lsm_cfg *cfg;
+	struct file___eg *f = (struct file___eg *)file;
+	struct inode___eg *inode;
+	__u64 pid_tgid;
+	__u32 tgid;
+
+	(void)reqprot;
+	if (!f)
+		return 0;
+	/* Hook is file, reqprot, prot, flags. MAP_PRIVATE ELF maps are not stores. */
+	if (!(prot & PROT_WRITE) || !(flags & MAP_SHARED))
+		return 0;
+
+	cfg = cfg_get();
+	pid_tgid = bpf_get_current_pid_tgid();
+	tgid = pid_tgid >> 32;
+	if (cfg && cfg->skip_tgid && cfg->skip_tgid == tgid)
+		return 0;
+
+	inode = BPF_CORE_READ(f, f_inode);
+	if (!is_reg(inode))
+		return 0;
+
+	if (!cooled_tgid(&lsm_mmap_last, cfg, tgid))
+		emit_lsm(inode, NULL, LSM_OP_MMAP_FILE, (__u32)prot, 0,
+			 BPF_CORE_READ(f, f_path.dentry), NULL);
+	maybe_read_overwrite(inode, (__u32)prot, cfg, tgid,
+			     BPF_CORE_READ(f, f_path.dentry));
+	return 0;
 }
 
 SEC("lsm/inode_unlink")

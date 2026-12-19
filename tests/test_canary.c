@@ -52,6 +52,7 @@ static void test_inode_match(void)
 
 	CHECK(canary_match_inode(&set, 4242, 0, 0, NULL) == &set.items[0],
 	      "dev 0 on event still matches");
+	CHECK_EQ_U(set.items[0].last_tgid, 99); /* tgid 0 must not clear or replace */
 	CHECK(canary_match_inode(&set, 1, 0x1234, 0, NULL) == NULL, "wrong ino");
 	CHECK(canary_match_inode(&set, 4242, 0x9999, 0, NULL) == NULL, "wrong dev");
 	CHECK(canary_match_inode(&set, 4242, 0x9999, 0,

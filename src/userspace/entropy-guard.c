@@ -90,6 +90,8 @@ enum {
 	OPT_WEIGHT_RENAME_EXT,
 	OPT_WEIGHT_UNLINK,
 	OPT_WEIGHT_UNLINK_HOT,
+	OPT_WEIGHT_READ_OVERWRITE,
+	OPT_WEIGHT_MMAP,
 	OPT_CANARY_DIR,
 	OPT_CANARY_COUNT,
 	OPT_FREEZE,
@@ -961,10 +963,15 @@ static void on_lsm_score(void *user, const struct lsm_event *e)
 	if (!e || e->tgid == self_tgid)
 		return;
 
-	c = canary_match_inode(&g_ctx.canaries, e->inode, e->dev, e->tgid,
-			       e->name[0] ? e->name : NULL);
-	if (c)
-		trip_canary(c, e->tgid, e->comm, "lsm");
+	/* A mere open of a decoy is not a trip and must not stamp last_tgid.
+	 * canary_match_inode records the tgid even when the caller skips the trip.
+	 */
+	if (e->op != LSM_OP_FILE_OPEN) {
+		c = canary_match_inode(&g_ctx.canaries, e->inode, e->dev, e->tgid,
+				       e->name[0] ? e->name : NULL);
+		if (c)
+			trip_canary(c, e->tgid, e->comm, "lsm");
+	}
 
 	(void)ledger_from_lsm(&g_ledger, e);
 	{
@@ -976,6 +983,12 @@ static void on_lsm_score(void *user, const struct lsm_event *e)
 			lop = LEDGER_OP_RENAME;
 		else if (e->op == LSM_OP_INODE_UNLINK)
 			lop = LEDGER_OP_UNLINK;
+		else if (e->op == LSM_OP_FILE_OPEN)
+			lop = LEDGER_OP_OPEN;
+		else if (e->op == LSM_OP_READ_OVERWRITE)
+			lop = LEDGER_OP_READ_OVERWRITE;
+		else if (e->op == LSM_OP_MMAP_FILE)
+			lop = LEDGER_OP_MMAP;
 		if (lop) {
 			telem_lock();
 			telemetry_on_ledger(&g_telem, e->tgid, e->inode, e->dev, lop,
@@ -1218,7 +1231,7 @@ static void usage(const char *argv0)
 		"      --escalate-bits X    Every-write Shannon after a sample >= X bits/byte (default 6.0; 0 = never)\n"
 		"      --sample-all         Shannon every vfs_write (same as --profile detect)\n"
 		"      --no-lsm             Do not attach BPF LSM (vfs_write entropy only)\n"
-		"      --lsm-every          Log every file_permission MAY_WRITE (default: 1s/tgid)\n"
+		"      --lsm-every          Log every LSM file_permission/open/mmap (default: 1s/tgid)\n"
 		"      --lsm-deny           Return -EPERM (off by default; requires --lsm-deny-tgid)\n"
 		"      --lsm-deny-tgid PID  Kernel tgid to deny (from logs; blanket deny refused)\n"
 		"      --score-warn N       Rolling-score warn threshold (default 40)\n"
@@ -1235,6 +1248,8 @@ static void usage(const char *argv0)
 		"      --weight-rename-ext N Extension-changing rename (default 18)\n"
 		"      --weight-unlink N    Unlink (default 8)\n"
 		"      --weight-unlink-hot N Unlink after high-entropy (default 22)\n"
+		"      --weight-read-overwrite N  Read-then-overwrite (default 12)\n"
+		"      --weight-mmap N      Writable shared mmap (default 6)\n"
 		"      --canary-dir PATH    Plant decoy canaries (repeatable; not real files)\n"
 		"      --canary-count N     Canaries per --canary-dir (default 2)\n"
 		"      --freeze             SIGSTOP tgid on action/canary (default: log would-freeze)\n"
@@ -1354,6 +1369,8 @@ int main(int argc, char **argv)
 		{ "weight-rename-ext", required_argument, NULL, OPT_WEIGHT_RENAME_EXT },
 		{ "weight-unlink", required_argument, NULL, OPT_WEIGHT_UNLINK },
 		{ "weight-unlink-hot", required_argument, NULL, OPT_WEIGHT_UNLINK_HOT },
+		{ "weight-read-overwrite", required_argument, NULL, OPT_WEIGHT_READ_OVERWRITE },
+		{ "weight-mmap", required_argument, NULL, OPT_WEIGHT_MMAP },
 		{ "canary-dir", required_argument, NULL, OPT_CANARY_DIR },
 		{ "canary-count", required_argument, NULL, OPT_CANARY_COUNT },
 		{ "freeze", no_argument, NULL, OPT_FREEZE },
@@ -1562,6 +1579,12 @@ int main(int argc, char **argv)
 			break;
 		case OPT_WEIGHT_UNLINK_HOT:
 			g_ctx.score.w_unlink_hot = (__u32)strtoul(optarg, NULL, 10);
+			break;
+		case OPT_WEIGHT_READ_OVERWRITE:
+			g_ctx.score.w_read_overwrite = (__u32)strtoul(optarg, NULL, 10);
+			break;
+		case OPT_WEIGHT_MMAP:
+			g_ctx.score.w_mmap = (__u32)strtoul(optarg, NULL, 10);
 			break;
 		case OPT_CANARY_DIR:
 			if (n_canary_dirs >= MAX_CANARY_DIRS) {
@@ -2139,8 +2162,9 @@ int main(int argc, char **argv)
 			__u32 tgid = hit->last_tgid;
 
 			/* inotify has no writer. The write hook recorded one
-			 * when it sampled the canary inode. mmap and splice
-			 * still leave tgid 0: those paths do not enter vfs_write.
+			 * when it sampled the canary inode. mmap_file LSM can
+			 * also name the writer. splice may still leave tgid 0
+			 * when the path never enters vfs_write or LSM.
 			 */
 			if (tgid == self_tgid)
 				continue;
