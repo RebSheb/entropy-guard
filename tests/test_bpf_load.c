@@ -70,7 +70,11 @@ int main(void)
 	prog = bpf_object__find_program_by_name(obj, "entropy_vfs_write");
 	if (!prog ||
 	    !bpf_object__find_program_by_name(obj, "eg_file_permission") ||
-	    !bpf_object__find_program_by_name(obj, "entropy_vfs_iter_write")) {
+	    !bpf_object__find_program_by_name(obj, "entropy_vfs_iter_write") ||
+	    !bpf_object__find_program_by_name(obj, "entropy_task_exec") ||
+	    !bpf_object__find_program_by_name(obj, "entropy_task_fork") ||
+	    !bpf_object__find_program_by_name(obj, "entropy_task_exit") ||
+	    !bpf_object__find_program_by_name(obj, "entropy_kernel_tgid")) {
 		fprintf(stderr, "FAIL: expected BPF programs missing\n");
 		bpf_object__close(obj);
 		return 1;
@@ -82,7 +86,8 @@ int main(void)
 	    !bpf_object__find_map_by_name(obj, "scope_cfg") ||
 	    !bpf_object__find_map_by_name(obj, "magic_cache") ||
 	    !bpf_object__find_map_by_name(obj, "ino_rules") ||
-	    !bpf_object__find_map_by_name(obj, "canary_writer")) {
+	    !bpf_object__find_map_by_name(obj, "canary_writer") ||
+	    !bpf_object__find_map_by_name(obj, "proc_ident")) {
 		fprintf(stderr, "FAIL: expected maps missing\n");
 		bpf_object__close(obj);
 		return 1;
