@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: Dual BSD/GPL */
 
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+
+#include <bpf/bpf.h>
+#include <linux/bpf.h>
 
 #include "proc_cache.h"
 #include "check.h"
@@ -73,10 +77,75 @@ static void test_slot_cap(void)
 	CHECK_EQ_U(proc_cache_count(&c), PROC_CACHE_SLOTS);
 }
 
+static void test_proc_fs_skip(void)
+{
+	struct proc_cache c;
+	__u32 tgid = (__u32)getpid();
+
+	proc_cache_init(&c);
+	proc_cache_set_proc_fs(&c, 0);
+	CHECK(proc_cache_resolve(&c, tgid) == NULL, "no /proc when ids differ");
+	CHECK_EQ_U(proc_cache_seed_proc(&c), 0);
+}
+
+static void test_resolve_rereads_map(void)
+{
+	struct proc_cache c;
+	struct eg_proc_ident old, now, got;
+	const struct eg_proc_ident *hit;
+	int fd;
+	__u32 key = 42;
+
+	fd = bpf_map_create(BPF_MAP_TYPE_HASH, NULL, sizeof(__u32),
+			    sizeof(struct eg_proc_ident), 16, NULL);
+	if (fd < 0) {
+		printf("SKIP: bpf_map_create for proc cache refresh\n");
+		return;
+	}
+
+	proc_cache_init(&c);
+	proc_cache_bind_map(&c, fd);
+	proc_cache_set_proc_fs(&c, 0);
+
+	memset(&old, 0, sizeof(old));
+	old.tgid = 42;
+	old.start_ns = 100;
+	old.from_exec = 1;
+	memcpy(old.exe, "/usr/bin/old", 13);
+	CHECK(proc_cache_put(&c, &old) != NULL, "seed old ident");
+
+	memset(&now, 0, sizeof(now));
+	now.tgid = 42;
+	now.start_ns = 100;
+	now.from_exec = 1;
+	now.seen_ns = 2;
+	memcpy(now.exe, "/usr/bin/new", 13);
+	CHECK(bpf_map_update_elem(fd, &key, &now, BPF_ANY) == 0, "map exec");
+
+	hit = proc_cache_resolve(&c, 42);
+	CHECK(hit != NULL, "resolve after exec");
+	CHECK(hit && strcmp(hit->exe, "/usr/bin/new") == 0, "exe refreshed");
+
+	memset(&now, 0, sizeof(now));
+	now.tgid = 42;
+	now.start_ns = 200;
+	now.from_exec = 1;
+	memcpy(now.exe, "/usr/bin/reuse", 15);
+	CHECK(bpf_map_update_elem(fd, &key, &now, BPF_ANY) == 0, "map reuse");
+	hit = proc_cache_resolve(&c, 42);
+	CHECK(hit && strcmp(hit->exe, "/usr/bin/reuse") == 0, "tgid reuse");
+	CHECK(hit && hit->start_ns == 200, "reuse start_ns");
+
+	memset(&got, 0, sizeof(got));
+	close(fd);
+}
+
 int main(void)
 {
 	test_put_get_exit();
 	test_proc_self();
 	test_slot_cap();
+	test_proc_fs_skip();
+	test_resolve_rereads_map();
 	return check_finish("test_proc");
 }
