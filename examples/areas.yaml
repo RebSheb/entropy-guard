@@ -1,0 +1,202 @@
+# Area presets compiled to host policy. Same rules as --area.
+# Opt-in. Without --area or --policy every regular file is scored
+# and nobody is frozen.
+#
+#   sudo ./entropy-guard --area documents --area etc --area service-data --area scratch
+#   sudo ./entropy-guard --policy examples/areas.yaml
+#   ./entropy-guard policy --area documents
+#
+# Observe actions only. These rules do not name deny or freeze.
+# Freeze and deny stay off unless you pass the existing flags on
+# some other rule you wrote yourself.
+#
+# Order: scratch ignores, service-data ignores, /etc ignores, then
+# /etc and documents score. First match wins.
+#
+# Host paths and binaries. A container on this host is selected by
+# a cgroup scope prefix (libpod-, docker-, cri-containerd-,
+# containerd-, crio-) together with the postgres binary and data
+# directory. The host postgres rule has no cgroup selector. There
+# is no Kubernetes namespace, pod, or workload key. An exact
+# container id is a container: selector in a file you write.
+#
+# Scratch and motd path rules are path-only, so a canary under an
+# ignored parent still trips. Service and package-tool ignores also
+# name a binary, so a different program writing those trees scores.
+# Magic flips are part of the write window; hook any includes it.
+
+- name: scratch-tmp
+  hook: any
+  selector:
+    path: /tmp
+  action: ignore
+
+- name: scratch-vartmp
+  hook: any
+  selector:
+    path: /var/tmp
+  action: ignore
+
+- name: scratch-run
+  hook: any
+  selector:
+    path: /run
+  action: ignore
+
+- name: scratch-shm
+  hook: any
+  selector:
+    path: /dev/shm
+  action: ignore
+
+- name: scratch-cache
+  hook: any
+  selector:
+    path: /var/cache
+  action: ignore
+
+- name: scratch-log
+  hook: any
+  selector:
+    path: /var/log
+  action: ignore
+
+- name: service-postgres-libpod
+  hook: any
+  selector:
+    path: /var/lib/postgresql
+    binary: /usr/lib/postgresql/
+    cgroup: libpod-
+  action: ignore
+
+- name: service-postgres-docker
+  hook: any
+  selector:
+    path: /var/lib/postgresql
+    binary: /usr/lib/postgresql/
+    cgroup: docker-
+  action: ignore
+
+- name: service-postgres-cri-containerd
+  hook: any
+  selector:
+    path: /var/lib/postgresql
+    binary: /usr/lib/postgresql/
+    cgroup: cri-containerd-
+  action: ignore
+
+- name: service-postgres-containerd
+  hook: any
+  selector:
+    path: /var/lib/postgresql
+    binary: /usr/lib/postgresql/
+    cgroup: containerd-
+  action: ignore
+
+- name: service-postgres-crio
+  hook: any
+  selector:
+    path: /var/lib/postgresql
+    binary: /usr/lib/postgresql/
+    cgroup: crio-
+  action: ignore
+
+- name: service-postgres
+  hook: any
+  selector:
+    path: /var/lib/postgresql
+    binary: /usr/lib/postgresql/
+  action: ignore
+
+- name: service-postgres-bin
+  hook: any
+  selector:
+    path: /var/lib/postgresql
+    binary: /usr/bin/postgres
+  action: ignore
+
+- name: service-postgres-local
+  hook: any
+  selector:
+    path: /var/lib/postgresql
+    binary: /usr/local/bin/postgres
+  action: ignore
+
+- name: service-postgres-pgsql
+  hook: any
+  selector:
+    path: /var/lib/pgsql
+    binary: /usr/bin/postgres
+  action: ignore
+
+- name: service-mysql
+  hook: any
+  selector:
+    path: /var/lib/mysql
+    binary: /usr/sbin/mysqld
+  action: ignore
+
+- name: service-mariadb
+  hook: any
+  selector:
+    path: /var/lib/mysql
+    binary: /usr/sbin/mariadbd
+  action: ignore
+
+- name: service-redis
+  hook: any
+  selector:
+    path: /var/lib/redis
+    binary: /usr/bin/redis-server
+  action: ignore
+
+- name: etc-motd
+  hook: any
+  selector:
+    path: /etc/update-motd.d
+  action: ignore
+
+- name: etc-motd-exe
+  hook: any
+  selector:
+    binary: /etc/update-motd.d/
+  action: ignore
+
+- name: etc-apt
+  hook: any
+  selector:
+    path: /etc
+    binary: /usr/bin/apt
+  action: ignore
+
+- name: etc-apt-get
+  hook: any
+  selector:
+    path: /etc
+    binary: /usr/bin/apt-get
+  action: ignore
+
+- name: etc-dpkg
+  hook: any
+  selector:
+    path: /etc
+    binary: /usr/bin/dpkg
+  action: ignore
+
+- name: etc-watch
+  hook: any
+  selector:
+    path: /etc
+  action: score
+
+- name: documents-home
+  hook: any
+  selector:
+    path: /home
+  action: score
+
+- name: documents-root
+  hook: any
+  selector:
+    path: /root
+  action: score

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Dual BSD/GPL */
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -568,6 +569,358 @@ static void test_overlong_fd_path(void)
 	rmdir(base);
 }
 
+static int rule_equal(const struct eg_policy_rule *a,
+		     const struct eg_policy_rule *b)
+{
+	if (strcmp(a->name, b->name) != 0)
+		return 0;
+	if (a->hook != b->hook || a->action != b->action)
+		return 0;
+	if (a->has_path != b->has_path || a->has_binary != b->has_binary ||
+	    a->has_cgroup != b->has_cgroup || a->has_uid != b->has_uid ||
+	    a->has_container != b->has_container ||
+	    a->binary_prefix != b->binary_prefix || a->uid != b->uid)
+		return 0;
+	if (strcmp(a->path, b->path) != 0 || strcmp(a->binary, b->binary) != 0 ||
+	    strcmp(a->cgroup, b->cgroup) != 0 ||
+	    strcmp(a->container, b->container) != 0)
+		return 0;
+	return 1;
+}
+
+static const struct eg_policy_rule *rule_named(const struct policy_set *p,
+					      const char *name)
+{
+	unsigned i;
+
+	for (i = 0; i < p->nrules; i++) {
+		if (strcmp(p->rules[i].name, name) == 0)
+			return &p->rules[i];
+	}
+	return NULL;
+}
+
+static int rule_index(const struct policy_set *p, const char *name)
+{
+	unsigned i;
+
+	for (i = 0; i < p->nrules; i++) {
+		if (strcmp(p->rules[i].name, name) == 0)
+			return (int)i;
+	}
+	return -1;
+}
+
+static void test_cgroup_component_prefix(void)
+{
+	struct policy_set p;
+	struct policy_event ev;
+	struct policy_match m;
+	const char *yaml =
+		"- name: engine\n"
+		"  hook: write\n"
+		"  selector:\n"
+		"    cgroup: docker-\n"
+		"  action: nofreeze\n"
+		"- name: cgroupfs\n"
+		"  hook: write\n"
+		"  selector:\n"
+		"    cgroup: docker\n"
+		"  action: score\n";
+
+	policy_set_init(&p);
+	CHECK_EQ_U(policy_parse_buffer(&p, yaml), 0);
+
+	memset(&ev, 0, sizeof(ev));
+	ev.hook = EG_HOOK_WRITE;
+	ev.cgroup_path =
+		"/user.slice/user-1000.slice/user@1000.service/docker-abc.scope/container";
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 0, &m), 1);
+	CHECK(strcmp(m.name, "engine") == 0, "docker- matches docker-<id>.scope");
+
+	ev.cgroup_path = "0::/system.slice/notdocker-abc.scope";
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 0, &m), 0);
+	CHECK(!m.matched, "docker- is not a substring of notdocker-");
+
+	ev.cgroup_path = "/docker/0123456789abcdef";
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 0, &m), 1);
+	CHECK(strcmp(m.name, "cgroupfs") == 0,
+	      "bare docker matches a cgroupfs directory, not the scope prefix");
+
+	ev.cgroup_path = "/system.slice/docker-abc.scope";
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 0, &m), 1);
+	CHECK(strcmp(m.name, "engine") == 0, "scope prefix wins over the directory name");
+
+	policy_set_init(&p);
+	CHECK_EQ_U(policy_parse_buffer(&p,
+				       "- name: cgroupfs\n"
+				       "  hook: write\n"
+				       "  selector:\n"
+				       "    cgroup: docker\n"
+				       "  action: score\n"),
+		   0);
+	ev.cgroup_path = "/system.slice/docker-abc.scope";
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 0, &m), 0);
+	CHECK(!m.matched, "bare docker does not match docker-<id>.scope");
+	ev.cgroup_path = "/docker/0123456789abcdef";
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 0, &m), 1);
+}
+
+static void test_area_presets(void)
+{
+	struct policy_set compiled;
+	struct policy_set from_file;
+	struct policy_set swapped;
+	struct policy_event ev;
+	struct policy_match m;
+	const char *order_a[] = { "etc", "documents", "service", "scratch" };
+	const char *order_b[] = { "scratch", "home", "service-data", "/etc" };
+	const char *dup[] = { "documents", "home" };
+	const char *bad[] = { "namespace" };
+	const char *docs[] = { "documents" };
+	const char *etc_only[] = { "etc" };
+	const char *scratch_only[] = { "scratch" };
+	const char *service_only[] = { "service-data" };
+	const struct eg_policy_rule *r;
+	unsigned i;
+	const char *user_first =
+		"- name: keep-tmp-tool\n"
+		"  hook: write\n"
+		"  selector:\n"
+		"    path: /tmp\n"
+		"    binary: /usr/bin/rsync\n"
+		"  action: score\n";
+
+	CHECK(policy_area_id("home") == EG_AREA_DOCUMENTS, "home aliases documents");
+	CHECK(policy_area_id("service") == EG_AREA_SERVICE, "service aliases service-data");
+	CHECK(policy_area_id("/etc") == EG_AREA_ETC, "/etc aliases etc");
+	CHECK(policy_area_id("pod") < 0, "kubernetes-shaped name is not an area");
+	CHECK(strcmp(policy_area_name(EG_AREA_SERVICE), "service-data") == 0,
+	      "canonical service name");
+
+	policy_set_init(&compiled);
+	CHECK(policy_compile_areas(NULL, order_a, 1) == -EINVAL, "null set");
+	CHECK_EQ_U(policy_compile_areas(&compiled, NULL, 0), 0);
+	CHECK_EQ_U(compiled.nrules, 0);
+	CHECK(policy_compile_areas(&compiled, bad, 1) == -EINVAL, "unknown area");
+	CHECK(policy_compile_areas(&compiled, dup, 2) == -EEXIST, "alias is the same area");
+	CHECK_EQ_U(compiled.nrules, 0);
+
+	CHECK_EQ_U(policy_compile_areas(&compiled, order_a, 4), 0);
+	policy_set_init(&swapped);
+	CHECK_EQ_U(policy_compile_areas(&swapped, order_b, 4), 0);
+	CHECK_EQ_U(compiled.nrules, swapped.nrules);
+	CHECK(compiled.nrules > 0, "areas compile to rules");
+	for (i = 0; i < compiled.nrules; i++) {
+		CHECK(rule_equal(&compiled.rules[i], &swapped.rules[i]),
+		      "compile order is fixed, not flag order");
+		CHECK(compiled.rules[i].action == EG_ACT_IGNORE ||
+			      compiled.rules[i].action == EG_ACT_SCORE,
+		      "presets do not name deny or freeze");
+		CHECK(!compiled.rules[i].has_container,
+		      "presets do not select a container id");
+	}
+
+	policy_set_init(&from_file);
+	CHECK_EQ_U(policy_parse_file(&from_file, "examples/areas.yaml"), 0);
+	CHECK_EQ_U(from_file.nrules, compiled.nrules);
+	for (i = 0; i < compiled.nrules; i++) {
+		CHECK(rule_equal(&compiled.rules[i], &from_file.rules[i]),
+		      "examples/areas.yaml is the compiled policy");
+	}
+
+	r = rule_named(&compiled, "scratch-tmp");
+	CHECK(r && r->has_path && !r->has_binary && !r->has_cgroup && !r->has_uid,
+	      "scratch ignore is path-only");
+	CHECK(r && strcmp(r->path, "/tmp") == 0, "scratch path");
+	r = rule_named(&compiled, "service-postgres");
+	CHECK(r && r->binary_prefix && !r->has_cgroup,
+	      "host postgres rule has a binary prefix and no cgroup");
+	CHECK(r && strcmp(r->binary, "/usr/lib/postgresql") == 0,
+	      "trailing slash on the binary is a directory prefix");
+	r = rule_named(&compiled, "service-postgres-libpod");
+	CHECK(r && r->has_cgroup && strcmp(r->cgroup, "libpod-") == 0,
+	      "container postgres is selected by cgroup label");
+	CHECK(rule_index(&compiled, "scratch-tmp") >= 0 &&
+		      rule_index(&compiled, "scratch-tmp") <
+			      rule_index(&compiled, "service-postgres"),
+	      "scratch is compiled before service data");
+	CHECK(rule_index(&compiled, "etc-motd") >= 0 &&
+		      rule_index(&compiled, "etc-motd") <
+			      rule_index(&compiled, "etc-watch"),
+	      "motd ignore matches before /etc score");
+	CHECK(rule_index(&compiled, "etc-watch") >= 0 &&
+		      rule_index(&compiled, "etc-watch") <
+			      rule_index(&compiled, "documents-home"),
+	      "documents score is after /etc");
+
+	memset(&ev, 0, sizeof(ev));
+	ev.hook = EG_HOOK_REWRITE;
+	ev.path = "/home/rob/Documents/notes.pdf";
+	ev.binary = "/usr/bin/unknown-writer";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 1);
+	CHECK(strcmp(m.name, "documents-home") == 0, "documents scores a rewrite");
+	CHECK_EQ_U(m.action, EG_ACT_SCORE);
+	CHECK_EQ_U(m.effective, EG_ACT_SCORE);
+	CHECK(!m.inert, "score is live without freeze or deny flags");
+
+	ev.hook = EG_HOOK_WRITE;
+	ev.path = "/home/rob/Desktop/photo.jpg";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 1);
+	CHECK(strcmp(m.name, "documents-home") == 0,
+	      "desktop files under /home score, which is where magic flips are counted");
+
+	ev.hook = EG_HOOK_CANARY;
+	ev.path = "/root/Documents/Invoice.pdf";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 1);
+	CHECK(strcmp(m.name, "documents-root") == 0, "root documents score canaries");
+
+	ev.path = "/home2/rob/notes";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 0);
+	CHECK(!m.matched, "/home is not a prefix of /home2");
+
+	ev.hook = EG_HOOK_CANARY;
+	ev.path = "/tmp/Invoice-abcdef.pdf";
+	ev.binary = "/usr/bin/vim";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 1);
+	CHECK(strcmp(m.name, "scratch-tmp") == 0, "canary under /tmp matches scratch");
+	CHECK_EQ_U(m.action, EG_ACT_IGNORE);
+	r = rule_named(&compiled, m.name);
+	CHECK(r && r->has_path && !r->has_binary && !r->has_cgroup && !r->has_uid &&
+		      !r->has_container,
+	      "path-only scratch ignore does not hide the canary");
+
+	ev.hook = EG_HOOK_WRITE;
+	ev.path = "/tmp/eg-high";
+	ev.have_unique = 1;
+	ev.unique_inodes = 2;
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 0);
+	CHECK(!m.matched, "scratch ignore does not cover a mixed window");
+	ev.have_unique = 0;
+	ev.unique_inodes = 0;
+
+	ev.path = "/tmp2/file";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 0);
+	CHECK(!m.matched, "/tmp does not match /tmp2");
+
+	ev.path = "/var/cache/apt/archives/pkg.deb";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 1);
+	CHECK(strcmp(m.name, "scratch-cache") == 0, "cache is scratch");
+	ev.path = "/var/log/syslog";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 1);
+	CHECK(strcmp(m.name, "scratch-log") == 0, "logs are scratch");
+
+	ev.hook = EG_HOOK_WRITE;
+	ev.path = "/var/lib/postgresql/16/main/pg_wal/000000010000000000000001";
+	ev.binary = "/usr/lib/postgresql/16/bin/postgres";
+	ev.cgroup_path =
+		"/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-abcdef.scope/container";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 1);
+	CHECK(strcmp(m.name, "service-postgres-libpod") == 0,
+	      "podman postgres matches the cgroup rule");
+	CHECK_EQ_U(m.action, EG_ACT_IGNORE);
+
+	ev.cgroup_path = "/system.slice/docker-0123.scope";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 1);
+	CHECK(strcmp(m.name, "service-postgres-docker") == 0, "docker scope label");
+
+	ev.cgroup_path = "/user.slice/user-1000.slice/session-3.scope";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 1);
+	CHECK(strcmp(m.name, "service-postgres") == 0,
+	      "host postgres has no cgroup selector");
+
+	ev.binary = "/usr/lib/postgresql-evil/bin/postgres";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 0);
+	CHECK(!m.matched, "postgresql prefix does not match postgresql-evil");
+
+	ev.binary = "/tmp/encrypt";
+	ev.cgroup_path = "/system.slice/libpod-abcdef.scope";
+	ev.path = "/var/lib/postgresql/16/main/base/1/123";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 0);
+	CHECK(!m.matched, "another binary in a container still scores postgres data");
+	CHECK_EQ_U(m.effective, EG_ACT_SCORE);
+
+	ev.binary = "/usr/local/bin/postgres";
+	ev.cgroup_path =
+		"/user.slice/user-1000.slice/user@1000.service/libpod-abcdef.scope";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 1);
+	CHECK(strcmp(m.name, "service-postgres-local") == 0,
+	      "image binary still ignored on the data directory");
+
+	ev.binary = "/usr/bin/postgres";
+	ev.path = "/var/lib/pgsql/16/data/pg_wal/x";
+	ev.cgroup_path = "/user.slice/user-1000.slice/session-1.scope";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 1);
+	CHECK(strcmp(m.name, "service-postgres-pgsql") == 0, "pgsql data dir");
+
+	ev.path = "/var/lib/postgresql2/data";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 0);
+	CHECK(!m.matched, "postgresql is not a prefix of postgresql2");
+
+	ev.binary = "/usr/sbin/mysqld";
+	ev.path = "/var/lib/mysql/ib_logfile0";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 1);
+	CHECK(strcmp(m.name, "service-mysql") == 0, "mysql data");
+	ev.binary = "/usr/sbin/mariadbd";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 1);
+	CHECK(strcmp(m.name, "service-mariadb") == 0, "mariadb data");
+	ev.binary = "/usr/bin/redis-server";
+	ev.path = "/var/lib/redis/appendonly.aof";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 1);
+	CHECK(strcmp(m.name, "service-redis") == 0, "redis data");
+
+	ev.binary = "/usr/bin/apt-get";
+	ev.path = "/etc/apt/sources.list";
+	ev.cgroup_path = NULL;
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 1);
+	CHECK(strcmp(m.name, "etc-apt-get") == 0, "package tool writes under /etc are ignored");
+	ev.binary = "/usr/bin/vim";
+	ev.path = "/etc/hosts";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 1);
+	CHECK(strcmp(m.name, "etc-watch") == 0, "/etc is scored for other binaries");
+
+	ev.hook = EG_HOOK_CANARY;
+	ev.path = "/etc/update-motd.d/00-header";
+	ev.binary = "/etc/update-motd.d/00-header";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 1);
+	CHECK(strcmp(m.name, "etc-motd") == 0, "motd path ignore wins over the exe rule");
+	r = rule_named(&compiled, "etc-motd");
+	CHECK(r && r->has_path && !r->has_binary, "motd path ignore stays path-only");
+
+	policy_set_init(&compiled);
+	CHECK_EQ_U(policy_parse_buffer(&compiled, user_first), 0);
+	CHECK_EQ_U(policy_compile_areas(&compiled, scratch_only, 1), 0);
+	memset(&ev, 0, sizeof(ev));
+	ev.hook = EG_HOOK_WRITE;
+	ev.path = "/tmp/backup";
+	ev.binary = "/usr/bin/rsync";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 1);
+	CHECK(strcmp(m.name, "keep-tmp-tool") == 0,
+	      "a policy file rule matches before area presets");
+	ev.binary = "/usr/bin/dd";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 1);
+	CHECK(strcmp(m.name, "scratch-tmp") == 0, "other /tmp writers hit scratch");
+
+	policy_set_init(&compiled);
+	CHECK_EQ_U(policy_compile_areas(&compiled, docs, 1), 0);
+	CHECK(rule_named(&compiled, "documents-home") != NULL, "documents area");
+	CHECK(rule_named(&compiled, "scratch-tmp") == NULL, "documents does not pull scratch");
+
+	policy_set_init(&compiled);
+	CHECK_EQ_U(policy_compile_areas(&compiled, etc_only, 1), 0);
+	memset(&ev, 0, sizeof(ev));
+	ev.hook = EG_HOOK_WRITE;
+	ev.path = "/var/cache/apt/archives/x.deb";
+	ev.binary = "/usr/bin/apt-get";
+	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 0);
+	CHECK(!m.matched, "etc area does not ignore apt outside /etc");
+
+	policy_set_init(&compiled);
+	CHECK_EQ_U(policy_compile_areas(&compiled, service_only, 1), 0);
+	CHECK(rule_named(&compiled, "service-postgres") != NULL, "service area");
+	CHECK(rule_named(&compiled, "documents-home") == NULL, "service does not score home");
+}
+
 int main(void)
 {
 	test_parse_and_first_match();
@@ -580,5 +933,7 @@ int main(void)
 	test_file_load();
 	test_bind_tmp_inode();
 	test_overlong_fd_path();
+	test_cgroup_component_prefix();
+	test_area_presets();
 	return check_finish("test_policy");
 }
