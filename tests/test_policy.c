@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: Dual BSD/GPL */
 
+#include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "policy.h"
@@ -195,6 +198,46 @@ static void test_rejects(void)
 		"  selector:\n"
 		"    path: home/rob\n"
 		"  action: ignore\n";
+	const char *ignore_all =
+		"- name: drop-everything\n"
+		"  hook: write\n"
+		"  action: ignore\n";
+	const char *deny_root =
+		"- name: deny-root\n"
+		"  hook: write\n"
+		"  selector:\n"
+		"    path: /\n"
+		"  action: deny\n";
+	const char *dotdot =
+		"- name: escape\n"
+		"  hook: write\n"
+		"  selector:\n"
+		"    path: /home/../etc\n"
+		"  action: score\n";
+	const char *erange =
+		"- name: huge-cgroup\n"
+		"  hook: write\n"
+		"  selector:\n"
+		"    cgroup: 999999999999999999999999\n"
+		"  action: score\n";
+	const char *uid_erange =
+		"- name: huge-uid\n"
+		"  hook: write\n"
+		"  selector:\n"
+		"    uid: 999999999999999999999999\n"
+		"  action: score\n";
+	const char *ignore_root =
+		"- name: ignore-root\n"
+		"  hook: write\n"
+		"  selector:\n"
+		"    path: /\n"
+		"  action: ignore\n";
+	const char *freeze_root =
+		"- name: freeze-root\n"
+		"  hook: write\n"
+		"  selector:\n"
+		"    path: /\n"
+		"  action: freeze\n";
 
 	policy_set_init(&p);
 	CHECK(policy_parse_buffer(&p, blanket) != 0, "blanket deny refused");
@@ -204,6 +247,24 @@ static void test_rejects(void)
 	CHECK(policy_parse_buffer(&p, nohook) != 0, "hook is required");
 	policy_set_init(&p);
 	CHECK(policy_parse_buffer(&p, rel) != 0, "relative path refused");
+	policy_set_init(&p);
+	CHECK(policy_parse_buffer(&p, ignore_all) != 0,
+	      "selector-less ignore refused");
+	policy_set_init(&p);
+	CHECK(policy_parse_buffer(&p, deny_root) != 0, "path:/ deny refused");
+	policy_set_init(&p);
+	CHECK(policy_parse_buffer(&p, dotdot) != 0, "dot-dot path refused");
+	policy_set_init(&p);
+	CHECK(policy_parse_buffer(&p, erange) != 0, "cgroup id ERANGE refused");
+	policy_set_init(&p);
+	CHECK(policy_parse_buffer(&p, uid_erange) != 0, "uid ERANGE refused");
+	policy_set_init(&p);
+	CHECK(policy_parse_buffer(&p, ignore_root) != 0, "path:/ ignore refused");
+	policy_set_init(&p);
+	CHECK(policy_parse_buffer(&p, freeze_root) != 0, "path:/ freeze refused");
+	policy_set_init(&p);
+	CHECK(policy_parse_buffer(&p, "# comments only\n") != 0,
+	      "zero rules is an error");
 }
 
 static void test_no_policy_and_log(void)
@@ -223,6 +284,132 @@ static void test_no_policy_and_log(void)
 	CHECK_EQ_U(policy_parse_buffer(&p, sample_yaml), 0);
 	CHECK(policy_list(&p, list, sizeof(list)) == 3, "list names every rule");
 	CHECK(strstr(list, "documents-rewrite") != NULL, "list includes name");
+	CHECK(policy_list(&p, list, 8) == -ENOSPC, "short list buffer overflows");
+}
+
+static void test_normalize_and_cgroup(void)
+{
+	struct policy_set p;
+	struct policy_event ev;
+	struct policy_match m;
+	char norm[64];
+	const char *yaml =
+		"- name: slice\n"
+		"  hook: write\n"
+		"  selector:\n"
+		"    cgroup: user.slice\n"
+		"    path: /home//rob/Documents/\n"
+		"  action: score\n";
+
+	CHECK_EQ_U(policy_normalize_path(norm, sizeof(norm),
+					 "/home//rob/Documents/"),
+		   0);
+	CHECK(strcmp(norm, "/home/rob/Documents") == 0, "collapse and strip");
+	CHECK(policy_normalize_path(norm, sizeof(norm), "/home/./x") != 0,
+	      "dot component refused");
+
+	policy_set_init(&p);
+	CHECK_EQ_U(policy_parse_buffer(&p, yaml), 0);
+	CHECK(strcmp(p.rules[0].path, "/home/rob/Documents") == 0,
+	      "parsed path is normalized");
+
+	memset(&ev, 0, sizeof(ev));
+	ev.hook = EG_HOOK_WRITE;
+	ev.path = "/home/rob/Documents/a";
+	ev.cgroup_path = "/user.slice/user-1000.slice";
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 0, &m), 1);
+
+	ev.cgroup_path = "/user.slice2/foo";
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 0, &m), 0);
+	CHECK(!m.matched, "cgroup match is whole-component, not strstr");
+
+	ev.cgroup_path = "/user.slice/user-1000.slice";
+	ev.have_unique = 1;
+	ev.unique_inodes = 2;
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 0, &m), 0);
+	CHECK(!m.matched, "multi-inode write window skips path selector");
+}
+
+static int write_temp(char *path, size_t path_sz, const char *data, size_t n)
+{
+	int fd;
+
+	snprintf(path, path_sz, "/tmp/eg-policy-XXXXXX");
+	fd = mkstemp(path);
+	if (fd < 0)
+		return -1;
+	if (n && write(fd, data, n) != (ssize_t)n) {
+		close(fd);
+		unlink(path);
+		return -1;
+	}
+	close(fd);
+	return 0;
+}
+
+static void test_file_load(void)
+{
+	struct policy_set p;
+	char path[64];
+	char linkpath[80];
+	const char *ok =
+		"- name: one\n"
+		"  hook: write\n"
+		"  selector:\n"
+		"    uid: 1\n"
+		"  action: log\n";
+	char nulbuf[64];
+	size_t nuln;
+
+	CHECK_EQ_U(write_temp(path, sizeof(path), ok, strlen(ok)), 0);
+	policy_set_init(&p);
+	CHECK_EQ_U(policy_parse_file(&p, path), 0);
+	CHECK_EQ_U(p.nrules, 1);
+	unlink(path);
+
+	CHECK_EQ_U(write_temp(path, sizeof(path), "# none\n", 7), 0);
+	policy_set_init(&p);
+	CHECK(policy_parse_file(&p, path) != 0, "empty policy file refused");
+	unlink(path);
+
+	nuln = strlen(ok);
+	memcpy(nulbuf, ok, nuln);
+	nulbuf[nuln] = '\0';
+	nulbuf[nuln + 1] = 'x';
+	CHECK_EQ_U(write_temp(path, sizeof(path), nulbuf, nuln + 2), 0);
+	policy_set_init(&p);
+	CHECK(policy_parse_file(&p, path) != 0, "NUL in policy file refused");
+	unlink(path);
+
+	policy_set_init(&p);
+	CHECK(policy_parse_file(&p, "/tmp") != 0, "directory is not a policy file");
+
+	CHECK_EQ_U(write_temp(path, sizeof(path), ok, strlen(ok)), 0);
+	snprintf(linkpath, sizeof(linkpath), "%s.link", path);
+	unlink(linkpath);
+	CHECK_EQ_U(symlink(path, linkpath), 0);
+	policy_set_init(&p);
+	CHECK(policy_parse_file(&p, linkpath) != 0, "symlink policy file refused");
+	unlink(linkpath);
+	unlink(path);
+
+	{
+		char *big = malloc(EG_POLICY_FILE_MAX + 2);
+
+		CHECK(big != NULL, "oversize buffer");
+		if (big) {
+			memset(big, 'x', EG_POLICY_FILE_MAX + 1);
+			big[EG_POLICY_FILE_MAX + 1] = '\0';
+			CHECK_EQ_U(write_temp(path, sizeof(path), big,
+					      EG_POLICY_FILE_MAX + 1),
+				   0);
+			policy_set_init(&p);
+			CHECK(policy_parse_file(&p, path) != 0,
+			      "policy file over 1 MiB refused");
+			unlink(path);
+			free(big);
+		}
+	}
 }
 
 static void test_bind_tmp_inode(void)
@@ -265,6 +452,8 @@ int main(void)
 	test_inert_deny_freeze();
 	test_rejects();
 	test_no_policy_and_log();
+	test_normalize_and_cgroup();
+	test_file_load();
 	test_bind_tmp_inode();
 	return check_finish("test_policy");
 }
