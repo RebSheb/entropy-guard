@@ -41,6 +41,7 @@
 #include "uidns.h"
 #include "proc_cache.h"
 #include "ledger.h"
+#include "policy.h"
 
 #define DEFAULT_LOG_DIR "/var/log/entropy-guard"
 #define MAX_BPF_LINKS 12
@@ -110,6 +111,7 @@ enum {
 	OPT_NO_METRICS,
 	OPT_ALLOW_CONTAINER,
 	OPT_HIGH_ENTROPY_BITS,
+	OPT_POLICY,
 };
 
 #define MAX_CLI_PATHS 24
@@ -124,11 +126,13 @@ struct eg_ctx {
 	struct canary_set canaries;
 	struct freeze_opts freeze;
 	bool freeze_deny;
+	bool lsm_deny;
 	struct lsm_state *lsm;
 };
 
 static struct eg_ctx g_ctx;
 static struct scope_set g_scope;
+static struct policy_set g_policy;
 static struct telemetry g_telem;
 static struct proc_cache g_proc;
 static struct ledger g_ledger;
@@ -161,6 +165,7 @@ static void telem_unlock(void)
 
 static void telem_fill_ledger_proc(void);
 static void telem_refresh_ident(void);
+static void emit_record(const char *text, const char *json, int priority);
 static void ident_lookup(void *user, __u32 tgid, char *exe, size_t exe_sz,
 			 __u32 *ppid);
 
@@ -331,6 +336,137 @@ static void ident_lookup(void *user, __u32 tgid, char *exe, size_t exe_sz,
 		snprintf(exe, exe_sz, "%s", id->exe);
 	if (ppid)
 		*ppid = id->ppid;
+}
+
+static __u8 lsm_policy_hook(__u16 op)
+{
+	switch (op) {
+	case LSM_OP_FILE_PERMISSION:
+		return EG_HOOK_REWRITE;
+	case LSM_OP_INODE_RENAME:
+		return EG_HOOK_RENAME;
+	case LSM_OP_INODE_UNLINK:
+		return EG_HOOK_UNLINK;
+	case LSM_OP_FILE_OPEN:
+		return EG_HOOK_OPEN;
+	case LSM_OP_READ_OVERWRITE:
+		return EG_HOOK_READ_OVERWRITE;
+	case LSM_OP_MMAP_FILE:
+		return EG_HOOK_MMAP;
+	default:
+		return EG_HOOK_ANY;
+	}
+}
+
+/* binary/container pointers must outlive the match. */
+struct policy_scratch {
+	char binary[EG_PROC_EXE_LEN];
+	char path[EG_POLICY_PATH];
+	char container[EG_POLICY_CTR];
+	char cgroup_path[EG_POLICY_CG];
+	struct eg_ino_key anc[EG_POLICY_ANC];
+	__u32 nanc;
+};
+
+static void policy_scratch_fill(struct policy_scratch *sc, struct policy_event *ev,
+				__u32 tgid, __u32 uid, __u64 cgroup_id, __u64 ino,
+				__u32 dev, const char *path_hint)
+{
+	struct eg_container *c;
+	__u32 ppid = 0;
+
+	memset(sc, 0, sizeof(*sc));
+	memset(ev, 0, sizeof(*ev));
+	ev->tgid = tgid;
+	ev->uid = uid;
+	ev->have_uid = 1;
+	ev->cgroup_id = cgroup_id;
+	ev->have_cgroup = cgroup_id ? 1 : 0;
+	ident_lookup(NULL, tgid, sc->binary, sizeof(sc->binary), &ppid);
+	if (sc->binary[0])
+		ev->binary = sc->binary;
+	c = eg_container_resolve(&g_ctr, cgroup_id,
+				 g_proc.proc_fs_ok ? tgid : 0);
+	if (c && c->id[0]) {
+		snprintf(sc->container, sizeof(sc->container), "%s", c->id);
+		ev->container_id = sc->container;
+	}
+	if (c && c->cgroup[0]) {
+		snprintf(sc->cgroup_path, sizeof(sc->cgroup_path), "%s",
+			 c->cgroup);
+		ev->cgroup_path = sc->cgroup_path;
+	}
+	if (path_hint && path_hint[0] == '/')
+		snprintf(sc->path, sizeof(sc->path), "%s", path_hint);
+	else if (g_proc.proc_fs_ok && tgid && ino)
+		(void)policy_resolve_fd_path(tgid, ino, dev, sc->path,
+					     sizeof(sc->path));
+	if (sc->path[0] == '/') {
+		ev->path = sc->path;
+		if (policy_ancestors_from_path(sc->path, sc->anc, &sc->nanc,
+					       EG_POLICY_ANC) == 0) {
+			ev->anc = sc->anc;
+			ev->nanc = sc->nanc;
+		}
+	}
+	if (ino) {
+		ev->ino = ino;
+		ev->dev = dev;
+		ev->have_ino = 1;
+	}
+}
+
+static int policy_decide(__u8 hook, __u32 tgid, __u32 uid, __u64 cgroup_id,
+			 __u64 ino, __u32 dev, const char *path_hint,
+			 struct policy_match *out)
+{
+	struct policy_scratch sc;
+	struct policy_event ev;
+	int freeze_on = g_ctx.freeze.enable;
+	int deny_on = g_ctx.freeze_deny || g_ctx.lsm_deny;
+
+	if (!g_policy.nrules) {
+		if (out) {
+			memset(out, 0, sizeof(*out));
+			out->effective = EG_ACT_SCORE;
+		}
+		return 0;
+	}
+	policy_scratch_fill(&sc, &ev, tgid, uid, cgroup_id, ino, dev, path_hint);
+	ev.hook = hook;
+	return policy_match(&g_policy, &ev, freeze_on, deny_on, out);
+}
+
+static int policy_selector_hard(const struct policy_match *m)
+{
+	const struct eg_policy_rule *r;
+
+	if (!m || !m->matched || m->index >= g_policy.nrules)
+		return 0;
+	r = &g_policy.rules[m->index];
+	return r->has_binary || r->has_cgroup || r->has_uid || r->has_container;
+}
+
+static void emit_policy(const struct policy_match *m, __u8 hook, __u32 tgid)
+{
+	char text[384];
+	char json[448];
+
+	if (!m || !m->matched)
+		return;
+	if (m->effective == EG_ACT_SCORE || m->effective == EG_ACT_LOG)
+		return;
+	snprintf(text, sizeof(text),
+		 "policy name=%s hook=%s action=%s effective=%s inert=%u tgid=%u",
+		 m->name ? m->name : "-", policy_hook_name(hook),
+		 policy_action_name(m->action), policy_action_name(m->effective),
+		 m->inert, tgid);
+	snprintf(json, sizeof(json),
+		 "{\"kind\":\"policy\",\"name\":\"%s\",\"hook\":\"%s\",\"action\":\"%s\",\"effective\":\"%s\",\"inert\":%s,\"tgid\":%u}",
+		 m->name ? m->name : "-", policy_hook_name(hook),
+		 policy_action_name(m->action), policy_action_name(m->effective),
+		 m->inert ? "true" : "false", tgid);
+	emit_record(text, json, 4);
 }
 
 static void fill_parent_from_cache(struct tgid_score *s, __u32 tgid)
@@ -935,6 +1071,20 @@ static void on_window_score(const struct entropy_event *e)
 	kind = scope_kind_event(e->tgid, e->comm, e->nofreeze);
 	if (kind == EG_PROC_IGNORE)
 		return;
+	{
+		struct policy_match pm;
+
+		if (policy_decide(EG_HOOK_WRITE, e->tgid, e->uid, e->cgroup_id,
+				  e->last_ino, e->last_dev, NULL, &pm) &&
+		    pm.effective == EG_ACT_IGNORE) {
+			emit_policy(&pm, EG_HOOK_WRITE, e->tgid);
+			return;
+		}
+		if (pm.matched && pm.effective == EG_ACT_NOFREEZE)
+			kind = EG_PROC_NOFREEZE;
+		if (pm.matched)
+			emit_policy(&pm, EG_HOOK_WRITE, e->tgid);
+	}
 	telem_lock();
 	telemetry_on_window(&g_telem, e);
 	telem_unlock();
@@ -969,6 +1119,24 @@ static void on_window_score(const struct entropy_event *e)
 		if (pts || e->magic_flips)
 			after_score(s);
 		fold_agg(s, pts, sigs, e->ktime_ns, c);
+		{
+			struct policy_match pm;
+
+			policy_decide(EG_HOOK_WRITE, e->tgid, e->uid,
+				      e->cgroup_id, e->last_ino, e->last_dev,
+				      NULL, &pm);
+			if (pm.matched && pm.effective == EG_ACT_DENY &&
+			    g_ctx.lsm && g_ctx.lsm->attached) {
+				__u64 exp = mono_ns() +
+					    (unsigned long long)FREEZE_DENY_SEC *
+						    1000000000ULL;
+
+				(void)lsm_deny_add(g_ctx.lsm, e->tgid, exp);
+			}
+			if (pm.matched && pm.effective == EG_ACT_FREEZE &&
+			    g_ctx.freeze.enable)
+				act_on_tgid(s, "policy", 0);
+		}
 	}
 }
 
@@ -1013,6 +1181,26 @@ static void trip_canary(struct canary *c, __u32 tgid, const char *comm,
 		 */
 		if (kind == EG_PROC_IGNORE && !comm_only)
 			return;
+		{
+			struct policy_match pm;
+			const struct tgid_score *known = score_find(id);
+			const struct eg_proc_ident *pid =
+				proc_cache_resolve(&g_proc, id);
+			__u32 uid = known ? known->uid : (pid ? pid->uid : 0);
+			__u64 cg = known ? known->cgroup_id : 0;
+
+			policy_decide(EG_HOOK_CANARY, id, uid, cg, c->ino, c->dev,
+				      c->path, &pm);
+			if (pm.matched && pm.effective == EG_ACT_IGNORE &&
+			    policy_selector_hard(&pm)) {
+				emit_policy(&pm, EG_HOOK_CANARY, id);
+				return;
+			}
+			if (pm.matched && pm.effective == EG_ACT_NOFREEZE)
+				nofreeze = 1;
+			if (pm.matched)
+				emit_policy(&pm, EG_HOOK_CANARY, id);
+		}
 		s = score_get(&g_ctx.table, id);
 		if (!s)
 			return;
@@ -1086,6 +1274,33 @@ static void on_lsm_score(void *user, const struct lsm_event *e)
 
 	if (scope_kind_for(e->tgid, e->comm, NULL, NULL) == EG_PROC_IGNORE)
 		return;
+
+	{
+		struct policy_match pm;
+		__u8 hook = lsm_policy_hook(e->op);
+
+		policy_decide(hook, e->tgid, e->uid, e->cgroup_id, e->inode,
+			      e->dev, NULL, &pm);
+		if (pm.matched && pm.effective == EG_ACT_IGNORE) {
+			emit_policy(&pm, hook, e->tgid);
+			return;
+		}
+		if (pm.matched)
+			emit_policy(&pm, hook, e->tgid);
+		if (pm.matched && pm.effective == EG_ACT_DENY && g_ctx.lsm &&
+		    g_ctx.lsm->attached) {
+			__u64 exp = mono_ns() +
+				    (unsigned long long)FREEZE_DENY_SEC *
+					    1000000000ULL;
+
+			(void)lsm_deny_add(g_ctx.lsm, e->tgid, exp);
+		}
+		if (pm.matched && pm.effective == EG_ACT_NOFREEZE) {
+			s = score_get(&g_ctx.table, e->tgid);
+			if (s)
+				s->nofreeze = 1;
+		}
+	}
 
 	s = score_get(&g_ctx.table, e->tgid);
 	if (!s)
@@ -1179,6 +1394,16 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 		return 0;
 	if (scope_kind_event(e->tgid, e->comm, e->nofreeze) == EG_PROC_IGNORE)
 		return 0;
+	{
+		struct policy_match pm;
+
+		policy_decide(EG_HOOK_WRITE, e->tgid, e->uid, e->cgroup_id,
+			      e->last_ino, e->last_dev, NULL, &pm);
+		if (pm.matched && pm.effective == EG_ACT_IGNORE) {
+			emit_policy(&pm, EG_HOOK_WRITE, e->tgid);
+			return 0;
+		}
+	}
 
 	if (max_events && event_count >= max_events) {
 		exiting = 1;
@@ -1351,12 +1576,14 @@ static void usage(const char *argv0)
 		"      --allow-container SPEC   id=FULL:ignore|nofreeze, or name|image=VALUE:nofreeze\n"
 		"      --config FILE        Scope file (watch/ignore/allow-*; see examples/)\n"
 		"      --scope NAME         workstation or server (examples/*.conf)\n"
+		"      --policy FILE        Host policy (hook/selector/action; see examples/policy.yaml)\n"
 		"      --high-entropy-bits X  High-entropy window counter (default 7.0; 256-byte samples rarely exceed ~7.3)\n"
 		"      --magic-high-bits X  Unknown header counts as a flip at/above X (default 7.0)\n"
 		"      --weight-magic N     Points per magic flip, capped at 3/window (default 25)\n"
 		"      --metrics ADDR       Localhost dashboard, Prometheus, and status (default %s)\n"
 		"      --no-metrics         Do not listen\n"
 		"  status [--metrics ADDR]  Print hot tgids from a running daemon\n"
+		"  policy FILE              List rules in a host policy file\n"
 		"  thaw TGID                SIGCONT a tgid this host can see (pidfd + starttime)\n"
 		"  -h, --help               Show this help\n",
 		argv0, DEFAULT_LOG_DIR, METRICS_DEFAULT_ADDR);
@@ -1377,6 +1604,31 @@ static int status_main(int argc, char **argv)
 		}
 	}
 	return metrics_fetch_status(addr);
+}
+
+static int policy_main(int argc, char **argv)
+{
+	struct policy_set p;
+	char list[4096];
+	int err;
+
+	if (argc != 3) {
+		fprintf(stderr, "usage: %s policy FILE\n", argv[0]);
+		return 1;
+	}
+	policy_set_init(&p);
+	err = policy_parse_file(&p, argv[2]);
+	if (err) {
+		fprintf(stderr, "policy %s: %s\n", argv[2], strerror(-err));
+		return 1;
+	}
+	(void)policy_bind_inos(&p);
+	if (policy_list(&p, list, sizeof(list)) < 0) {
+		fprintf(stderr, "policy list overflow\n");
+		return 1;
+	}
+	fputs(list, stdout);
+	return 0;
 }
 
 static int thaw_main(int argc, char **argv)
@@ -1476,6 +1728,7 @@ int main(int argc, char **argv)
 		{ "metrics", required_argument, NULL, OPT_METRICS },
 		{ "no-metrics", no_argument, NULL, OPT_NO_METRICS },
 		{ "high-entropy-bits", required_argument, NULL, OPT_HIGH_ENTROPY_BITS },
+		{ "policy", required_argument, NULL, OPT_POLICY },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
@@ -1522,6 +1775,7 @@ int main(int argc, char **argv)
 	int n_watch = 0, n_ignore = 0, n_comm = 0, n_exe = 0, n_cgroup = 0;
 	int n_ctr = 0;
 	const char *config_path = NULL;
+	const char *policy_path = NULL;
 	int use_workstation = 0;
 	int use_server = 0;
 	int have_magic_high = 0;
@@ -1532,6 +1786,8 @@ int main(int argc, char **argv)
 		return status_main(argc, argv);
 	if (argc >= 2 && strcmp(argv[1], "thaw") == 0)
 		return thaw_main(argc, argv);
+	if (argc >= 2 && strcmp(argv[1], "policy") == 0)
+		return policy_main(argc, argv);
 
 	memset(links, 0, sizeof(links));
 	memset(&lsm, 0, sizeof(lsm));
@@ -1541,6 +1797,7 @@ int main(int argc, char **argv)
 	agg_table_init(&g_ctx.aggs);
 	canary_set_init(&g_ctx.canaries);
 	scope_set_init(&g_scope);
+	policy_set_init(&g_policy);
 	telemetry_init(&g_telem);
 	eg_container_cache_init(&g_ctr);
 	proc_cache_init(&g_proc);
@@ -1578,6 +1835,7 @@ int main(int argc, char **argv)
 			break;
 		case OPT_LSM_DENY:
 			lsm_opts.deny = true;
+			g_ctx.lsm_deny = true;
 			break;
 		case OPT_LSM_DENY_TGID:
 			lsm_opts.deny_tgid = (__u32)strtoul(optarg, NULL, 10);
@@ -1740,6 +1998,9 @@ int main(int argc, char **argv)
 		case OPT_CONFIG:
 			config_path = optarg;
 			break;
+		case OPT_POLICY:
+			policy_path = optarg;
+			break;
 		case OPT_SCOPE:
 			if (strcmp(optarg, "workstation") == 0) {
 				use_workstation = 1;
@@ -1833,6 +2094,14 @@ int main(int argc, char **argv)
 		err = scope_parse_file(&g_scope, config_path);
 		if (err) {
 			fprintf(stderr, "config %s: %s\n", config_path, strerror(-err));
+			return 1;
+		}
+	}
+	if (policy_path) {
+		err = policy_parse_file(&g_policy, policy_path);
+		if (err) {
+			fprintf(stderr, "policy %s: %s\n", policy_path,
+				strerror(-err));
 			return 1;
 		}
 	}
@@ -2082,6 +2351,12 @@ int main(int argc, char **argv)
 			fprintf(stderr,
 				"warning: watch paths did not resolve to a host dev+inode; those rules fail open\n");
 	}
+	if (g_policy.nrules) {
+		int bound = policy_bind_inos(&g_policy);
+
+		if (bound < 0)
+			fprintf(stderr, "warning: policy path bind failed\n");
+	}
 	err = scope_install(obj, &g_scope);
 	if (err) {
 		fprintf(stderr, "failed to install scope maps: %s\n", strerror(-err));
@@ -2222,7 +2497,7 @@ int main(int argc, char **argv)
 	}
 
 	fprintf(stderr,
-		"entropy-guard: 256-byte samples, %lums windows, profile=%s first_k=%u inode_cap=%u every=%u escalate=%u.%03u sample_all=%u score warn=%u action=%u freeze=%s cgroup=%s freeze_deny=%s canaries=%u paths=%u procs=%u magic_high=%u.%03u metrics=%s proc_cache=%u (skip tgid=%u). Default is observe/log; --freeze to SIGSTOP. Ctrl-C to stop.\n",
+		"entropy-guard: 256-byte samples, %lums windows, profile=%s first_k=%u inode_cap=%u every=%u escalate=%u.%03u sample_all=%u score warn=%u action=%u freeze=%s cgroup=%s freeze_deny=%s canaries=%u paths=%u procs=%u policy=%u magic_high=%u.%03u metrics=%s proc_cache=%u (skip tgid=%u). Default is observe/log; --freeze to SIGSTOP. Ctrl-C to stop.\n",
 		window_ms, profile, sample.first_k, sample.inode_cap,
 		sample.every_n, sample.escalate_mbit / 1000,
 		sample.escalate_mbit % 1000, sample.sample_all,
@@ -2230,7 +2505,7 @@ int main(int argc, char **argv)
 		g_ctx.freeze.enable ? "on" : "dry-run",
 		g_ctx.freeze.cgroup ? "on" : "off",
 		g_ctx.freeze_deny ? "on" : "off", g_ctx.canaries.n,
-		g_scope.cfg.npath, g_scope.cfg.nproc,
+		g_scope.cfg.npath, g_scope.cfg.nproc, g_policy.nrules,
 		g_scope.cfg.magic_high_mbit / 1000,
 		g_scope.cfg.magic_high_mbit % 1000,
 		metrics_on ? metrics_addr : "off", proc_cache_count(&g_proc),
