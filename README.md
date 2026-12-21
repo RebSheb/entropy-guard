@@ -171,11 +171,11 @@ make test
 | `tests/test_scope` | Watch/ignore prefixes, canary-under-ignore, `/tmp` vs `/tmp2`, deep paths, dev+inode walk (including a 9th ancestor and fail-open), overlay upperdir, process ignore vs nofreeze, workstation/server presets, motd exe prefix, config lines | no |
 | `tests/test_cgroup` | Container cgroup parse (leaf and nested libpod/docker/containerd/crio, k8s pod nesting), freeze refusal, image/name allow rules, uid_map | no |
 | `tests/test_pwritev2` | `pwritev2` of two iovecs; the sampler keeps the first 256 bytes of the first segment | no |
-| `tests/test_telemetry` | Per-tgid window series, warn/action/magic counts, Prometheus text, same-ktime merge, process-cache and ledger gauges, status identity | no |
+| `tests/test_telemetry` | Per-tgid window series, warn/action/magic counts, Prometheus text, same-ktime merge, process-cache and ledger gauges, status identity, JSON path escape | no |
 | `tests/test_proc` | Process cache put/get, exit tombstone, `/proc` seed of self, slot cap | no |
 | `tests/test_ledger` | Ledger ops, top-tgid rank, LSM unlink/open/overwrite/mmap mapping, JSONL durability | no |
-| `tests/test_dashboard` | Dashboard HTML reads `/status`, JSONL, and the ledger; bounded file tails | no |
-| `tests/test_metrics` | Loopback `/`, `/metrics`, `/status`, `/events`, `/ledger`; Prometheus text unchanged | no |
+| `tests/test_dashboard` | Dashboard HTML reads `/dashboard.json`, JSONL, and the ledger; bounded file tails; FIFO and symlink refused | no |
+| `tests/test_metrics` | Loopback `/`, `/dashboard.json`, `/metrics`, `/status`, `/events`, `/ledger`; Host must be loopback; Prometheus text unchanged | no |
 | `tests/test_bpf_load` | `bpf_object__load` of the embedded CO-RE object (verifier), including `eg_file_permission`, `eg_file_open`, `eg_mmap_file`, `entropy_vfs_iter_write`, and the exec/fork/exit cache programs. **No fentry attach.** | BTF + privilege; otherwise **SKIP** (exit 0) |
 | `make smoke` / `scripts/smoke.sh` | Attach `fentry/vfs_write`, benign `dd` from `/dev/urandom` and `/dev/zero` | BTF **and** root (or `CAP_BPF`+`CAP_PERFMON`). SKIP if missing |
 | `make smoke-podman` / `scripts/smoke-podman.sh` | Dry-run only. Rootless and, with passwordless sudo, rootful podman: postgres and nginx, own layer, named volume, bind mount, dummy `urandom` overwrite and rename to `.locked`. Requires a `container_id` on the log when podman runs. Skips with exit 0 when `podman` is missing | podman; does not pass `--freeze` |
@@ -216,10 +216,11 @@ sudo ./entropy-guard --profile detect
 
 JSONL and journald are the record of what happened. The daemon also listens on **127.0.0.1:9108** (loopback only) for a scrape, a short status dump, and a built-in dashboard, on a thread that does not share the ring-buffer poll. `--metrics 127.0.0.1:PORT` moves it; `--no-metrics` turns it off. A bind failure is a warning; entropy logging continues. A client that does not read is closed after a short deadline.
 
-Open `http://127.0.0.1:9108/` in a browser on the same machine. The page reads `/status`, a tail of `events.jsonl`, and a tail of `ledger.jsonl`. Hot processes show binary, parent, uid, and cgroup; container name and image appear as labels when the writer is in a container. `/metrics` stays Prometheus text. The dashboard does not freeze, deny, or write the disk.
+Open `http://127.0.0.1:9108/` in a browser on the same machine. The page reads `/dashboard.json`, a tail of `events.jsonl`, and a tail of `ledger.jsonl`. `/status` stays the text dump for `entropy-guard status`. Hot processes show binary, parent, uid, and cgroup; container name and image appear as labels when the writer is in a container. `/metrics` stays Prometheus text. The dashboard does not freeze, deny, or write the disk. Requests whose `Host` is not loopback are refused.
 
 ```bash
 curl -s http://127.0.0.1:9108/            # built-in dashboard
+curl -s http://127.0.0.1:9108/dashboard.json
 curl -s http://127.0.0.1:9108/metrics    # Prometheus text
 curl -s http://127.0.0.1:9108/status     # hot tgids, identity, series, magic examples
 curl -s http://127.0.0.1:9108/events     # recent JSONL
