@@ -3,8 +3,9 @@
 #
 # Shape is hook / selector / action. Selectors AND together. The first
 # matching rule wins. Path prefixes bind to host dev+inode at load.
-# deny and freeze may be named; they stay inert unless --freeze,
-# --freeze-deny, or --lsm-deny is also passed. Blanket deny is refused.
+# deny and freeze may be named. freeze stays inert unless --freeze.
+# deny stays inert unless --lsm-deny, or --freeze-deny with --freeze.
+# --freeze-deny without --freeze is dry-run. Blanket deny is refused.
 # Container processes match by cgroup id/path or exact container id.
 # There is no Kubernetes namespace, pod, or workload selector.
 
