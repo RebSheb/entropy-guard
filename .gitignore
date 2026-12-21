@@ -18,3 +18,4 @@
 /tests/test_ledger
 /tests/test_dashboard
 /tests/test_metrics
+/tests/test_policy

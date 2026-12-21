@@ -1,0 +1,139 @@
+/* SPDX-License-Identifier: Dual BSD/GPL
+ *
+ * Host-first policy: Tetragon TracingPolicy shape (hook, selector, action)
+ * without Kubernetes CRDs, pod selectors, or a cluster control plane.
+ *
+ * Copyright (c) 2026. All rights reserved. Personal project; not open source.
+ */
+
+#ifndef ENTROPY_GUARD_POLICY_H
+#define ENTROPY_GUARD_POLICY_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "scope.h"
+
+#define EG_POLICY_RULES 32
+#define EG_POLICY_NAME 64
+#define EG_POLICY_PATH 512
+#define EG_POLICY_BIN 256
+#define EG_POLICY_CG 256
+#define EG_POLICY_CTR 80
+#define EG_POLICY_INOS 8
+#define EG_POLICY_ANC 24
+
+enum eg_policy_hook {
+	EG_HOOK_ANY = 0,
+	EG_HOOK_WRITE = 1,
+	EG_HOOK_REWRITE = 2,
+	EG_HOOK_RENAME = 3,
+	EG_HOOK_UNLINK = 4,
+	EG_HOOK_CANARY = 5,
+	EG_HOOK_OPEN = 6,
+	EG_HOOK_READ_OVERWRITE = 7,
+	EG_HOOK_MMAP = 8,
+};
+
+enum eg_policy_action {
+	EG_ACT_NONE = 0,
+	EG_ACT_LOG = 1,
+	EG_ACT_IGNORE = 2,
+	EG_ACT_SCORE = 3,
+	EG_ACT_NOFREEZE = 4,
+	EG_ACT_DENY = 5,
+	EG_ACT_FREEZE = 6,
+};
+
+struct eg_policy_ino {
+	__u32 dev;
+	__u32 _pad;
+	__u64 ino;
+};
+
+struct eg_policy_rule {
+	char name[EG_POLICY_NAME];
+	__u8 hook;
+	__u8 action;
+	__u8 has_path;
+	__u8 has_binary;
+	__u8 has_cgroup;
+	__u8 has_uid;
+	__u8 has_container;
+	__u8 binary_prefix;
+	__u8 nino;
+	__u8 _pad[3];
+	__u32 uid;
+	__u64 cgroup_id;
+	char path[EG_POLICY_PATH];
+	char binary[EG_POLICY_BIN];
+	char cgroup[EG_POLICY_CG];
+	char container[EG_POLICY_CTR];
+	struct eg_policy_ino inos[EG_POLICY_INOS];
+};
+
+struct policy_set {
+	struct eg_policy_rule rules[EG_POLICY_RULES];
+	unsigned nrules;
+};
+
+struct policy_event {
+	__u8 hook;
+	__u8 have_uid;
+	__u8 have_cgroup;
+	__u8 have_ino;
+	__u32 uid;
+	__u32 tgid;
+	__u32 dev;
+	__u64 ino;
+	__u64 cgroup_id;
+	const char *binary;
+	const char *path;
+	const char *container_id;
+	const char *cgroup_path;
+	const struct eg_ino_key *anc;
+	__u32 nanc;
+};
+
+struct policy_match {
+	int matched; /* 1 if a rule fired */
+	unsigned index;
+	__u8 action; /* named action from the rule */
+	__u8 effective; /* observe action after inert deny/freeze */
+	__u8 inert; /* 1 if deny/freeze stayed inert */
+	const char *name;
+};
+
+void policy_set_init(struct policy_set *p);
+
+int policy_parse_buffer(struct policy_set *p, const char *text);
+int policy_parse_file(struct policy_set *p, const char *path);
+
+/* Stat each path selector (and overlay upperdir / nested mountpoints). */
+int policy_bind_inos(struct policy_set *p);
+
+int policy_selector_empty(const struct eg_policy_rule *r);
+
+/* First matching rule wins. Filters inside one selector AND together.
+ * No match: matched=0, effective=EG_ACT_SCORE (today's default).
+ * deny/freeze stay inert unless freeze_on / deny_on.
+ */
+int policy_match(const struct policy_set *p, const struct policy_event *ev,
+		 int freeze_on, int deny_on, struct policy_match *out);
+
+__u8 policy_effective_action(__u8 action, int freeze_on, int deny_on);
+
+const char *policy_hook_name(__u8 hook);
+const char *policy_action_name(__u8 action);
+int policy_parse_hook(const char *name, __u8 *hook);
+int policy_parse_action(const char *name, __u8 *action);
+
+/* Fill path + ancestor inodes from a known host path, or from /proc/tgid/fd. */
+int policy_ancestors_from_path(const char *path, struct eg_ino_key *anc,
+			       __u32 *nanc, __u32 anc_max);
+int policy_resolve_fd_path(__u32 tgid, __u64 ino, __u32 dev, char *out,
+			   size_t out_sz);
+
+int policy_list(const struct policy_set *p, char *out, size_t out_sz);
+
+#endif /* ENTROPY_GUARD_POLICY_H */
