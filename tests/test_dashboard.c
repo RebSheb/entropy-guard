@@ -25,6 +25,9 @@ static void test_html(void)
 	CHECK(strstr(html, "/metrics") != NULL, "metrics link");
 	CHECK(strstr(html, "Freeze and deny stay off") != NULL, "observe note");
 	CHECK(strstr(html, "container") != NULL, "container labels");
+	CHECK(strstr(html, "h.match") != NULL, "shows matched rule");
+	CHECK(strstr(html, "h.opens") != NULL, "shows window opens");
+	CHECK(strstr(html, "h.ledger") != NULL, "shows last ledger op");
 	CHECK(strstr(html, "o.container_name") != NULL, "jsonl uses container_name");
 	CHECK(strstr(html, "o.container_name||o.name") == NULL,
 	      "lsm name is not a container label");

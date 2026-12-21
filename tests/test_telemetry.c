@@ -62,7 +62,7 @@ static void test_series_and_counters(void)
 	telemetry_on_ledger(&t, 9, 44, 1, 7, "map.bin");
 	telemetry_set_ledger_top(&t, 0, 9, 3, "dd");
 	telemetry_set_ident(&t, 0, 9, 1, 1000, 42, "/usr/bin/dd", NULL, NULL,
-			    NULL);
+			    NULL, NULL);
 
 	CHECK_EQ_U(t.windows, 3); /* two for tgid 9, one for 3; re-emit merged */
 	CHECK_EQ_U(t.high_entropy_windows, 1); /* only 7.984 >= 7.0; 1.200 is not */
@@ -173,6 +173,117 @@ static void test_json_path_escape(void)
 	CHECK(strstr(status, "\ninject") == NULL, "newline in path does not inject a row");
 }
 
+static void test_window_interest_and_rule(void)
+{
+	struct telemetry t;
+	struct entropy_event a, again, next, early;
+	struct telem_proc *p;
+	char status[8192];
+	char json[16384];
+	char metrics[16384];
+
+	telemetry_init(&t);
+	/* Interest before the window record stays on that window. */
+	telemetry_note_interest(&t, 9, 100, 4, 1);
+	telemetry_set_rule(&t, 7, "policy", "scratch-tmp", "ignore", 0);
+	a = window_of(9, 1000, 2000, 0);
+	a.window_ns = 1000000000ULL;
+	a.samples = 1;
+	a.uid = 1000;
+	a.cgroup_id = 42;
+	telemetry_on_window(&t, &a);
+	p = telem_find(&t, 9);
+	CHECK(p != NULL, "window proc");
+	CHECK_EQ_U(telem_series_at(p, 0)->opens, 4);
+	CHECK_EQ_U(telem_series_at(p, 0)->reads, 1);
+
+	telemetry_note_interest(&t, 9, 1000 + 10, 2, 0);
+	CHECK_EQ_U(telem_series_at(telem_find(&t, 9), 0)->opens, 6);
+
+	again = a;
+	again.entropy_max_mbit = 2100;
+	telemetry_on_window(&t, &again);
+	CHECK_EQ_U(t.windows, 1);
+	CHECK_EQ_U(telem_series_at(telem_find(&t, 9), 0)->opens, 6);
+	CHECK_EQ_U(telem_series_at(telem_find(&t, 9), 0)->entropy_max_mbit, 2100);
+
+	early = window_of(7, 50, 10, 0);
+	early.window_ns = 1000000000ULL;
+	early.samples = 1;
+	telemetry_on_window(&t, &early);
+	p = telem_find(&t, 7);
+	CHECK(p != NULL, "stashed tgid");
+	CHECK(strcmp(p->match_via, "policy") == 0, "stashed via");
+	CHECK(strcmp(p->match_name, "scratch-tmp") == 0, "stashed rule");
+	CHECK(strcmp(p->match_action, "ignore") == 0, "stashed action");
+
+	telemetry_set_rule(&t, 9, "policy", "documents-home", "score", 0);
+	telemetry_set_allow(&t, 9, "allow-comm", "firefox", "nofreeze");
+	telemetry_on_ledger(&t, 9, 99, 1, 5, "/home/rob/notes.txt");
+	telemetry_on_ledger(&t, 9, 100, 1, 6, "doc.pdf");
+	telemetry_set_ident(&t, 0, 9, 1, 1000, 42, "/usr/bin/dd",
+			    "/usr/lib/systemd/systemd", "abc", "web", "nginx");
+
+	telemetry_note_interest(&t, 9, 1000 + 1000000000ULL, 3, 2);
+	next = window_of(9, 1000 + 1000000000ULL, 100, 0);
+	next.window_ns = 1000000000ULL;
+	next.samples = 1;
+	next.uid = 1000;
+	next.cgroup_id = 42;
+	telemetry_on_window(&t, &next);
+	p = telem_find(&t, 9);
+	CHECK(p != NULL && p->match_via[0] == '\0', "new window clears rule");
+	telemetry_set_rule(&t, 9, "policy", "documents-home", "deny", 1);
+	telemetry_set_allow(&t, 9, "allow-comm", "firefox", "nofreeze");
+	CHECK_EQ_U(telem_series_at(p, 0)->opens, 6);
+	CHECK_EQ_U(telem_series_at(p, 1)->opens, 3);
+	CHECK_EQ_U(telem_series_at(p, 1)->reads, 2);
+
+	telemetry_render_status(&t, status, sizeof(status));
+	telemetry_render_json(&t, json, sizeof(json));
+	telemetry_render_metrics(&t, metrics, sizeof(metrics));
+
+	CHECK(strstr(status, "hot tgid=9 comm=dd exe=/usr/bin/dd ppid=1 pexe=/usr/lib/systemd/systemd") !=
+		      NULL,
+	      "hot binary and parent");
+	CHECK(strstr(status, "cgroup=42") != NULL, "host cgroup");
+	CHECK(strstr(status, "container=abc") != NULL, "container label");
+	CHECK(strstr(status, "name=web") != NULL, "container name");
+	CHECK(strstr(status, "image=nginx") != NULL, "container image");
+	CHECK(strstr(status, "match=policy:documents-home") != NULL, "policy rule");
+	CHECK(strstr(status, "action=deny") != NULL, "named action");
+	CHECK(strstr(status, "inert=1") != NULL, "deny stays inert");
+	CHECK(strstr(status, "allow=allow-comm:firefox") != NULL, "allowlist");
+	CHECK(strstr(status, "ledger tgid=9 op=open inode=99 path=notes.txt") != NULL,
+	      "basename of last open");
+	CHECK(strstr(status, "ledger tgid=9 op=read_overwrite inode=100 path=doc.pdf") !=
+		      NULL,
+	      "basename of last read");
+	CHECK(strstr(status, "opens=6") != NULL, "older window opens");
+	CHECK(strstr(status, "opens=3") != NULL, "newer window opens");
+	CHECK(strstr(status, "reads=2") != NULL, "newer window reads");
+	CHECK(strstr(status, "match=policy:scratch-tmp") != NULL, "earlier rule");
+
+	CHECK(strstr(json, "\"exe\":\"/usr/bin/dd\"") != NULL, "json binary");
+	CHECK(strstr(json, "\"pexe\":\"/usr/lib/systemd/systemd\"") != NULL,
+	      "json parent binary");
+	CHECK(strstr(json, "\"match\":\"policy:documents-home\"") != NULL, "json rule");
+	CHECK(strstr(json, "\"allow\":\"allow-comm:firefox\"") != NULL, "json allow");
+	CHECK(strstr(json, "\"path\":\"notes.txt\"") != NULL, "json basename");
+	CHECK(strstr(json, "\"inert\":1") != NULL, "json inert");
+	CHECK(strstr(json, "/home/rob/notes.txt") != NULL, "example keeps the path");
+	CHECK(strstr(metrics, "entropy_guard_tgid_series_opens{") != NULL, "opens gauge");
+	CHECK(strstr(metrics, "entropy_guard_tgid_series_reads{") != NULL, "reads gauge");
+	CHECK(strstr(metrics, "tgid=\"9\"") != NULL, "gauge stays on tgid");
+	CHECK(strstr(metrics, "inode=") == NULL, "inode is not a metric label");
+	CHECK(strstr(metrics, "notes.txt") == NULL, "path is not a metric label");
+
+	telemetry_set_rule(&t, 9, "policy", "bad\nrule", "score", 0);
+	telemetry_render_status(&t, status, sizeof(status));
+	CHECK(strstr(status, "match=policy:bad_rule") != NULL, "rule newline escaped");
+	CHECK(strstr(status, "\nrule") == NULL, "rule newline is not a new row");
+}
+
 static void test_series_cap(void)
 {
 	struct telemetry t;
@@ -197,6 +308,7 @@ int main(void)
 {
 	test_series_and_counters();
 	test_json_path_escape();
+	test_window_interest_and_rule();
 	test_series_cap();
 	return check_finish("test_telemetry");
 }

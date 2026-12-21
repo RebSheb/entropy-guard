@@ -225,6 +225,76 @@ static inline unsigned char eg_ctr_allow_kind(const struct eg_ctr_allow *rules, 
 	return kind;
 }
 
+/* 0 when an allow-container rule matches. Ignore wins over nofreeze.
+ * name is id=, name=, or image= plus the selector value.
+ */
+static inline int eg_ctr_allow_label(const struct eg_ctr_allow *rules, int n,
+				     const struct eg_container *c, char *via,
+				     size_t via_sz, char *name, size_t name_sz,
+				     char *action, size_t action_sz)
+{
+	int i;
+	int nofreeze = -1;
+
+	if (via && via_sz)
+		via[0] = '\0';
+	if (name && name_sz)
+		name[0] = '\0';
+	if (action && action_sz)
+		action[0] = '\0';
+	if (!rules || !c || n <= 0)
+		return -1;
+	for (i = 0; i < n; i++) {
+		int match = 0;
+		const char *field = "id";
+
+		if (rules[i].which == 1 && c->id[0] &&
+		    strcmp(c->id, rules[i].value) == 0)
+			match = 1;
+		else if (rules[i].which == 2 && c->name[0] &&
+			 strcmp(c->name, rules[i].value) == 0) {
+			match = 1;
+			field = "name";
+		} else if (rules[i].which == 3 &&
+			   eg_image_has_name(c->image, rules[i].value)) {
+			match = 1;
+			field = "image";
+		}
+		if (!match)
+			continue;
+		if (rules[i].kind == EG_PROC_IGNORE) {
+			if (via && via_sz)
+				snprintf(via, via_sz, "allow-container");
+			if (name && name_sz)
+				snprintf(name, name_sz, "%s=%s", field,
+					 rules[i].value);
+			if (action && action_sz)
+				snprintf(action, action_sz, "ignore");
+			return 0;
+		}
+		if (nofreeze < 0)
+			nofreeze = i;
+	}
+	if (nofreeze < 0)
+		return -1;
+	{
+		const char *field = "id";
+
+		if (rules[nofreeze].which == 2)
+			field = "name";
+		else if (rules[nofreeze].which == 3)
+			field = "image";
+		if (via && via_sz)
+			snprintf(via, via_sz, "allow-container");
+		if (name && name_sz)
+			snprintf(name, name_sz, "%s=%s", field,
+				 rules[nofreeze].value);
+		if (action && action_sz)
+			snprintf(action, action_sz, "nofreeze");
+	}
+	return 0;
+}
+
 static inline int eg_read_cap(const char *path, char *buf, size_t sz)
 {
 	FILE *fp;

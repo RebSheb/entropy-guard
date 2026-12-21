@@ -752,6 +752,86 @@ static inline int scope_nofreeze_applies(const struct scope_set *s,
 	return 0;
 }
 
+struct eg_match_desc {
+	char via[24];
+	char name[128];
+	char action[16];
+};
+
+static inline void scope_exe_fmt(const struct eg_proc_rule *r, char *out,
+				 size_t out_sz)
+{
+	size_t o = 0;
+	__u8 i;
+
+	if (!out || out_sz == 0)
+		return;
+	out[0] = '\0';
+	if (!r)
+		return;
+	for (i = 0; i < r->exe_n && i < EG_SCOPE_DEPTH; i++) {
+		__u8 n = r->exe_len[i];
+
+		if (n >= EG_SCOPE_COMP_LEN)
+			n = EG_SCOPE_COMP_LEN - 1;
+		if (o + 1 >= out_sz)
+			break;
+		out[o++] = '/';
+		if (o + n >= out_sz)
+			n = (__u8)(out_sz - o - 1);
+		memcpy(out + o, r->exe[i], n);
+		o += n;
+	}
+	if (r->exe_prefix && o + 1 < out_sz)
+		out[o++] = '/';
+	out[o] = '\0';
+}
+
+/* First nofreeze rule, else the first ignore. 0 when a rule matched. */
+static inline int scope_match_desc(const struct scope_set *s, const char *comm,
+				   const struct eg_walk *exe, int have_exe,
+				   __u64 cg, int have_cg, struct eg_match_desc *out)
+{
+	const struct eg_proc_rule *nofreeze = NULL;
+	const struct eg_proc_rule *ignore = NULL;
+	const struct eg_proc_rule *hit;
+	__u32 i;
+
+	if (!out)
+		return -EINVAL;
+	memset(out, 0, sizeof(*out));
+	if (!s)
+		return -ENOENT;
+	for (i = 0; i < s->cfg.nproc && i < EG_PROC_RULES; i++) {
+		const struct eg_proc_rule *r = &s->procs[i];
+		int add = eg_proc_rule_applies(r, comm, exe, have_exe, cg, have_cg);
+
+		if (add == EG_PROC_NOFREEZE && !nofreeze)
+			nofreeze = r;
+		else if (add == EG_PROC_IGNORE && !ignore)
+			ignore = r;
+	}
+	hit = nofreeze ? nofreeze : ignore;
+	if (!hit)
+		return -ENOENT;
+	if (hit->has_exe) {
+		snprintf(out->via, sizeof(out->via), "allow-exe");
+		scope_exe_fmt(hit, out->name, sizeof(out->name));
+	} else if (hit->has_cgroup) {
+		snprintf(out->via, sizeof(out->via), "allow-cgroup");
+		snprintf(out->name, sizeof(out->name), "%llu",
+			 (unsigned long long)hit->cgroup_id);
+	} else if (hit->has_comm) {
+		snprintf(out->via, sizeof(out->via), "allow-comm");
+		snprintf(out->name, sizeof(out->name), "%s", hit->comm);
+	} else {
+		snprintf(out->via, sizeof(out->via), "allow");
+	}
+	snprintf(out->action, sizeof(out->action), "%s",
+		 hit->kind == EG_PROC_NOFREEZE ? "nofreeze" : "ignore");
+	return 0;
+}
+
 static inline int scope_parse_mode(const char *mode, __u8 *kind)
 {
 	if (!mode || !kind)
