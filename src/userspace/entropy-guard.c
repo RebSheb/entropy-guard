@@ -430,7 +430,7 @@ static int policy_deny_live(void)
 
 static int policy_decide(__u8 hook, __u32 tgid, __u32 uid, __u64 cgroup_id,
 			 __u64 ino, __u32 dev, const char *path_hint,
-			 __u32 unique_inodes, int have_unique,
+			 __u32 unique_inodes, int unique_capped, int have_unique,
 			 struct policy_match *out)
 {
 	struct policy_scratch sc;
@@ -450,6 +450,7 @@ static int policy_decide(__u8 hook, __u32 tgid, __u32 uid, __u64 cgroup_id,
 	if (have_unique) {
 		ev.have_unique = 1;
 		ev.unique_inodes = unique_inodes;
+		ev.unique_capped = unique_capped ? 1 : 0;
 	}
 	return policy_match(&g_policy, &ev, freeze_on, deny_on, out);
 }
@@ -1122,7 +1123,7 @@ static void on_window_score(const struct entropy_event *e)
 
 		if (policy_decide(EG_HOOK_WRITE, e->tgid, e->uid, e->cgroup_id,
 				  e->last_ino, e->last_dev, NULL,
-				  e->unique_inodes, 1, &pm) &&
+				  e->unique_inodes, e->unique_capped, 1, &pm) &&
 		    pm.effective == EG_ACT_IGNORE) {
 			emit_policy(&pm, EG_HOOK_WRITE, e->tgid);
 			return;
@@ -1171,7 +1172,8 @@ static void on_window_score(const struct entropy_event *e)
 
 			policy_decide(EG_HOOK_WRITE, e->tgid, e->uid,
 				      e->cgroup_id, e->last_ino, e->last_dev,
-				      NULL, e->unique_inodes, 1, &pm);
+				      NULL, e->unique_inodes, e->unique_capped,
+				      1, &pm);
 			policy_apply_deny(&pm, e->tgid);
 			if (pm.matched && pm.effective == EG_ACT_FREEZE &&
 			    g_ctx.freeze.enable)
@@ -1230,7 +1232,7 @@ static void trip_canary(struct canary *c, __u32 tgid, const char *comm,
 			__u64 cg = known ? known->cgroup_id : 0;
 
 			policy_decide(EG_HOOK_CANARY, id, uid, cg, c->ino, c->dev,
-				      c->path, 0, 0, &pm);
+				      c->path, 0, 0, 0, &pm);
 			if (pm.matched && pm.effective == EG_ACT_IGNORE &&
 			    policy_selector_hard(&pm)) {
 				emit_policy(&pm, EG_HOOK_CANARY, id);
@@ -1320,7 +1322,7 @@ static void on_lsm_score(void *user, const struct lsm_event *e)
 		__u8 hook = lsm_policy_hook(e->op);
 
 		policy_decide(hook, e->tgid, e->uid, e->cgroup_id, e->inode,
-			      e->dev, NULL, 0, 0, &pm);
+			      e->dev, NULL, 0, 0, 0, &pm);
 		if (pm.matched && pm.effective == EG_ACT_IGNORE) {
 			emit_policy(&pm, hook, e->tgid);
 			return;
@@ -1432,7 +1434,7 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 
 		policy_decide(EG_HOOK_WRITE, e->tgid, e->uid, e->cgroup_id,
 			      e->last_ino, e->last_dev, NULL, e->unique_inodes,
-			      1, &pm);
+			      e->unique_capped, 1, &pm);
 		if (pm.matched && pm.effective == EG_ACT_IGNORE) {
 			emit_policy(&pm, EG_HOOK_WRITE, e->tgid);
 			return 0;

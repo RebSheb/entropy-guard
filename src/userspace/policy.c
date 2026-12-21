@@ -845,10 +845,12 @@ static int path_matches(const struct eg_policy_rule *r,
 
 	if (!r->has_path)
 		return 1;
-	/* A write window with more than one inode cannot be attributed to
-	 * one path tree from last_ino alone.
+	/* Last inode cannot prove ignore/nofreeze covers every file in a
+	 * mixed window, or when the unique-inode map was full. deny, freeze,
+	 * log, and score still apply to that last path.
 	 */
-	if (ev->have_unique && ev->unique_inodes > 1)
+	if ((r->action == EG_ACT_IGNORE || r->action == EG_ACT_NOFREEZE) &&
+	    ev->have_unique && (ev->unique_inodes > 1 || ev->unique_capped))
 		return 0;
 	if (ev->path && ev->path[0] && eg_dir_prefix(r->path, ev->path))
 		return 1;
@@ -997,7 +999,10 @@ int policy_resolve_fd_path(__u32 tgid, __u64 ino, __u32 dev, char *out,
 		if (dev && eg_kdev((unsigned long long)st.st_dev) != dev)
 			continue;
 		n = readlink(fdpath, target, sizeof(target) - 1);
-		if (n <= 0)
+		/* n == sizeof-1 means the path was truncated or filled the
+		 * buffer. Either way it is not a path we can trust.
+		 */
+		if (n <= 0 || (size_t)n >= sizeof(target) - 1)
 			continue;
 		target[n] = '\0';
 		L = strlen(target);

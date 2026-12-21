@@ -84,6 +84,7 @@ struct policy_event {
 	__u8 have_cgroup;
 	__u8 have_ino;
 	__u8 have_unique;
+	__u8 unique_capped; /* 1 if the unique-inode map was full */
 	__u32 uid;
 	__u32 unique_inodes;
 	__u32 tgid;
