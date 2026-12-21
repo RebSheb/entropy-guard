@@ -779,12 +779,16 @@ static const char *cgroup_body(const char *path)
 	return path;
 }
 
-/* Whole-component prefix: /user.slice matches /user.slice/foo, not /user.slice2. */
+/* Whole-component prefix: /user.slice matches /user.slice/foo, not /user.slice2.
+ * A relative selector that ends in '-' matches the start of one component,
+ * so libpod- matches libpod-<id>.scope and not notlibpod-.
+ */
 static int cgroup_path_prefix(const char *rule, const char *event)
 {
 	const char *rbody;
 	const char *ebody;
 	size_t n;
+	int component_prefix;
 
 	if (!rule || !event || !rule[0] || !event[0])
 		return 0;
@@ -795,6 +799,7 @@ static int cgroup_path_prefix(const char *rule, const char *event)
 	n = strlen(rbody);
 	if (n == 0)
 		return 0;
+	component_prefix = rbody[n - 1] == '-';
 	if (rbody[0] == '/') {
 		if (strncmp(ebody, rbody, n) != 0)
 			return 0;
@@ -812,7 +817,7 @@ static int cgroup_path_prefix(const char *rule, const char *event)
 			int left_ok = (p == ebody) || p[-1] == '/';
 			int right_ok = p[n] == '\0' || p[n] == '/';
 
-			if (left_ok && right_ok)
+			if (left_ok && (right_ok || component_prefix))
 				return 1;
 			p++;
 		}
@@ -1058,4 +1063,258 @@ int policy_list(const struct policy_set *p, char *out, size_t out_sz)
 		o += (size_t)n;
 	}
 	return (int)p->nrules;
+}
+
+/* Observe actions only. Do not add deny or freeze to these presets.
+ * hook: any so a service rename (WAL) and a scratch unlink are covered.
+ * Magic flips are scored with the write window, which hook any includes.
+ * Scratch and motd path rules are path-only so a canary there still trips.
+ * Service ignores also name the service binary, so a different writer scores.
+ * Container rules add a cgroup scope prefix; the host rule has none.
+ */
+static const char area_scratch_yaml[] =
+	"- name: scratch-tmp\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /tmp\n"
+	"  action: ignore\n"
+	"\n"
+	"- name: scratch-vartmp\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /var/tmp\n"
+	"  action: ignore\n"
+	"\n"
+	"- name: scratch-run\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /run\n"
+	"  action: ignore\n"
+	"\n"
+	"- name: scratch-shm\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /dev/shm\n"
+	"  action: ignore\n"
+	"\n"
+	"- name: scratch-cache\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /var/cache\n"
+	"  action: ignore\n"
+	"\n"
+	"- name: scratch-log\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /var/log\n"
+	"  action: ignore\n";
+
+static const char area_service_yaml[] =
+	"- name: service-postgres-libpod\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /var/lib/postgresql\n"
+	"    binary: /usr/lib/postgresql/\n"
+	"    cgroup: libpod-\n"
+	"  action: ignore\n"
+	"\n"
+	"- name: service-postgres-docker\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /var/lib/postgresql\n"
+	"    binary: /usr/lib/postgresql/\n"
+	"    cgroup: docker-\n"
+	"  action: ignore\n"
+	"\n"
+	"- name: service-postgres-cri-containerd\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /var/lib/postgresql\n"
+	"    binary: /usr/lib/postgresql/\n"
+	"    cgroup: cri-containerd-\n"
+	"  action: ignore\n"
+	"\n"
+	"- name: service-postgres-containerd\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /var/lib/postgresql\n"
+	"    binary: /usr/lib/postgresql/\n"
+	"    cgroup: containerd-\n"
+	"  action: ignore\n"
+	"\n"
+	"- name: service-postgres-crio\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /var/lib/postgresql\n"
+	"    binary: /usr/lib/postgresql/\n"
+	"    cgroup: crio-\n"
+	"  action: ignore\n"
+	"\n"
+	"- name: service-postgres\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /var/lib/postgresql\n"
+	"    binary: /usr/lib/postgresql/\n"
+	"  action: ignore\n"
+	"\n"
+	"- name: service-postgres-bin\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /var/lib/postgresql\n"
+	"    binary: /usr/bin/postgres\n"
+	"  action: ignore\n"
+	"\n"
+	"- name: service-postgres-local\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /var/lib/postgresql\n"
+	"    binary: /usr/local/bin/postgres\n"
+	"  action: ignore\n"
+	"\n"
+	"- name: service-postgres-pgsql\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /var/lib/pgsql\n"
+	"    binary: /usr/bin/postgres\n"
+	"  action: ignore\n"
+	"\n"
+	"- name: service-mysql\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /var/lib/mysql\n"
+	"    binary: /usr/sbin/mysqld\n"
+	"  action: ignore\n"
+	"\n"
+	"- name: service-mariadb\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /var/lib/mysql\n"
+	"    binary: /usr/sbin/mariadbd\n"
+	"  action: ignore\n"
+	"\n"
+	"- name: service-redis\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /var/lib/redis\n"
+	"    binary: /usr/bin/redis-server\n"
+	"  action: ignore\n";
+
+static const char area_etc_yaml[] =
+	"- name: etc-motd\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /etc/update-motd.d\n"
+	"  action: ignore\n"
+	"\n"
+	"- name: etc-motd-exe\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    binary: /etc/update-motd.d/\n"
+	"  action: ignore\n"
+	"\n"
+	"- name: etc-apt\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /etc\n"
+	"    binary: /usr/bin/apt\n"
+	"  action: ignore\n"
+	"\n"
+	"- name: etc-apt-get\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /etc\n"
+	"    binary: /usr/bin/apt-get\n"
+	"  action: ignore\n"
+	"\n"
+	"- name: etc-dpkg\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /etc\n"
+	"    binary: /usr/bin/dpkg\n"
+	"  action: ignore\n"
+	"\n"
+	"- name: etc-watch\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /etc\n"
+	"  action: score\n";
+
+static const char area_documents_yaml[] =
+	"- name: documents-home\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /home\n"
+	"  action: score\n"
+	"\n"
+	"- name: documents-root\n"
+	"  hook: any\n"
+	"  selector:\n"
+	"    path: /root\n"
+	"  action: score\n";
+
+static const char *const area_yaml[EG_AREA_COUNT] = {
+	[EG_AREA_SCRATCH] = area_scratch_yaml,
+	[EG_AREA_SERVICE] = area_service_yaml,
+	[EG_AREA_ETC] = area_etc_yaml,
+	[EG_AREA_DOCUMENTS] = area_documents_yaml,
+};
+
+int policy_area_id(const char *name)
+{
+	if (!name || !name[0])
+		return -1;
+	if (strcmp(name, "scratch") == 0)
+		return EG_AREA_SCRATCH;
+	if (strcmp(name, "service-data") == 0 || strcmp(name, "service") == 0)
+		return EG_AREA_SERVICE;
+	if (strcmp(name, "etc") == 0 || strcmp(name, "/etc") == 0)
+		return EG_AREA_ETC;
+	if (strcmp(name, "documents") == 0 || strcmp(name, "home") == 0)
+		return EG_AREA_DOCUMENTS;
+	return -1;
+}
+
+const char *policy_area_name(int id)
+{
+	switch (id) {
+	case EG_AREA_SCRATCH:
+		return "scratch";
+	case EG_AREA_SERVICE:
+		return "service-data";
+	case EG_AREA_ETC:
+		return "etc";
+	case EG_AREA_DOCUMENTS:
+		return "documents";
+	default:
+		return NULL;
+	}
+}
+
+int policy_compile_areas(struct policy_set *p, const char *const *names,
+			 unsigned n)
+{
+	unsigned mask = 0;
+	unsigned i;
+	int id;
+
+	if (!p || (n && !names))
+		return -EINVAL;
+	for (i = 0; i < n; i++) {
+		id = policy_area_id(names[i]);
+		if (id < 0 || id >= EG_AREA_COUNT)
+			return -EINVAL;
+		if (mask & (1u << id))
+			return -EEXIST;
+		mask |= 1u << id;
+	}
+	for (id = 0; id < EG_AREA_COUNT; id++) {
+		int err;
+
+		if (!(mask & (1u << id)))
+			continue;
+		err = policy_parse_buffer(p, area_yaml[id]);
+		if (err)
+			return err;
+	}
+	return 0;
 }

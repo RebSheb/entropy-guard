@@ -40,7 +40,7 @@ CO-RE eBPF program + userspace reader:
 | Userspace rolling score + canary trip + optional freeze | Opening files from userspace on every write |
 | Header type from the existing 256-byte sample; per-inode last type | Shannon on every write; a second buffer copy for magic |
 | Path and process allowlists (opt-in; default still sees every regular file) | Freezing an allowlisted process |
-| Host policy file: hook, selector (path / binary / cgroup / uid), observe actions | Kubernetes CRDs, pod selectors, or default-on deny/freeze |
+| Host policy file and area presets (documents, `/etc`, service data, scratch) | Kubernetes CRDs, pod selectors, or default-on deny/freeze |
 | Localhost dashboard, `/metrics`, and `entropy-guard status` (JSONL/journald stay the log) | Anything that writes the disk on the hot path |
 | Process identity cache (exec/fork/exit): binary, parent, start time | A per-exec log firehose; full ancestor chain to pid 1 |
 | File ledger `{tgid, inode, dev, path, op}` on rewrite, rename, unlink, canary, open, read-then-overwrite, mmap | Snapshot undo, pre-images, or write blocking |
@@ -175,7 +175,7 @@ make test
 | `tests/test_telemetry` | Per-tgid window series, warn/action/magic counts, Prometheus text, same-ktime merge, process-cache and ledger gauges, status identity, JSON path escape | no |
 | `tests/test_proc` | Process cache put/get, exit tombstone, `/proc` seed of self, slot cap | no |
 | `tests/test_ledger` | Ledger ops, top-tgid rank, LSM unlink/open/overwrite/mmap mapping, JSONL durability | no |
-| `tests/test_policy` | Host policy parse, first-match, AND selectors, inode prefix, inert deny/freeze, Kubernetes keys refused, path normalize, whole-component cgroup match, safe file load, mixed-inode ignore vs deny, overlong fd path | no |
+| `tests/test_policy` | Host policy parse, first-match, AND selectors, inode prefix, inert deny/freeze, Kubernetes keys refused, path normalize, whole-component cgroup match, cgroup component prefix (`libpod-`), safe file load, mixed-inode ignore vs deny, overlong fd path, area presets compiled to the same rules as `examples/areas.yaml` | no |
 | `tests/test_dashboard` | Dashboard HTML reads `/dashboard.json`, JSONL, and the ledger; bounded file tails; FIFO and symlink refused | no |
 | `tests/test_metrics` | Loopback `/`, `/dashboard.json`, `/metrics`, `/status`, `/events`, `/ledger`; Host must be loopback; Prometheus text unchanged | no |
 | `tests/test_bpf_load` | `bpf_object__load` of the embedded CO-RE object (verifier), including `eg_file_permission`, `eg_file_open`, `eg_mmap_file`, `entropy_vfs_iter_write`, and the exec/fork/exit cache programs. **No fentry attach.** | BTF + privilege; otherwise **SKIP** (exit 0) |
@@ -312,10 +312,29 @@ sudo ./entropy-guard --policy examples/policy.yaml
 | Piece | Meaning |
 |------|---------|
 | Hook | `write`, `lsm.file_permission`, `lsm.inode_rename`, `lsm.inode_unlink`, `canary`, `lsm.file_open`, `lsm.read_overwrite`, `lsm.mmap_file`, or `any` |
-| Selector | `path` (directory prefix, bound to host dev+inode at load), `binary`, `cgroup` (id or path), `uid`, `container` (exact id). Fields in one selector AND together. |
+| Selector | `path` (directory prefix, bound to host dev+inode at load), `binary`, `cgroup` (id or path), `uid`, `container` (exact id). Fields in one selector AND together. A relative cgroup selector matches a whole component. One that ends in `-` matches the start of that component (`libpod-` matches `libpod-<id>.scope`, not `notlibpod-`). |
 | Action | `log`, `ignore`, `score`, `nofreeze`. `log` still scores and records that the named rule fired; `score` is the quiet default observe path. `deny` and `freeze` may be named. `freeze` stays inert unless `--freeze`. `deny` stays inert unless `--lsm-deny`, or `--freeze-deny` together with `--freeze`. `--freeze-deny` without `--freeze` logs dry-run and does not deny. A selector-less `ignore`, or a `deny`/`freeze`/`ignore` whose only selector is `path: /`, is refused. |
 
-The first matching rule wins. Path-only rules can be bypassed with hard links; canaries and later deny prefer inode identity. Paths collapse `//`, strip a trailing slash, and reject `.` or `..`. A write window matches a path selector from the last vfs_write inode. `ignore` and `nofreeze` path rules do not apply when that window touched more than one inode, or when `unique_capped` is set. `deny`, `freeze`, `log`, and `score` path rules still apply to that last path. Cgroup selectors match a whole path component or prefix, not a substring. Host processes use their cgroup path even when they are not in a container. The policy file must be a regular file (no symlink), at most 1 MiB, with no NUL bytes, and at least one rule. A canary still trips under a path-only `ignore`; a binary, cgroup, uid, or container `ignore` still suppresses it. Freeze and deny stay off by default.
+The first matching rule wins. Path-only rules can be bypassed with hard links; canaries and later deny prefer inode identity. Paths collapse `//`, strip a trailing slash, and reject `.` or `..`. A write window matches a path selector from the last vfs_write inode. `ignore` and `nofreeze` path rules do not apply when that window touched more than one inode, or when `unique_capped` is set. `deny`, `freeze`, `log`, and `score` path rules still apply to that last path. Cgroup selectors match a whole path component or prefix, not a substring. A relative selector that ends in `-` matches the start of one component, which is how a systemd container scope (`libpod-<id>.scope`, `docker-<id>.scope`) is named without a pod or namespace. Host processes use their cgroup path even when they are not in a container. The policy file must be a regular file (no symlink), at most 1 MiB, with no NUL bytes, and at least one rule. At most 64 rules are loaded, counting area presets. A canary still trips under a path-only `ignore`; a binary, cgroup, uid, or container `ignore` still suppresses it. Freeze and deny stay off by default.
+
+## Area presets
+
+`--area NAME` compiles a built-in area into those same hook / selector / action rules. Repeat it to combine areas. Compiled rules are appended after `--policy`, so a rule in the file matches first. No `--area` and no `--policy` still scores every regular file and freezes nobody. The presets name observe actions only (`score` and `ignore`). They do not name `deny` or `freeze`, and selecting an area does not turn those flags on.
+
+```bash
+sudo ./entropy-guard --area documents --area etc --area service-data --area scratch
+./entropy-guard policy --area documents --area scratch
+sudo ./entropy-guard --policy examples/areas.yaml   # the same compiled rules
+```
+
+| Area | What it compiles to |
+|------|---------------------|
+| `documents` (alias `home`) | `score` `/home` and `/root`, hook `any`. Desktop document directories sit under `/home`. A write window still carries magic flips; rewrites and canaries are on that same hook. |
+| `etc` (alias `/etc`) | `ignore` `/etc/update-motd.d` (path-only) and binaries under `/etc/update-motd.d/`. `ignore` `/usr/bin/apt`, `apt-get`, and `dpkg` only when the path is also under `/etc`. Then `score` `/etc`. |
+| `service-data` (alias `service`) | `ignore` postgres, mysql, mariadb, and redis data directories when the writer is that service's binary. Postgres compiled from `/usr/lib/postgresql/` is also selected by container cgroup scope (`libpod-`, `docker-`, `cri-containerd-`, `containerd-`, `crio-`) plus that binary and `/var/lib/postgresql`. The host rule has no cgroup selector. A different binary writing the data directory still scores. |
+| `scratch` | `ignore` `/tmp`, `/var/tmp`, `/run`, `/dev/shm`, `/var/cache`, and `/var/log`. Path-only, so a canary under those trees still trips. |
+
+Compile order is scratch, service data, `/etc`, then documents, whatever order the flags were given. First match wins, so a scratch ignore is not hidden by a later score. Container identity on this host is a cgroup label. There is no Kubernetes namespace, pod, or workload selector. An exact container id stays a `container:` field in a policy file. `/tmp` does not match `/tmp2`. `/usr/lib/postgresql` does not match `/usr/lib/postgresql-other`. `--scope` is still the older path and process allowlist; area presets do not replace it.
 
 ## Telemetry
 
@@ -439,6 +458,7 @@ src/userspace/tgid_window.h  # per-tgid count/mean/max (tests)
 examples/workstation.conf    # opt-in desktop scope (same as --scope workstation)
 examples/server.conf         # opt-in server scope (same as --scope server)
 examples/policy.yaml         # opt-in host policy (hook / selector / action)
+examples/areas.yaml          # area presets compiled to that policy
 tests/check.h
 tests/test_shannon.c
 tests/test_window.c

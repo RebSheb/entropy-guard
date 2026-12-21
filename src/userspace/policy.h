@@ -14,7 +14,7 @@
 
 #include "scope.h"
 
-#define EG_POLICY_RULES 32
+#define EG_POLICY_RULES 64
 #define EG_POLICY_NAME 64
 #define EG_POLICY_PATH 512
 #define EG_POLICY_BIN 256
@@ -141,5 +141,30 @@ int policy_resolve_fd_path(__u32 tgid, __u64 ino, __u32 dev, char *out,
 int policy_format_rule(const struct eg_policy_rule *r, char *out, size_t out_sz);
 int policy_list(const struct policy_set *p, char *out, size_t out_sz);
 int policy_normalize_path(char *dst, size_t dst_sz, const char *src);
+
+/* Built-in areas. Compile order is this enum order: scratch ignores,
+ * service-data ignores, /etc ignores then score, then documents score.
+ * Canonical names: scratch, service-data, etc, documents.
+ * Aliases: service, /etc, home.
+ */
+enum eg_policy_area {
+	EG_AREA_SCRATCH = 0,
+	EG_AREA_SERVICE = 1,
+	EG_AREA_ETC = 2,
+	EG_AREA_DOCUMENTS = 3,
+	EG_AREA_COUNT = 4,
+};
+
+int policy_area_id(const char *name);
+const char *policy_area_name(int id);
+
+/* Append compiled area rules. n == 0 is a no-op. Unknown name: -EINVAL.
+ * The same area twice in one call: -EEXIST. Observe actions only
+ * (score and ignore). deny and freeze are not compiled.
+ * Caller order does not matter; rules are appended in enum order so
+ * ignores match before a broader score on another area.
+ */
+int policy_compile_areas(struct policy_set *p, const char *const *names,
+			 unsigned n);
 
 #endif /* ENTROPY_GUARD_POLICY_H */

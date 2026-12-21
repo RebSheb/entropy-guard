@@ -112,6 +112,7 @@ enum {
 	OPT_ALLOW_CONTAINER,
 	OPT_HIGH_ENTROPY_BITS,
 	OPT_POLICY,
+	OPT_AREA,
 };
 
 #define MAX_CLI_PATHS 24
@@ -1613,13 +1614,16 @@ static void usage(const char *argv0)
 		"      --config FILE        Scope file (watch/ignore/allow-*; see examples/)\n"
 		"      --scope NAME         workstation or server (examples/*.conf)\n"
 		"      --policy FILE        Host policy (hook/selector/action; see examples/policy.yaml)\n"
+		"      --area NAME          Compile an area preset into that policy (repeatable).\n"
+		"                           documents, etc, service-data, scratch. Observe-only.\n"
 		"      --high-entropy-bits X  High-entropy window counter (default 7.0; 256-byte samples rarely exceed ~7.3)\n"
 		"      --magic-high-bits X  Unknown header counts as a flip at/above X (default 7.0)\n"
 		"      --weight-magic N     Points per magic flip, capped at 3/window (default 25)\n"
 		"      --metrics ADDR       Localhost dashboard, Prometheus, and status (default %s)\n"
 		"      --no-metrics         Do not listen\n"
 		"  status [--metrics ADDR]  Print hot tgids from a running daemon\n"
-		"  policy FILE              List rules in a host policy file\n"
+		"  policy [--area NAME...] [FILE]\n"
+		"                           List file rules and/or compiled area presets\n"
 		"  thaw TGID                SIGCONT a tgid this host can see (pidfd + starttime)\n"
 		"  -h, --help               Show this help\n",
 		argv0, DEFAULT_LOG_DIR, METRICS_DEFAULT_ADDR);
@@ -1642,21 +1646,76 @@ static int status_main(int argc, char **argv)
 	return metrics_fetch_status(addr);
 }
 
+static int area_load_fail(int err)
+{
+	if (err == -EINVAL)
+		fprintf(stderr,
+			"unknown --area (documents, etc, service-data, scratch)\n");
+	else if (err == -EEXIST)
+		fprintf(stderr, "duplicate --area\n");
+	else if (err == -ENOSPC)
+		fprintf(stderr, "area preset: policy rule cap (%u) exceeded\n",
+			EG_POLICY_RULES);
+	else
+		fprintf(stderr, "area preset: %s\n", strerror(-err));
+	return 1;
+}
+
 static int policy_main(int argc, char **argv)
 {
 	struct policy_set p;
+	const char *areas[EG_AREA_COUNT];
+	const char *file = NULL;
+	unsigned nareas = 0;
 	unsigned i;
 	int err;
 
-	if (argc != 3) {
-		fprintf(stderr, "usage: %s policy FILE\n", argv[0]);
+	for (i = 2; (int)i < argc; i++) {
+		if (strcmp(argv[i], "--area") == 0) {
+			if ((int)i + 1 >= argc || nareas >= EG_AREA_COUNT) {
+				fprintf(stderr,
+					"usage: %s policy [--area NAME...] [FILE]\n",
+					argv[0]);
+				return 1;
+			}
+			areas[nareas++] = argv[++i];
+		} else if (argv[i][0] == '-') {
+			fprintf(stderr, "usage: %s policy [--area NAME...] [FILE]\n",
+				argv[0]);
+			return 1;
+		} else if (file) {
+			fprintf(stderr, "usage: %s policy [--area NAME...] [FILE]\n",
+				argv[0]);
+			return 1;
+		} else {
+			file = argv[i];
+		}
+	}
+	if (!file && nareas == 0) {
+		fprintf(stderr, "usage: %s policy [--area NAME...] [FILE]\n",
+			argv[0]);
 		return 1;
 	}
+	for (i = 0; i < nareas; i++) {
+		if (policy_area_id(areas[i]) < 0) {
+			fprintf(stderr,
+				"unknown --area %s (documents, etc, service-data, scratch)\n",
+				areas[i]);
+			return 1;
+		}
+	}
 	policy_set_init(&p);
-	err = policy_parse_file(&p, argv[2]);
-	if (err) {
-		fprintf(stderr, "policy %s: %s\n", argv[2], strerror(-err));
-		return 1;
+	if (file) {
+		err = policy_parse_file(&p, file);
+		if (err) {
+			fprintf(stderr, "policy %s: %s\n", file, strerror(-err));
+			return 1;
+		}
+	}
+	if (nareas) {
+		err = policy_compile_areas(&p, areas, nareas);
+		if (err)
+			return area_load_fail(err);
 	}
 	(void)policy_bind_inos(&p);
 	for (i = 0; i < p.nrules; i++) {
@@ -1769,6 +1828,7 @@ int main(int argc, char **argv)
 		{ "no-metrics", no_argument, NULL, OPT_NO_METRICS },
 		{ "high-entropy-bits", required_argument, NULL, OPT_HIGH_ENTROPY_BITS },
 		{ "policy", required_argument, NULL, OPT_POLICY },
+		{ "area", required_argument, NULL, OPT_AREA },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
@@ -1816,6 +1876,8 @@ int main(int argc, char **argv)
 	int n_ctr = 0;
 	const char *config_path = NULL;
 	const char *policy_path = NULL;
+	const char *areas[EG_AREA_COUNT];
+	unsigned n_areas = 0;
 	int use_workstation = 0;
 	int use_server = 0;
 	int have_magic_high = 0;
@@ -2041,6 +2103,19 @@ int main(int argc, char **argv)
 		case OPT_POLICY:
 			policy_path = optarg;
 			break;
+		case OPT_AREA:
+			if (n_areas >= EG_AREA_COUNT) {
+				fprintf(stderr, "too many --area\n");
+				return 1;
+			}
+			if (policy_area_id(optarg) < 0) {
+				fprintf(stderr,
+					"unknown --area %s (documents, etc, service-data, scratch)\n",
+					optarg);
+				return 1;
+			}
+			areas[n_areas++] = optarg;
+			break;
 		case OPT_SCOPE:
 			if (strcmp(optarg, "workstation") == 0) {
 				use_workstation = 1;
@@ -2144,6 +2219,25 @@ int main(int argc, char **argv)
 				strerror(-err));
 			return 1;
 		}
+	}
+	if (n_areas) {
+		unsigned a;
+
+		err = policy_compile_areas(&g_policy, areas, n_areas);
+		if (err)
+			return area_load_fail(err);
+		fprintf(stderr, "entropy-guard: areas");
+		for (a = 0; a < EG_AREA_COUNT; a++) {
+			unsigned j;
+
+			for (j = 0; j < n_areas; j++) {
+				if (policy_area_id(areas[j]) == (int)a) {
+					fprintf(stderr, " %s", policy_area_name((int)a));
+					break;
+				}
+			}
+		}
+		fprintf(stderr, "\n");
 	}
 	for (i = 0; i < n_watch; i++) {
 		err = scope_add_path(&g_scope, EG_PATH_WATCH, cli_watch[i]);
