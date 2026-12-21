@@ -41,7 +41,8 @@ LSM_EMBED_C := src/userspace/lsm.bpf.embed.c
 USER_SRC := src/userspace/entropy-guard.c src/userspace/lsm-attach.c \
 	src/userspace/canary.c src/userspace/freeze.c \
 	src/userspace/metrics.c src/userspace/scope_load.c \
-	src/userspace/proc_cache.c src/userspace/ledger.c
+	src/userspace/proc_cache.c src/userspace/ledger.c \
+	src/userspace/dashboard.c
 BIN := entropy-guard
 
 TEST_SHANNON := tests/test_shannon
@@ -58,10 +59,12 @@ TEST_CGROUP := tests/test_cgroup
 TEST_PWRITE := tests/test_pwritev2
 TEST_PROC := tests/test_proc
 TEST_LEDGER := tests/test_ledger
+TEST_DASH := tests/test_dashboard
+TEST_METRICS := tests/test_metrics
 TEST_BINS := $(TEST_SHANNON) $(TEST_WINDOW) $(TEST_SAMPLE) $(TEST_BPF_LOAD) \
 	$(TEST_SCORE) $(TEST_CANARY) $(TEST_FREEZE) \
 	$(TEST_MAGIC) $(TEST_SCOPE) $(TEST_TELEM) $(TEST_CGROUP) $(TEST_PWRITE) \
-	$(TEST_PROC) $(TEST_LEDGER)
+	$(TEST_PROC) $(TEST_LEDGER) $(TEST_DASH) $(TEST_METRICS)
 
 .PHONY: all clean help test smoke smoke-podman
 
@@ -88,7 +91,8 @@ $(BIN): $(USER_SRC) $(EMBED_C) $(LSM_EMBED_C) src/bpf/entropy.h src/bpf/lsm.h \
 		src/userspace/agg.h src/userspace/canary.h src/userspace/freeze.h \
 		src/userspace/telemetry.h src/userspace/metrics.h \
 		src/userspace/scope_parse.h src/userspace/scope_load.h \
-		src/userspace/proc_cache.h src/userspace/ledger.h src/bpf/proc.h
+		src/userspace/proc_cache.h src/userspace/ledger.h src/bpf/proc.h \
+		src/userspace/dashboard.h
 	$(CC) $(CFLAGS) $(SYSTEMD_CFLAGS) -I src/bpf -I src/userspace -o $@ \
 		$(USER_SRC) $(EMBED_C) $(LSM_EMBED_C) $(LDFLAGS)
 
@@ -149,6 +153,19 @@ $(TEST_LEDGER): tests/test_ledger.c tests/check.h src/userspace/ledger.c \
 	$(CC) $(CFLAGS) -I src/bpf -I src/userspace -I tests -o $@ \
 		tests/test_ledger.c src/userspace/ledger.c
 
+$(TEST_DASH): tests/test_dashboard.c tests/check.h src/userspace/dashboard.c \
+		src/userspace/dashboard.h
+	$(CC) $(CFLAGS) -I src/userspace -I tests -o $@ \
+		tests/test_dashboard.c src/userspace/dashboard.c
+
+$(TEST_METRICS): tests/test_metrics.c tests/check.h src/userspace/metrics.c \
+		src/userspace/metrics.h src/userspace/dashboard.c \
+		src/userspace/dashboard.h src/userspace/telemetry.h \
+		src/bpf/entropy.h src/bpf/magic.h src/bpf/proc.h
+	$(CC) $(CFLAGS) -I src/bpf -I src/userspace -I tests -o $@ \
+		tests/test_metrics.c src/userspace/metrics.c \
+		src/userspace/dashboard.c -pthread
+
 test: $(TEST_BINS) $(BIN)
 	$(TEST_SHANNON)
 	$(TEST_WINDOW)
@@ -163,6 +180,8 @@ test: $(TEST_BINS) $(BIN)
 	$(TEST_PWRITE)
 	$(TEST_PROC)
 	$(TEST_LEDGER)
+	$(TEST_DASH)
+	$(TEST_METRICS)
 	@if [ "$$(id -u)" -eq 0 ]; then \
 		$(TEST_BPF_LOAD); \
 	elif sudo -n true >/dev/null 2>&1; then \

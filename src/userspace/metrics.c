@@ -19,9 +19,11 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "dashboard.h"
 #include "metrics.h"
 
 #define METRICS_BODY 65536
+#define METRICS_PATH 512
 
 static int parse_loopback(const char *hostport, struct sockaddr_in *addr)
 {
@@ -109,19 +111,24 @@ static int write_budget(int fd, const char *buf, size_t n)
 	return 0;
 }
 
-static void answer(int fd, int code, const char *reason, const char *body)
+static void answer(int fd, int code, const char *reason, const char *ctype,
+		   const char *body)
 {
-	char hdr[256];
+	char hdr[320];
 	size_t blen = body ? strlen(body) : 0;
 	int n;
 
+	if (!ctype)
+		ctype = "text/plain; charset=utf-8";
 	n = snprintf(hdr, sizeof(hdr),
 		     "HTTP/1.0 %d %s\r\n"
-		     "Content-Type: text/plain; charset=utf-8\r\n"
+		     "Content-Type: %s\r\n"
+		     "Cache-Control: no-store\r\n"
+		     "X-Content-Type-Options: nosniff\r\n"
 		     "Connection: close\r\n"
 		     "Content-Length: %zu\r\n"
 		     "\r\n",
-		     code, reason, blen);
+		     code, reason, ctype, blen);
 	if (n < 0)
 		return;
 	if (write_budget(fd, hdr, (size_t)n) != 0)
@@ -137,9 +144,35 @@ struct metrics_srv {
 	pthread_t thr;
 	int started;
 	volatile int stop;
+	char jsonl_path[METRICS_PATH];
+	char ledger_path[METRICS_PATH];
 };
 
 static struct metrics_srv srv = { .listen_fd = -1 };
+
+static int req_is(const char *req, const char *path)
+{
+	size_t n;
+
+	if (!req || !path || strncmp(req, "GET ", 4) != 0)
+		return 0;
+	n = strlen(path);
+	if (strncmp(req + 4, path, n) != 0)
+		return 0;
+	return req[4 + n] == ' ' || req[4 + n] == '?' || req[4 + n] == '\r' ||
+	       req[4 + n] == '\0';
+}
+
+void metrics_set_logs(const char *jsonl_path, const char *ledger_path)
+{
+	srv.jsonl_path[0] = '\0';
+	srv.ledger_path[0] = '\0';
+	if (jsonl_path && jsonl_path[0] && strcmp(jsonl_path, "-") != 0)
+		snprintf(srv.jsonl_path, sizeof(srv.jsonl_path), "%s", jsonl_path);
+	if (ledger_path && ledger_path[0])
+		snprintf(srv.ledger_path, sizeof(srv.ledger_path), "%s",
+			 ledger_path);
+}
 
 static void serve_one(int fd)
 {
@@ -148,6 +181,7 @@ static void serve_one(int fd)
 	struct telemetry snap;
 	struct pollfd pfd;
 	int flags;
+	int scrape;
 	ssize_t n;
 
 	flags = fcntl(fd, F_GETFL, 0);
@@ -163,17 +197,32 @@ static void serve_one(int fd)
 	if (n < 0)
 		n = 0;
 	req[n] = '\0';
+	scrape = req_is(req, "/metrics");
 	memset(&snap, 0, sizeof(snap));
 	if (srv.snap)
-		srv.snap(&snap, srv.user);
-	if (strncmp(req, "GET /metrics", 12) == 0) {
+		srv.snap(&snap, srv.user, scrape);
+	if (scrape) {
 		telemetry_render_metrics(&snap, body, sizeof(body));
-		answer(fd, 200, "OK", body);
-	} else if (strncmp(req, "GET /status", 11) == 0) {
+		answer(fd, 200, "OK", "text/plain; charset=utf-8", body);
+	} else if (req_is(req, "/status")) {
 		telemetry_render_status(&snap, body, sizeof(body));
-		answer(fd, 200, "OK", body);
+		answer(fd, 200, "OK", "text/plain; charset=utf-8", body);
+	} else if (req_is(req, "/events")) {
+		dashboard_tail_file(srv.jsonl_path, body, sizeof(body));
+		answer(fd, 200, "OK", "application/x-ndjson; charset=utf-8",
+		       body);
+	} else if (req_is(req, "/ledger")) {
+		dashboard_tail_file(srv.ledger_path, body, sizeof(body));
+		answer(fd, 200, "OK", "application/x-ndjson; charset=utf-8",
+		       body);
+	} else if (req_is(req, "/") || req_is(req, "/index.html")) {
+		answer(fd, 200, "OK", "text/html; charset=utf-8",
+		       dashboard_html());
+	} else if (req_is(req, "/favicon.ico")) {
+		answer(fd, 204, "No Content", "image/x-icon", "");
 	} else {
-		answer(fd, 404, "Not Found", "not found\n");
+		answer(fd, 404, "Not Found", "text/plain; charset=utf-8",
+		       "not found\n");
 	}
 	close(fd);
 }

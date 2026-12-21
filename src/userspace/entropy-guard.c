@@ -134,6 +134,8 @@ static struct proc_cache g_proc;
 static struct ledger g_ledger;
 static const char *metrics_addr = METRICS_DEFAULT_ADDR;
 static int metrics_on = 1;
+static char g_jsonl_path[512];
+static char g_ledger_path[512];
 static pthread_mutex_t telem_mu = PTHREAD_MUTEX_INITIALIZER;
 static int drops_fd = -1;
 static struct ring_buffer *g_rb;
@@ -158,6 +160,9 @@ static void telem_unlock(void)
 }
 
 static void telem_fill_ledger_proc(void);
+static void telem_fill_ident(void);
+static void ident_lookup(void *user, __u32 tgid, char *exe, size_t exe_sz,
+			 __u32 *ppid);
 
 static void telem_fill_scores(void)
 {
@@ -226,6 +231,53 @@ static void telem_fill_ledger_proc(void)
 					 top[i].comm);
 	telemetry_set_proc_cache(&g_telem, proc_cache_count(&g_proc),
 				 g_proc.nlive);
+	telem_fill_ident();
+}
+
+static const struct tgid_score *score_find(__u32 tgid)
+{
+	unsigned i;
+
+	for (i = 0; i < SCORE_SLOTS; i++) {
+		if (g_ctx.table.slots[i].in_use &&
+		    g_ctx.table.slots[i].tgid == tgid)
+			return &g_ctx.table.slots[i];
+	}
+	return NULL;
+}
+
+static void telem_fill_ident(void)
+{
+	unsigned order[TELEM_TGIDS];
+	unsigned n = 0, i, shown;
+
+	telemetry_clear_ident(&g_telem);
+	telem_rank(&g_telem, order, &n);
+	shown = n > TELEM_TOP ? TELEM_TOP : n;
+	for (i = 0; i < shown; i++) {
+		const struct telem_proc *p = &g_telem.procs[order[i]];
+		const struct tgid_score *s = score_find(p->tgid);
+		char exe[EG_PROC_EXE_LEN];
+		__u32 ppid = 0;
+		__u64 cg = p->cgroup_id;
+		struct eg_container *c = NULL;
+
+		exe[0] = '\0';
+		ident_lookup(NULL, p->tgid, exe, sizeof(exe), &ppid);
+		if (s) {
+			if (!cg)
+				cg = s->cgroup_id;
+			if (!ppid)
+				ppid = s->ppid;
+		}
+		if (cg)
+			c = eg_container_resolve(&g_ctr, cg,
+						 g_proc.proc_fs_ok ? p->tgid : 0);
+		telemetry_set_ident(&g_telem, i, p->tgid, ppid, p->uid, cg, exe,
+				    c && c->id[0] ? c->id : NULL,
+				    c && c->name[0] ? c->name : NULL,
+				    c && c->image[0] ? c->image : NULL);
+	}
 }
 
 static void ident_lookup(void *user, __u32 tgid, char *exe, size_t exe_sz,
@@ -260,11 +312,12 @@ static void fill_parent_from_cache(struct tgid_score *s, __u32 tgid)
 		(void)freeze_ppid_pgrp(tgid, &s->ppid, &s->pgrp);
 }
 
-static void telem_snap(struct telemetry *dst, void *user)
+static void telem_snap(struct telemetry *dst, void *user, int scrape)
 {
 	(void)user;
 	telem_lock();
-	g_telem.last_scrape_s = telem_now_s();
+	if (scrape)
+		g_telem.last_scrape_s = telem_now_s();
 	if (dst)
 		*dst = g_telem;
 	telem_unlock();
@@ -1267,7 +1320,7 @@ static void usage(const char *argv0)
 		"      --high-entropy-bits X  High-entropy window counter (default 7.0; 256-byte samples rarely exceed ~7.3)\n"
 		"      --magic-high-bits X  Unknown header counts as a flip at/above X (default 7.0)\n"
 		"      --weight-magic N     Points per magic flip, capped at 3/window (default 25)\n"
-		"      --metrics ADDR       Localhost Prometheus/status (default %s)\n"
+		"      --metrics ADDR       Localhost dashboard, Prometheus, and status (default %s)\n"
 		"      --no-metrics         Do not listen\n"
 		"  status [--metrics ADDR]  Print hot tgids from a running daemon\n"
 		"  thaw TGID                SIGCONT a tgid this host can see (pidfd + starttime)\n"
@@ -1849,6 +1902,8 @@ int main(int argc, char **argv)
 		profile = "detect";
 	}
 
+	g_jsonl_path[0] = '\0';
+	g_ledger_path[0] = '\0';
 	if (jsonl_path) {
 		if (strcmp(jsonl_path, "-") == 0) {
 			jsonl_fp = stdout;
@@ -1860,6 +1915,8 @@ int main(int argc, char **argv)
 					strerror(errno));
 				return 1;
 			}
+			snprintf(g_jsonl_path, sizeof(g_jsonl_path), "%s",
+				 jsonl_path);
 		}
 	}
 
@@ -1876,6 +1933,9 @@ int main(int argc, char **argv)
 				if (!jsonl_fp)
 					fprintf(stderr, "warning: fopen %s: %s\n",
 						path, strerror(errno));
+				else
+					snprintf(g_jsonl_path, sizeof(g_jsonl_path),
+						 "%s", path);
 			}
 			snprintf(path, sizeof(path), "%s/events.log", log_dir);
 			text_fp = fopen(path, "a");
@@ -1886,6 +1946,9 @@ int main(int argc, char **argv)
 			if (ledger_open(&g_ledger, path) != 0)
 				fprintf(stderr, "warning: fopen %s: %s\n", path,
 					strerror(errno));
+			else
+				snprintf(g_ledger_path, sizeof(g_ledger_path),
+					 "%s", path);
 		}
 	}
 
@@ -2111,7 +2174,10 @@ int main(int argc, char **argv)
 	signal(SIGTERM, on_signal);
 
 	if (metrics_on) {
-		int merr = metrics_start(metrics_addr, telem_snap, NULL);
+		int merr;
+
+		metrics_set_logs(g_jsonl_path, g_ledger_path);
+		merr = metrics_start(metrics_addr, telem_snap, NULL);
 
 		if (merr < 0) {
 			fprintf(stderr,
