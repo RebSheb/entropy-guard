@@ -23,9 +23,9 @@ typedef void (*metrics_snap_fn)(struct telemetry *dst, void *user, int scrape);
  */
 void metrics_set_logs(const char *jsonl_path, const char *ledger_path);
 
-/* Bind 127.0.0.1 and serve /, /metrics, /status, /events, and /ledger on a
- * separate thread so a hung client cannot stall the ring-buffer loop.
- * Returns 0, or -errno.
+/* Bind 127.0.0.1 and serve /, /dashboard.json, /metrics, /status, /events,
+ * and /ledger on a separate thread so a hung client cannot stall the
+ * ring-buffer loop. Host must be loopback. Returns 0, or -errno.
  */
 int metrics_start(const char *hostport, metrics_snap_fn snap, void *user);
 void metrics_stop(void);

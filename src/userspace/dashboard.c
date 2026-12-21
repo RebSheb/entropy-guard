@@ -7,8 +7,12 @@
 
 #define _GNU_SOURCE
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "dashboard.h"
 
@@ -80,22 +84,11 @@ static const char PAGE[] =
 	"<script>\n"
 	"function esc(s){return String(s==null?'':s).replace(/[&<>\"']/g,function(c){"
 	"return {'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c];});}\n"
-	"function kv(line){var o={},re=/([A-Za-z0-9_]+)=(\"[^\"]*\"|\\S+)/g,m;"
-	"while((m=re.exec(line))){var v=m[2];if(v.charAt(0)==='\"')v=v.slice(1,-1);o[m[1]]=v;}"
-	"return o;}\n"
 	"function rows(id,html){document.querySelector('#'+id+' tbody').innerHTML=html||"
 	"'<tr><td class=\"muted\" colspan=\"12\">none</td></tr>';}\n"
-	"function parseStatus(text){var st={c:{},hot:[],ident:{},ledger_top:[],"
-	"ledger_ex:[],magic:[],containers:[]};"
-	"text.split(/\\n/).forEach(function(line){if(!line)return;"
-	"if(line.indexOf('hot ')===0){st.hot.push(kv(line));return;}"
-	"if(line.indexOf('ident ')===0){var i=kv(line);st.ident[i.tgid]=i;return;}"
-	"if(line.indexOf('ledger_top ')===0){st.ledger_top.push(kv(line));return;}"
-	"if(line.indexOf('ledger_example ')===0){st.ledger_ex.push(kv(line));return;}"
-	"if(line.indexOf('magic_example ')===0){st.magic.push(kv(line));return;}"
-	"if(line.indexOf('container ')===0){st.containers.push(kv(line));return;}"
-	"if(line.indexOf('series ')===0)return;"
-	"st.c=kv(line);});return st;}\n"
+	"function bits(m){m=Number(m)||0;var f=String(m%1000);while(f.length<3)f='0'+f;"
+	"return Math.floor(m/1000)+'.'+f;}\n"
+	"function identMap(list){var o={};(list||[]).forEach(function(i){if(i&&i.tgid)o[i.tgid]=i;});return o;}\n"
 	"function parseJsonl(text){var out=[];if(!text)return out;"
 	"text.split(/\\n/).forEach(function(line){line=line.trim();if(!line||line.charAt(0)==='#')return;"
 	"try{out.push(JSON.parse(line));}catch(e){}});return out;}\n"
@@ -106,10 +99,10 @@ static const char PAGE[] =
 	"if((!id||id==='-')&&(!n||n==='-'))return '';"
 	"return esc((n&&n!=='-'?n:id)+(img&&img!=='-'?' / '+img:''));}\n"
 	"function identOf(st,tgid,fromJson){var i=st.ident[tgid]||{};"
-	"if(fromJson){if(!i.exe||i.exe==='-')i.exe=fromJson.exe;"
+	"if(fromJson){if(!i.exe)i.exe=fromJson.exe;"
 	"if(!i.ppid)i.ppid=fromJson.ppid;if(i.uid==null||i.uid==='')i.uid=fromJson.uid;"
-	"if(!i.cgroup||i.cgroup==='0')i.cgroup=fromJson.cgroup_id;"
-	"if(!i.container||i.container==='-'){i.container=fromJson.container_id;"
+	"if(!i.cgroup)i.cgroup=fromJson.cgroup_id;"
+	"if(!i.container){i.container=fromJson.container_id;"
 	"i.name=fromJson.container_name;i.image=fromJson.container_image;}}"
 	"return i;}\n"
 	"function lastByTgid(events){var m={};events.forEach(function(e){"
@@ -124,12 +117,14 @@ static const char PAGE[] =
 	"if(e.kind==='freeze')return (e.mode||'')+' '+(e.reason||'');"
 	"return e.kind||'';}\n"
 	"function load(){Promise.all(["
-	"fetch('/status',{cache:'no-store'}).then(function(r){return r.text();}),"
+	"fetch('/dashboard.json',{cache:'no-store'}).then(function(r){return r.json();}),"
 	"fetch('/events',{cache:'no-store'}).then(function(r){return r.text();}),"
 	"fetch('/ledger',{cache:'no-store'}).then(function(r){return r.text();})"
 	"]).then(function(parts){"
-	"var st=parseStatus(parts[0]),events=parseJsonl(parts[1]),ledger=parseJsonl(parts[2]);"
-	"var last=lastByTgid(events),c=st.c;"
+	"var st=parts[0]||{},events=parseJsonl(parts[1]),ledger=parseJsonl(parts[2]);"
+	"st.ident=identMap(st.ident);st.hot=st.hot||[];st.ledger_top=st.ledger_top||[];"
+	"st.ledger_ex=st.ledger_ex||[];st.magic=st.magic||[];"
+	"var last=lastByTgid(events),c=st;"
 	"document.getElementById('stamp').textContent='updated '+(new Date()).toLocaleTimeString();"
 	"rows('counters','<tr><td>'+esc(c.windows)+'</td><td>'+esc(c.warns)+'</td><td>'+"
 	"esc(c.actions)+'</td><td>'+esc(c.canary_trips)+'</td><td>'+esc(c.magic_flips)+'</td><td>'+"
@@ -141,7 +136,7 @@ static const char PAGE[] =
 	"return '<tr class=\"'+cls+'\"><td>'+esc(h.tgid)+'</td><td>'+esc(h.comm)+'</td><td class=\"mono\">'+"
 	"esc(i.exe||'-')+'</td><td>'+esc(i.ppid||'-')+'</td><td>'+esc(i.uid||h.uid||'-')+'</td><td>'+"
 	"esc(i.cgroup||h.cgroup||'-')+'</td><td>'+(ctrLabel(i,1)||'<span class=\"muted\">host</span>')+"
-	"'</td><td class=\"num\">'+esc(h.entropy_max)+'</td><td class=\"num\">'+esc(h.warns)+'</td><td class=\"num\">'+"
+	"'</td><td class=\"num\">'+esc(bits(h.entropy_max_mbit))+'</td><td class=\"num\">'+esc(h.warns)+'</td><td class=\"num\">'+"
 	"esc(h.actions)+'</td><td class=\"num\">'+esc(h.magic_flips)+'</td></tr>';}).join(''));"
 	"rows('ledger_top',st.ledger_top.map(function(r){return '<tr><td>'+esc(r.tgid)+'</td><td>'+"
 	"esc(r.comm)+'</td><td class=\"num\">'+esc(r.ops)+'</td></tr>';}).join(''));"
@@ -166,41 +161,50 @@ const char *dashboard_html(void)
 
 size_t dashboard_tail_file(const char *path, char *buf, size_t cap)
 {
-	FILE *fp;
-	long sz, start, nread;
+	struct stat st;
+	off_t sz, start;
 	char tmp[DASH_TAIL_BYTES + 1];
 	char *nl;
-	size_t n;
+	size_t n, got = 0;
+	int fd;
 
 	if (!buf || cap == 0)
 		return 0;
 	buf[0] = '\0';
 	if (!path || !path[0])
 		return 0;
-	fp = fopen(path, "r");
-	if (!fp)
+	fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
 		return 0;
-	if (fseek(fp, 0, SEEK_END) != 0) {
-		fclose(fp);
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+		close(fd);
 		return 0;
 	}
-	sz = ftell(fp);
+	sz = st.st_size;
 	if (sz < 0) {
-		fclose(fp);
+		close(fd);
 		return 0;
 	}
 	start = 0;
-	if (sz > (long)DASH_TAIL_BYTES)
-		start = sz - (long)DASH_TAIL_BYTES;
-	if (fseek(fp, start, SEEK_SET) != 0) {
-		fclose(fp);
-		return 0;
+	if (sz > (off_t)DASH_TAIL_BYTES)
+		start = sz - (off_t)DASH_TAIL_BYTES;
+	while (got < DASH_TAIL_BYTES) {
+		ssize_t r = pread(fd, tmp + got, DASH_TAIL_BYTES - got,
+				  start + (off_t)got);
+
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (r == 0)
+			break;
+		got += (size_t)r;
 	}
-	nread = (long)fread(tmp, 1, DASH_TAIL_BYTES, fp);
-	fclose(fp);
-	if (nread <= 0)
+	close(fd);
+	if (got == 0)
 		return 0;
-	tmp[nread] = '\0';
+	tmp[got] = '\0';
 	nl = tmp;
 	if (start > 0) {
 		nl = strchr(tmp, '\n');

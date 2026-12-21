@@ -114,7 +114,7 @@ static int write_budget(int fd, const char *buf, size_t n)
 static void answer(int fd, int code, const char *reason, const char *ctype,
 		   const char *body)
 {
-	char hdr[320];
+	char hdr[768];
 	size_t blen = body ? strlen(body) : 0;
 	int n;
 
@@ -125,6 +125,11 @@ static void answer(int fd, int code, const char *reason, const char *ctype,
 		     "Content-Type: %s\r\n"
 		     "Cache-Control: no-store\r\n"
 		     "X-Content-Type-Options: nosniff\r\n"
+		     "X-Frame-Options: DENY\r\n"
+		     "Content-Security-Policy: default-src 'none'; "
+		     "script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+		     "connect-src 'self'; img-src 'self'; base-uri 'none'; "
+		     "form-action 'none'; frame-ancestors 'none'\r\n"
 		     "Connection: close\r\n"
 		     "Content-Length: %zu\r\n"
 		     "\r\n",
@@ -163,6 +168,63 @@ static int req_is(const char *req, const char *path)
 	       req[4 + n] == '\0';
 }
 
+static int host_port_ok(const char *p)
+{
+	if (!p || !*p)
+		return 1;
+	if (*p != ':')
+		return 0;
+	p++;
+	if (!*p)
+		return 0;
+	for (; *p; p++) {
+		if (*p < '0' || *p > '9')
+			return 0;
+	}
+	return 1;
+}
+
+static int host_allowed(const char *req)
+{
+	const char *p, *end;
+	char host[80];
+	size_t n = 0;
+
+	if (!req)
+		return 0;
+	p = req;
+	while (*p) {
+		if ((p == req || p[-1] == '\n') &&
+		    (p[0] == 'H' || p[0] == 'h') &&
+		    (p[1] == 'O' || p[1] == 'o') &&
+		    (p[2] == 'S' || p[2] == 's') &&
+		    (p[3] == 'T' || p[3] == 't') && p[4] == ':') {
+			p += 5;
+			while (*p == ' ' || *p == '\t')
+				p++;
+			end = p;
+			while (*end && *end != '\r' && *end != '\n')
+				end++;
+			while (end > p && (end[-1] == ' ' || end[-1] == '\t'))
+				end--;
+			n = (size_t)(end - p);
+			if (n == 0 || n >= sizeof(host))
+				return 0;
+			memcpy(host, p, n);
+			host[n] = '\0';
+			if (strncmp(host, "127.0.0.1", 9) == 0)
+				return host_port_ok(host + 9);
+			if (strncmp(host, "localhost", 9) == 0)
+				return host_port_ok(host + 9);
+			if (strncmp(host, "[::1]", 5) == 0)
+				return host_port_ok(host + 5);
+			return 0;
+		}
+		p++;
+	}
+	return 0;
+}
+
 void metrics_set_logs(const char *jsonl_path, const char *ledger_path)
 {
 	srv.jsonl_path[0] = '\0';
@@ -176,7 +238,7 @@ void metrics_set_logs(const char *jsonl_path, const char *ledger_path)
 
 static void serve_one(int fd)
 {
-	char req[512];
+	char req[2048];
 	char body[METRICS_BODY];
 	struct telemetry snap;
 	struct pollfd pfd;
@@ -197,6 +259,12 @@ static void serve_one(int fd)
 	if (n < 0)
 		n = 0;
 	req[n] = '\0';
+	if (!host_allowed(req)) {
+		answer(fd, 403, "Forbidden", "text/plain; charset=utf-8",
+		       "loopback host required\n");
+		close(fd);
+		return;
+	}
 	scrape = req_is(req, "/metrics");
 	memset(&snap, 0, sizeof(snap));
 	if (srv.snap)
@@ -207,6 +275,9 @@ static void serve_one(int fd)
 	} else if (req_is(req, "/status")) {
 		telemetry_render_status(&snap, body, sizeof(body));
 		answer(fd, 200, "OK", "text/plain; charset=utf-8", body);
+	} else if (req_is(req, "/dashboard.json")) {
+		telemetry_render_json(&snap, body, sizeof(body));
+		answer(fd, 200, "OK", "application/json; charset=utf-8", body);
 	} else if (req_is(req, "/events")) {
 		dashboard_tail_file(srv.jsonl_path, body, sizeof(body));
 		answer(fd, 200, "OK", "application/x-ndjson; charset=utf-8",

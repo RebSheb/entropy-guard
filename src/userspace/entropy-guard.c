@@ -160,7 +160,7 @@ static void telem_unlock(void)
 }
 
 static void telem_fill_ledger_proc(void);
-static void telem_fill_ident(void);
+static void telem_refresh_ident(void);
 static void ident_lookup(void *user, __u32 tgid, char *exe, size_t exe_sz,
 			 __u32 *ppid);
 
@@ -231,7 +231,6 @@ static void telem_fill_ledger_proc(void)
 					 top[i].comm);
 	telemetry_set_proc_cache(&g_telem, proc_cache_count(&g_proc),
 				 g_proc.nlive);
-	telem_fill_ident();
 }
 
 static const struct tgid_score *score_find(__u32 tgid)
@@ -246,24 +245,42 @@ static const struct tgid_score *score_find(__u32 tgid)
 	return NULL;
 }
 
-static void telem_fill_ident(void)
+/* Snapshot hot tgids under the lock, then resolve binary/parent/cgroup
+ * without holding telem_mu. Score crossings do not refresh identity.
+ */
+static void telem_refresh_ident(void)
 {
+	struct telem_ident ids[TELEM_IDENT];
+	__u32 tgids[TELEM_IDENT];
+	__u32 uids[TELEM_IDENT];
+	__u64 cgroups[TELEM_IDENT];
 	unsigned order[TELEM_TGIDS];
 	unsigned n = 0, i, shown;
 
-	telemetry_clear_ident(&g_telem);
+	memset(ids, 0, sizeof(ids));
+	telem_lock();
 	telem_rank(&g_telem, order, &n);
 	shown = n > TELEM_TOP ? TELEM_TOP : n;
+	if (shown > TELEM_IDENT)
+		shown = TELEM_IDENT;
 	for (i = 0; i < shown; i++) {
 		const struct telem_proc *p = &g_telem.procs[order[i]];
-		const struct tgid_score *s = score_find(p->tgid);
+
+		tgids[i] = p->tgid;
+		uids[i] = p->uid;
+		cgroups[i] = p->cgroup_id;
+	}
+	telem_unlock();
+
+	for (i = 0; i < shown; i++) {
+		const struct tgid_score *s = score_find(tgids[i]);
 		char exe[EG_PROC_EXE_LEN];
 		__u32 ppid = 0;
-		__u64 cg = p->cgroup_id;
+		__u64 cg = cgroups[i];
 		struct eg_container *c = NULL;
 
 		exe[0] = '\0';
-		ident_lookup(NULL, p->tgid, exe, sizeof(exe), &ppid);
+		ident_lookup(NULL, tgids[i], exe, sizeof(exe), &ppid);
 		if (s) {
 			if (!cg)
 				cg = s->cgroup_id;
@@ -272,12 +289,29 @@ static void telem_fill_ident(void)
 		}
 		if (cg)
 			c = eg_container_resolve(&g_ctr, cg,
-						 g_proc.proc_fs_ok ? p->tgid : 0);
-		telemetry_set_ident(&g_telem, i, p->tgid, ppid, p->uid, cg, exe,
-				    c && c->id[0] ? c->id : NULL,
-				    c && c->name[0] ? c->name : NULL,
-				    c && c->image[0] ? c->image : NULL);
+						 g_proc.proc_fs_ok ? tgids[i] : 0);
+		ids[i].in_use = 1;
+		ids[i].tgid = tgids[i];
+		ids[i].ppid = ppid;
+		ids[i].uid = uids[i];
+		ids[i].cgroup_id = cg;
+		snprintf(ids[i].exe, sizeof(ids[i].exe), "%s", exe);
+		if (c && c->id[0])
+			snprintf(ids[i].container_id, sizeof(ids[i].container_id),
+				 "%s", c->id);
+		if (c && c->name[0])
+			snprintf(ids[i].container_name,
+				 sizeof(ids[i].container_name), "%s", c->name);
+		if (c && c->image[0])
+			snprintf(ids[i].container_image,
+				 sizeof(ids[i].container_image), "%s", c->image);
 	}
+
+	telem_lock();
+	telemetry_clear_ident(&g_telem);
+	for (i = 0; i < shown; i++)
+		g_telem.idents[i] = ids[i];
+	telem_unlock();
 }
 
 static void ident_lookup(void *user, __u32 tgid, char *exe, size_t exe_sz,
@@ -2258,6 +2292,7 @@ int main(int argc, char **argv)
 				(void)bpf_map_lookup_elem(drops_fd, &dk, &ent);
 			if (g_ctx.lsm)
 				(void)lsm_drops_read(g_ctx.lsm, &lsm_d);
+			telem_refresh_ident();
 			telem_lock();
 			telem_fill_ledger_proc();
 			if (drops_fd >= 0 || g_ctx.lsm)
