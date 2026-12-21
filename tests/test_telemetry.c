@@ -44,6 +44,8 @@ static void test_series_and_counters(void)
 	b.samples = 1;
 	again.samples = 1;
 	cold.samples = 1;
+	a.cgroup_id = 42;
+	a.uid = 1000;
 	telemetry_on_window(&t, &a);
 	telemetry_on_window(&t, &b);
 	telemetry_on_window(&t, &again);
@@ -59,6 +61,8 @@ static void test_series_and_counters(void)
 	telemetry_on_ledger(&t, 9, 43, 1, 6, "doc.pdf");
 	telemetry_on_ledger(&t, 9, 44, 1, 7, "map.bin");
 	telemetry_set_ledger_top(&t, 0, 9, 3, "dd");
+	telemetry_set_ident(&t, 0, 9, 1, 1000, 42, "/usr/bin/dd", NULL, NULL,
+			    NULL);
 
 	CHECK_EQ_U(t.windows, 3); /* two for tgid 9, one for 3; re-emit merged */
 	CHECK_EQ_U(t.high_entropy_windows, 1); /* only 7.984 >= 7.0; 1.200 is not */
@@ -82,6 +86,12 @@ static void test_series_and_counters(void)
 	hot = strstr(status, "hot tgid=9");
 	cold_at = strstr(status, "hot tgid=3");
 	CHECK(hot && cold_at && hot < cold_at, "hot tgid listed before cold");
+	CHECK(strstr(status, "uid=1000") != NULL, "hot uid");
+	CHECK(strstr(status, "cgroup=42") != NULL, "hot cgroup");
+	CHECK(strstr(status, "ringbuf_drops=4") != NULL, "status drops");
+	CHECK(strstr(status, "ringbuf_lag_bytes=128") != NULL, "status lag");
+	CHECK(strstr(status, "ident tgid=9 exe=/usr/bin/dd ppid=1") != NULL,
+	      "ident binary and parent");
 
 	CHECK(strstr(metrics, "entropy_guard_windows_total 3") != NULL, "windows counter");
 	CHECK(strstr(metrics, "entropy_guard_magic_flips_total 1") != NULL, "flips");
@@ -106,6 +116,7 @@ static void test_series_and_counters(void)
 	      "ledger mmap counter");
 	CHECK(strstr(status, "ledger_example tgid=9 op=rewrite") != NULL,
 	      "ledger example");
+	CHECK(strstr(status, "path=\"doc.pdf\"") != NULL, "quoted ledger path");
 	CHECK(strstr(status, "op=read_overwrite") != NULL, "overwrite example");
 	CHECK(strstr(status, "op=mmap") != NULL, "mmap example");
 	CHECK(strstr(status, "ledger_top tgid=9") != NULL, "ledger top");
@@ -136,6 +147,32 @@ static void test_series_and_counters(void)
 	      "series gauge 1");
 }
 
+static void test_json_path_escape(void)
+{
+	struct telemetry t;
+	char json[8192];
+	char status[4096];
+
+	telemetry_init(&t);
+	telemetry_on_ledger(&t, 9, 42, 1, 1, "my file tgid=1");
+	telemetry_on_ledger(&t, 9, 43, 1, 1, "odd\ninject");
+	telemetry_render_json(&t, json, sizeof(json));
+	telemetry_render_status(&t, status, sizeof(status));
+
+	CHECK(strstr(json, "\"path\":\"my file tgid=1\"") != NULL,
+	      "json keeps spaced path");
+	CHECK(strstr(json, "\"tgid\":9") != NULL, "json tgid stays numeric");
+	CHECK(strstr(json, "\"path\":\"odd\\ninject\"") != NULL,
+	      "json escapes newline in path");
+	CHECK(strstr(json, "odd\ninject") == NULL, "json has no raw newline in path");
+
+	CHECK(strstr(status, "path=\"my file tgid=1\"") != NULL,
+	      "status quotes spaced path");
+	CHECK(strstr(status, "odd_inject") != NULL,
+	      "status replaces newline in path");
+	CHECK(strstr(status, "\ninject") == NULL, "newline in path does not inject a row");
+}
+
 static void test_series_cap(void)
 {
 	struct telemetry t;
@@ -159,6 +196,7 @@ static void test_series_cap(void)
 int main(void)
 {
 	test_series_and_counters();
+	test_json_path_escape();
 	test_series_cap();
 	return check_finish("test_telemetry");
 }

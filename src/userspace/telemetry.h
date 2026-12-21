@@ -16,6 +16,7 @@
 
 #include "entropy.h"
 #include "magic.h"
+#include "proc.h"
 
 #define TELEM_TGIDS 32
 #define TELEM_SERIES 8
@@ -51,6 +52,7 @@ struct telem_proc {
 	__u32 magic_flips;
 	__u32 last_window_flips; /* flips already counted for last_ktime */
 	__u64 last_ktime;
+	__u64 cgroup_id;
 	__u8 in_use;
 	__u8 nseries;
 	__u8 head; /* next write index */
@@ -92,6 +94,20 @@ struct telem_ctr {
 };
 
 #define TELEM_LEDGER_EX 8
+#define TELEM_IDENT TELEM_TOP
+
+struct telem_ident {
+	__u32 tgid;
+	__u32 ppid;
+	__u32 uid;
+	__u32 _pad;
+	__u64 cgroup_id;
+	char exe[EG_PROC_EXE_LEN];
+	char container_id[64];
+	char container_name[64];
+	char container_image[96];
+	__u8 in_use;
+};
 
 struct telem_ledger_ex {
 	__u64 inode;
@@ -148,6 +164,7 @@ struct telemetry {
 	struct telem_ledger_ex ledger_ex[TELEM_LEDGER_EX];
 	__u8 ledger_ex_i;
 	__u8 _pad_led[7];
+	struct telem_ident idents[TELEM_IDENT];
 };
 
 static inline __u64 telem_now_s(void)
@@ -297,6 +314,8 @@ static inline void telemetry_on_window(struct telemetry *t,
 	if (!p)
 		return;
 	p->uid = e->uid;
+	if (e->cgroup_id)
+		p->cgroup_id = e->cgroup_id;
 	if (e->comm[0])
 		telem_copy_comm(p->comm, e->comm);
 
@@ -505,6 +524,42 @@ static inline void telemetry_set_ledger_top(struct telemetry *t, unsigned i,
 	telem_copy_comm(t->ledger_top[i].comm, comm);
 }
 
+static inline void telemetry_clear_ident(struct telemetry *t)
+{
+	if (t)
+		memset(t->idents, 0, sizeof(t->idents));
+}
+
+static inline void telemetry_set_ident(struct telemetry *t, unsigned i, __u32 tgid,
+				       __u32 ppid, __u32 uid, __u64 cgroup_id,
+				       const char *exe, const char *container_id,
+				       const char *container_name,
+				       const char *container_image)
+{
+	struct telem_ident *id;
+
+	if (!t || i >= TELEM_IDENT || !tgid)
+		return;
+	id = &t->idents[i];
+	memset(id, 0, sizeof(*id));
+	id->in_use = 1;
+	id->tgid = tgid;
+	id->ppid = ppid;
+	id->uid = uid;
+	id->cgroup_id = cgroup_id;
+	if (exe)
+		snprintf(id->exe, sizeof(id->exe), "%s", exe);
+	if (container_id)
+		snprintf(id->container_id, sizeof(id->container_id), "%s",
+			 container_id);
+	if (container_name)
+		snprintf(id->container_name, sizeof(id->container_name), "%s",
+			 container_name);
+	if (container_image)
+		snprintf(id->container_image, sizeof(id->container_image), "%s",
+			 container_image);
+}
+
 static inline void telemetry_set_ctr_score(struct telemetry *t, unsigned i,
 					   __u32 score, const char *id,
 					   const char *name, const char *image)
@@ -644,7 +699,7 @@ static inline size_t telemetry_render_status(const struct telemetry *t, char *bu
 		__u64 up = (t->start_s && now >= t->start_s) ? now - t->start_s : 0;
 
 		snprintf(line, sizeof(line),
-			 "windows=%llu high_entropy_windows=%llu canary_trips=%llu freezes_dry_run=%llu freezes_real=%llu freezes_allowlisted=%llu magic_flips=%llu warns=%llu actions=%llu proc_cache=%llu proc_live=%llu ledger=%llu rewrite=%llu rename=%llu unlink=%llu canary_ledger=%llu open=%llu read_overwrite=%llu mmap=%llu uptime_s=%llu last_update_s=%llu last_scrape_s=%llu\n",
+			 "windows=%llu high_entropy_windows=%llu canary_trips=%llu freezes_dry_run=%llu freezes_real=%llu freezes_allowlisted=%llu magic_flips=%llu warns=%llu actions=%llu proc_cache=%llu proc_live=%llu ledger=%llu rewrite=%llu rename=%llu unlink=%llu canary_ledger=%llu open=%llu read_overwrite=%llu mmap=%llu ringbuf_drops=%llu ringbuf_lag_bytes=%llu uptime_s=%llu last_update_s=%llu last_scrape_s=%llu\n",
 			 (unsigned long long)t->windows,
 			 (unsigned long long)t->high_entropy_windows,
 			 (unsigned long long)t->canary_trips,
@@ -663,6 +718,8 @@ static inline size_t telemetry_render_status(const struct telemetry *t, char *bu
 			 (unsigned long long)t->ledger_opens,
 			 (unsigned long long)t->ledger_read_overwrites,
 			 (unsigned long long)t->ledger_mmaps,
+			 (unsigned long long)t->ringbuf_drops,
+			 (unsigned long long)t->ringbuf_lag_bytes,
 			 (unsigned long long)up, (unsigned long long)t->last_update_s,
 			 (unsigned long long)t->last_scrape_s);
 		telem_append(buf, sz, &used, line);
@@ -677,8 +734,9 @@ static inline size_t telemetry_render_status(const struct telemetry *t, char *bu
 
 		telem_escape_label(p->comm, comm, sizeof(comm));
 		snprintf(line, sizeof(line),
-			 "hot tgid=%u comm=%s entropy_max=%u.%03u warns=%u actions=%u magic_flips=%u\n",
-			 p->tgid, comm[0] ? comm : "-", mx / 1000, mx % 1000,
+			 "hot tgid=%u comm=%s uid=%u cgroup=%llu entropy_max=%u.%03u warns=%u actions=%u magic_flips=%u\n",
+			 p->tgid, comm[0] ? comm : "-", p->uid,
+			 (unsigned long long)p->cgroup_id, mx / 1000, mx % 1000,
 			 p->warns, p->actions, p->magic_flips);
 		if (telem_append(buf, sz, &used, line) != 0)
 			break;
@@ -699,6 +757,25 @@ static inline size_t telemetry_render_status(const struct telemetry *t, char *bu
 			if (telem_append(buf, sz, &used, line) != 0)
 				break;
 		}
+	}
+	for (i = 0; i < TELEM_IDENT; i++) {
+		const struct telem_ident *id = &t->idents[i];
+		char exe[EG_PROC_EXE_LEN * 2];
+		char cid[96], cname[96], cimage[128];
+
+		if (!id->in_use)
+			continue;
+		telem_escape_label(id->exe, exe, sizeof(exe));
+		telem_escape_label(id->container_id, cid, sizeof(cid));
+		telem_escape_label(id->container_name, cname, sizeof(cname));
+		telem_escape_label(id->container_image, cimage, sizeof(cimage));
+		snprintf(line, sizeof(line),
+			 "ident tgid=%u exe=%s ppid=%u uid=%u cgroup=%llu container=%s name=%s image=%s\n",
+			 id->tgid, exe[0] ? exe : "-", id->ppid, id->uid,
+			 (unsigned long long)id->cgroup_id, cid[0] ? cid : "-",
+			 cname[0] ? cname : "-", cimage[0] ? cimage : "-");
+		if (telem_append(buf, sz, &used, line) != 0)
+			break;
 	}
 	for (i = 0; i < TELEM_MAGIC_EX; i++) {
 		const struct telem_magic_ex *ex = &t->magic_ex[i];
@@ -763,10 +840,15 @@ static inline size_t telemetry_render_status(const struct telemetry *t, char *bu
 			opn = "read_overwrite";
 		else if (ex->op == 7)
 			opn = "mmap";
-		snprintf(line, sizeof(line),
-			 "ledger_example tgid=%u op=%s inode=%llu path=%s\n",
-			 ex->tgid, opn, (unsigned long long)ex->inode,
-			 ex->path[0] ? ex->path : "-");
+		{
+			char path[sizeof(ex->path) * 2];
+
+			telem_escape_label(ex->path, path, sizeof(path));
+			snprintf(line, sizeof(line),
+				 "ledger_example tgid=%u op=%s inode=%llu path=\"%s\"\n",
+				 ex->tgid, opn, (unsigned long long)ex->inode,
+				 path[0] ? path : "-");
+		}
 		if (telem_append(buf, sz, &used, line) != 0)
 			break;
 	}
@@ -1002,6 +1084,237 @@ static inline size_t telemetry_render_metrics(const struct telemetry *t, char *b
 		if (telem_append(buf, sz, &used, line) != 0)
 			return used;
 	}
+	return used;
+}
+
+static inline void telem_json_escape(const char *in, char *out, size_t out_sz)
+{
+	size_t o = 0;
+
+	if (!out || out_sz == 0)
+		return;
+	if (!in)
+		in = "";
+	for (; *in && o + 2 < out_sz; in++) {
+		unsigned char c = (unsigned char)*in;
+
+		if (c == '\\' || c == '"') {
+			if (o + 3 >= out_sz)
+				break;
+			out[o++] = '\\';
+			out[o++] = (char)c;
+		} else if (c == '\n') {
+			if (o + 3 >= out_sz)
+				break;
+			out[o++] = '\\';
+			out[o++] = 'n';
+		} else if (c == '\r') {
+			if (o + 3 >= out_sz)
+				break;
+			out[o++] = '\\';
+			out[o++] = 'r';
+		} else if (c == '\t') {
+			if (o + 3 >= out_sz)
+				break;
+			out[o++] = '\\';
+			out[o++] = 't';
+		} else if (c < 0x20 || c == 0x7f) {
+			if (o + 7 >= out_sz)
+				break;
+			o += (size_t)snprintf(out + o, out_sz - o, "\\u%04x", c);
+		} else {
+			out[o++] = (char)c;
+		}
+	}
+	out[o] = '\0';
+}
+
+/* Structured snapshot for the loopback dashboard. /status stays the text dump. */
+static inline size_t telemetry_render_json(const struct telemetry *t, char *buf,
+					   size_t sz)
+{
+	unsigned order[TELEM_TGIDS];
+	unsigned n = 0, i, shown;
+	size_t used = 0;
+	char line[1024];
+	char comm[ENTROPY_COMM_LEN * 2];
+	int first;
+
+	if (!buf || sz == 0)
+		return 0;
+	buf[0] = '\0';
+	if (!t)
+		return 0;
+	{
+		__u64 now = telem_now_s();
+		__u64 up = (t->start_s && now >= t->start_s) ? now - t->start_s : 0;
+
+		snprintf(line, sizeof(line),
+			 "{\"windows\":%llu,\"high_entropy_windows\":%llu,\"canary_trips\":%llu,"
+			 "\"freezes_dry_run\":%llu,\"freezes_real\":%llu,\"freezes_allowlisted\":%llu,"
+			 "\"magic_flips\":%llu,\"warns\":%llu,\"actions\":%llu,"
+			 "\"proc_cache\":%llu,\"proc_live\":%llu,\"ledger\":%llu,"
+			 "\"rewrite\":%llu,\"rename\":%llu,\"unlink\":%llu,\"canary_ledger\":%llu,"
+			 "\"open\":%llu,\"read_overwrite\":%llu,\"mmap\":%llu,"
+			 "\"ringbuf_drops\":%llu,\"ringbuf_lag_bytes\":%llu,"
+			 "\"uptime_s\":%llu,\"last_update_s\":%llu,\"last_scrape_s\":%llu",
+			 (unsigned long long)t->windows,
+			 (unsigned long long)t->high_entropy_windows,
+			 (unsigned long long)t->canary_trips,
+			 (unsigned long long)t->freezes_dry_run,
+			 (unsigned long long)t->freezes_real,
+			 (unsigned long long)t->freezes_allowlisted,
+			 (unsigned long long)t->magic_flips,
+			 (unsigned long long)t->warns, (unsigned long long)t->actions,
+			 (unsigned long long)t->proc_cache_entries,
+			 (unsigned long long)t->proc_cache_live,
+			 (unsigned long long)t->ledger_events,
+			 (unsigned long long)t->ledger_rewrites,
+			 (unsigned long long)t->ledger_renames,
+			 (unsigned long long)t->ledger_unlinks,
+			 (unsigned long long)t->ledger_canaries,
+			 (unsigned long long)t->ledger_opens,
+			 (unsigned long long)t->ledger_read_overwrites,
+			 (unsigned long long)t->ledger_mmaps,
+			 (unsigned long long)t->ringbuf_drops,
+			 (unsigned long long)t->ringbuf_lag_bytes,
+			 (unsigned long long)up, (unsigned long long)t->last_update_s,
+			 (unsigned long long)t->last_scrape_s);
+		if (telem_append(buf, sz, &used, line) != 0)
+			return used;
+	}
+
+	if (telem_append(buf, sz, &used, ",\"hot\":[") != 0)
+		return used;
+	telem_rank(t, order, &n);
+	shown = n > TELEM_TOP ? TELEM_TOP : n;
+	first = 1;
+	for (i = 0; i < shown; i++) {
+		const struct telem_proc *p = &t->procs[order[i]];
+		__u16 mx = telem_latest_max(p);
+
+		telem_json_escape(p->comm, comm, sizeof(comm));
+		snprintf(line, sizeof(line),
+			 "%s{\"tgid\":%u,\"comm\":\"%s\",\"uid\":%u,\"cgroup\":%llu,"
+			 "\"entropy_max_mbit\":%u,\"warns\":%u,\"actions\":%u,\"magic_flips\":%u}",
+			 first ? "" : ",", p->tgid, comm, p->uid,
+			 (unsigned long long)p->cgroup_id, mx, p->warns, p->actions,
+			 p->magic_flips);
+		if (telem_append(buf, sz, &used, line) != 0)
+			return used;
+		first = 0;
+	}
+	if (telem_append(buf, sz, &used, "],\"ident\":[") != 0)
+		return used;
+	first = 1;
+	for (i = 0; i < TELEM_IDENT; i++) {
+		const struct telem_ident *id = &t->idents[i];
+		char exe[EG_PROC_EXE_LEN * 2];
+		char cid[128], cname[128], cimage[192];
+
+		if (!id->in_use)
+			continue;
+		telem_json_escape(id->exe, exe, sizeof(exe));
+		telem_json_escape(id->container_id, cid, sizeof(cid));
+		telem_json_escape(id->container_name, cname, sizeof(cname));
+		telem_json_escape(id->container_image, cimage, sizeof(cimage));
+		snprintf(line, sizeof(line),
+			 "%s{\"tgid\":%u,\"exe\":\"%s\",\"ppid\":%u,\"uid\":%u,\"cgroup\":%llu,"
+			 "\"container\":\"%s\",\"name\":\"%s\",\"image\":\"%s\"}",
+			 first ? "" : ",", id->tgid, exe, id->ppid, id->uid,
+			 (unsigned long long)id->cgroup_id, cid, cname, cimage);
+		if (telem_append(buf, sz, &used, line) != 0)
+			return used;
+		first = 0;
+	}
+	if (telem_append(buf, sz, &used, "],\"ledger_top\":[") != 0)
+		return used;
+	first = 1;
+	for (i = 0; i < TELEM_TOP; i++) {
+		const struct telem_ledger_top *lt = &t->ledger_top[i];
+
+		if (!lt->in_use)
+			continue;
+		telem_json_escape(lt->comm, comm, sizeof(comm));
+		snprintf(line, sizeof(line),
+			 "%s{\"tgid\":%u,\"comm\":\"%s\",\"ops\":%u}",
+			 first ? "" : ",", lt->tgid, comm, lt->n);
+		if (telem_append(buf, sz, &used, line) != 0)
+			return used;
+		first = 0;
+	}
+	if (telem_append(buf, sz, &used, "],\"ledger_ex\":[") != 0)
+		return used;
+	first = 1;
+	for (i = 0; i < TELEM_LEDGER_EX; i++) {
+		const struct telem_ledger_ex *ex = &t->ledger_ex[i];
+		const char *opn = "unknown";
+		char path[sizeof(ex->path) * 2];
+
+		if (!ex->inode && !ex->tgid)
+			continue;
+		if (ex->op == 1)
+			opn = "rewrite";
+		else if (ex->op == 2)
+			opn = "rename";
+		else if (ex->op == 3)
+			opn = "unlink";
+		else if (ex->op == 4)
+			opn = "canary";
+		else if (ex->op == 5)
+			opn = "open";
+		else if (ex->op == 6)
+			opn = "read_overwrite";
+		else if (ex->op == 7)
+			opn = "mmap";
+		telem_json_escape(ex->path, path, sizeof(path));
+		snprintf(line, sizeof(line),
+			 "%s{\"tgid\":%u,\"op\":\"%s\",\"inode\":%llu,\"dev\":%u,\"path\":\"%s\"}",
+			 first ? "" : ",", ex->tgid, opn,
+			 (unsigned long long)ex->inode, ex->dev, path);
+		if (telem_append(buf, sz, &used, line) != 0)
+			return used;
+		first = 0;
+	}
+	if (telem_append(buf, sz, &used, "],\"magic\":[") != 0)
+		return used;
+	first = 1;
+	for (i = 0; i < TELEM_MAGIC_EX; i++) {
+		const struct telem_magic_ex *ex = &t->magic_ex[i];
+
+		if (!ex->tgid)
+			continue;
+		telem_json_escape(ex->comm, comm, sizeof(comm));
+		snprintf(line, sizeof(line),
+			 "%s{\"tgid\":%u,\"comm\":\"%s\",\"ino\":%llu,\"from\":\"%s\",\"to\":\"%s\"}",
+			 first ? "" : ",", ex->tgid, comm,
+			 (unsigned long long)ex->ino, eg_magic_name(ex->from),
+			 eg_magic_name(ex->to));
+		if (telem_append(buf, sz, &used, line) != 0)
+			return used;
+		first = 0;
+	}
+	if (telem_append(buf, sz, &used, "],\"containers\":[") != 0)
+		return used;
+	first = 1;
+	for (i = 0; i < TELEM_CTRS; i++) {
+		const struct telem_ctr *c = &t->ctrs[i];
+		char id[128], name[128], image[192];
+
+		if (!c->in_use)
+			continue;
+		telem_json_escape(c->id, id, sizeof(id));
+		telem_json_escape(c->name, name, sizeof(name));
+		telem_json_escape(c->image, image, sizeof(image));
+		snprintf(line, sizeof(line),
+			 "%s{\"id\":\"%s\",\"name\":\"%s\",\"image\":\"%s\",\"windows\":%llu}",
+			 first ? "" : ",", id, name, image,
+			 (unsigned long long)c->windows);
+		if (telem_append(buf, sz, &used, line) != 0)
+			return used;
+		first = 0;
+	}
+	(void)telem_append(buf, sz, &used, "]}\n");
 	return used;
 }
 

@@ -40,7 +40,7 @@ CO-RE eBPF program + userspace reader:
 | Userspace rolling score + canary trip + optional freeze | Opening files from userspace on every write |
 | Header type from the existing 256-byte sample; per-inode last type | Shannon on every write; a second buffer copy for magic |
 | Path and process allowlists (opt-in; default still sees every regular file) | Freezing an allowlisted process |
-| Localhost `/metrics` and `entropy-guard status` (JSONL/journald stay the log) | A dashboard or anything that writes the disk on the hot path |
+| Localhost dashboard, `/metrics`, and `entropy-guard status` (JSONL/journald stay the log) | Anything that writes the disk on the hot path |
 | Process identity cache (exec/fork/exit): binary, parent, start time | A per-exec log firehose; full ancestor chain to pid 1 |
 | File ledger `{tgid, inode, dev, path, op}` on rewrite, rename, unlink, canary, open, read-then-overwrite, mmap | Snapshot undo, pre-images, or write blocking |
 | Ring buffer: one window summary per tgid interval | Per-write telemetry |
@@ -171,9 +171,11 @@ make test
 | `tests/test_scope` | Watch/ignore prefixes, canary-under-ignore, `/tmp` vs `/tmp2`, deep paths, dev+inode walk (including a 9th ancestor and fail-open), overlay upperdir, process ignore vs nofreeze, workstation/server presets, motd exe prefix, config lines | no |
 | `tests/test_cgroup` | Container cgroup parse (leaf and nested libpod/docker/containerd/crio, k8s pod nesting), freeze refusal, image/name allow rules, uid_map | no |
 | `tests/test_pwritev2` | `pwritev2` of two iovecs; the sampler keeps the first 256 bytes of the first segment | no |
-| `tests/test_telemetry` | Per-tgid window series, warn/action/magic counts, Prometheus text, same-ktime merge, process-cache and ledger gauges | no |
+| `tests/test_telemetry` | Per-tgid window series, warn/action/magic counts, Prometheus text, same-ktime merge, process-cache and ledger gauges, status identity, JSON path escape | no |
 | `tests/test_proc` | Process cache put/get, exit tombstone, `/proc` seed of self, slot cap | no |
 | `tests/test_ledger` | Ledger ops, top-tgid rank, LSM unlink/open/overwrite/mmap mapping, JSONL durability | no |
+| `tests/test_dashboard` | Dashboard HTML reads `/dashboard.json`, JSONL, and the ledger; bounded file tails; FIFO and symlink refused | no |
+| `tests/test_metrics` | Loopback `/`, `/dashboard.json`, `/metrics`, `/status`, `/events`, `/ledger`; Host must be loopback; Prometheus text unchanged | no |
 | `tests/test_bpf_load` | `bpf_object__load` of the embedded CO-RE object (verifier), including `eg_file_permission`, `eg_file_open`, `eg_mmap_file`, `entropy_vfs_iter_write`, and the exec/fork/exit cache programs. **No fentry attach.** | BTF + privilege; otherwise **SKIP** (exit 0) |
 | `make smoke` / `scripts/smoke.sh` | Attach `fentry/vfs_write`, benign `dd` from `/dev/urandom` and `/dev/zero` | BTF **and** root (or `CAP_BPF`+`CAP_PERFMON`). SKIP if missing |
 | `make smoke-podman` / `scripts/smoke-podman.sh` | Dry-run only. Rootless and, with passwordless sudo, rootful podman: postgres and nginx, own layer, named volume, bind mount, dummy `urandom` overwrite and rename to `.locked`. Requires a `container_id` on the log when podman runs. Skips with exit 0 when `podman` is missing | podman; does not pass `--freeze` |
@@ -212,11 +214,17 @@ sudo ./entropy-guard --profile detect
 
 `--jsonl PATH` appends one JSON object per record (`--jsonl -` writes JSONL to stdout and skips text). Window lines have `"kind":"window"`; magic flips `"kind":"magic"`; LSM lines `"kind":"lsm"`; score crossings `"kind":"score"`; canary trips `"kind":"canary"`; freeze decisions `"kind":"freeze"`. `--max-events N` exits after N **windows** (other kinds not counted). `--window-ms N` changes the per-tgid interval (default 1000). `--no-file` skips `/var/log` (or `--log-dir`). `--no-journal` skips sd-journal. `--no-lsm` skips BPF LSM attach. `--profile` / `--sample-*` / `--escalate-bits` set Shannon density (see Aggregation).
 
-JSONL and journald are the record of what happened. The daemon also listens on **127.0.0.1:9108** (loopback only) for a scrape and a short status dump, on a thread that does not share the ring-buffer poll. `--metrics 127.0.0.1:PORT` moves it; `--no-metrics` turns it off. A bind failure is a warning; entropy logging continues. A client that does not read is closed after a short deadline.
+JSONL and journald are the record of what happened. The daemon also listens on **127.0.0.1:9108** (loopback only) for a scrape, a short status dump, and a built-in dashboard, on a thread that does not share the ring-buffer poll. `--metrics 127.0.0.1:PORT` moves it; `--no-metrics` turns it off. A bind failure is a warning; entropy logging continues. A client that does not read is closed after a short deadline.
+
+Open `http://127.0.0.1:9108/` in a browser on the same machine. The page reads `/dashboard.json`, a tail of `events.jsonl`, and a tail of `ledger.jsonl`. `/status` stays the text dump for `entropy-guard status`. Hot processes show binary, parent, uid, and cgroup; container name and image appear as labels when the writer is in a container. `/metrics` stays Prometheus text. The dashboard does not freeze, deny, or write the disk. Requests whose `Host` is not loopback are refused.
 
 ```bash
+curl -s http://127.0.0.1:9108/            # built-in dashboard
+curl -s http://127.0.0.1:9108/dashboard.json
 curl -s http://127.0.0.1:9108/metrics    # Prometheus text
-curl -s http://127.0.0.1:9108/status     # hot tgids, series, magic examples
+curl -s http://127.0.0.1:9108/status     # hot tgids, identity, series, magic examples
+curl -s http://127.0.0.1:9108/events     # recent JSONL
+curl -s http://127.0.0.1:9108/ledger     # recent ledger.jsonl
 entropy-guard status                     # same dump, no root
 entropy-guard status --metrics 127.0.0.1:9109
 ```
@@ -296,7 +304,9 @@ JSONL and journald stay the source of truth (one object per window, magic flip, 
 
 - counters: windows, canary trips, freezes dry-run vs real vs allowlisted, magic flips, warns, actions, ring-buffer drops, unread ring bytes, process-cache size, ledger events by op
 - container identity: `bpf_get_current_cgroup_id` on each window and LSM event. Userspace maps docker, podman (rootful and rootless `user@UID.service/.../libpod-<id>.scope`), and containerd/crio scopes to an id, name, and image (cached). The parser walks **up** from the leaf, so `.../libpod-<id>.scope/container` and a k8s pod slice with a nested container scope still resolve. JSONL carries `cgroup_id`, `container_id`, `container_name`, `container_image`, `uid_ns`, and `in_userns`. `uid` is the init-namespace uid from the kernel; `uid_ns` is that uid through `/proc/<pid>/uid_map`; `in_userns` is 1 when `cred->user_ns` is not the init user namespace. `/status` prints container lines. Prometheus adds `entropy_guard_container_windows_total` for eight containers; a new id replaces the slot with the fewest windows. Existing tgid series are unchanged. A bare 64-hex cgroupfs leaf under `docker/`, `kubepods/`, or `crio` is a container id. `uid_ns` is 0 in the BPF event and filled in userspace.
-- top hot tgids (entropy max, then bytes): comm, latest entropy, warn and action counts, magic-flip count
+- top hot tgids (entropy max, then bytes): comm, uid, cgroup, latest entropy, warn and action counts, magic-flip count
+- identity for those tgids: binary path, parent, uid, cgroup; container id, name, and image when the writer is in a container
+- ring-buffer drops and lag on `/status`
 - up to 8 recent windows per tgid (`idx` 0 is oldest): entropy max, bytes, writes, magic flips
 - last few magic-flip examples (tgid, inode, from, to)
 
@@ -336,7 +346,7 @@ The daemon skips its own tgid only. `comm=entropy-guard` is not a skip. A proces
 
 ## Safe tuning workflow
 
-1. **Observe.** `sudo ./entropy-guard` (and optional `--canary-dir`). No freeze. Watch windows vs `kind=score` warn lines on normal work (`dd` urandom will look hot; that is expected). `entropy-guard status` shows the same hot tgids without tailing the log.
+1. **Observe.** `sudo ./entropy-guard` (and optional `--canary-dir`). No freeze. Watch windows vs `kind=score` warn lines on normal work (`dd` urandom will look hot; that is expected). `entropy-guard status` and `http://127.0.0.1:9108/` show the same hot tgids without tailing the log.
 2. **Scope.** When the study is done and the box is a workstation, add `--scope workstation` or `--config examples/workstation.conf`. Confirm `/tmp` drops out of the windows and a canary under `/tmp` still trips. Put browsers on `nofreeze` before you ever pass `--freeze`.
 3. **Thresholds.** Raise `--score-warn` / `--score-action`, or drop `--weight-magic` / other weights, until benign jobs stay below action. A single re-encode should log `kind=magic` and stay under action. Confirm a canary write logs `kind=canary` and a dry-run freeze.
 4. **`--freeze`.** Only after dry-run looks right. Optionally `--cgroup-freeze` and/or `--freeze-deny`. Still never run ransomware samples; benign checks are `dd`, a canary touch, `mv file file.enc` for `rename_ext`, and overwriting a small PDF with high-entropy bytes at offset 0 for a magic flip.
@@ -392,7 +402,8 @@ src/userspace/agg.h          # container/parent/session score rollup
 src/userspace/scope_parse.h  # CLI/config/workstation scope
 src/userspace/scope_load.c   # copy scope maps into the BPF object
 src/userspace/telemetry.h    # in-memory series + Prometheus text
-src/userspace/metrics.c      # localhost /metrics and /status
+src/userspace/metrics.c      # localhost dashboard, /metrics, /status, JSONL and ledger tails
+src/userspace/dashboard.c    # loopback HTML and bounded log tails
 src/userspace/canary.c       # decoy files + inode/path watch
 src/userspace/canary.h
 src/userspace/freeze.c       # SIGSTOP + optional container cgroup.freeze
@@ -421,6 +432,8 @@ tests/test_telemetry.c
 tests/test_bpf_load.c
 tests/test_proc.c
 tests/test_ledger.c
+tests/test_dashboard.c
+tests/test_metrics.c
 scripts/embed.py
 scripts/smoke.sh          # attach smoke; needs BTF + root
 scripts/smoke-podman.sh   # dry-run podman smoke; skips if podman is missing
