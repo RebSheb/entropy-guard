@@ -25,10 +25,11 @@ static void snap(struct telemetry *dst, void *user, int scrape)
 		g_snap.last_scrape_s = 99;
 }
 
-static int http_get(const char *hostport, const char *path, char *buf, size_t cap)
+static int http_get_host(const char *hostport, const char *path, const char *host,
+			 char *buf, size_t cap)
 {
 	struct sockaddr_in addr;
-	char req[128];
+	char req[192];
 	const char *colon;
 	size_t got = 0;
 	int fd, n;
@@ -49,8 +50,11 @@ static int http_get(const char *hostport, const char *path, char *buf, size_t ca
 		close(fd);
 		return -1;
 	}
-	n = snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n",
-		     path);
+	if (host)
+		n = snprintf(req, sizeof(req),
+			     "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n", path, host);
+	else
+		n = snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\n\r\n", path);
 	if (n > 0)
 		(void)write(fd, req, (size_t)n);
 	while (got + 1 < cap) {
@@ -63,6 +67,11 @@ static int http_get(const char *hostport, const char *path, char *buf, size_t ca
 	close(fd);
 	buf[got] = '\0';
 	return (int)got;
+}
+
+static int http_get(const char *hostport, const char *path, char *buf, size_t cap)
+{
+	return http_get_host(hostport, path, "127.0.0.1", buf, cap);
 }
 
 static const char *body_of(char *resp)
@@ -146,8 +155,31 @@ int main(void)
 
 	CHECK(http_get(addr, "/", resp, sizeof(resp)) > 0, "GET /");
 	CHECK(strstr(resp, "text/html") != NULL, "dashboard content type");
-	CHECK(strstr(body_of(resp), "fetch('/status'") != NULL, "dashboard html");
+	CHECK(strstr(resp, "X-Frame-Options: DENY") != NULL, "frame deny");
+	CHECK(strstr(resp, "Content-Security-Policy:") != NULL, "csp");
+	CHECK(strstr(body_of(resp), "fetch('/dashboard.json'") != NULL,
+	      "dashboard html");
 	CHECK(strstr(body_of(resp), "ledger.jsonl") != NULL, "dashboard ledger");
+
+	CHECK(http_get(addr, "/dashboard.json", resp, sizeof(resp)) > 0,
+	      "GET /dashboard.json");
+	CHECK(strstr(resp, "application/json") != NULL, "json content type");
+	CHECK(strstr(body_of(resp), "\"tgid\":9") != NULL, "json hot tgid");
+	CHECK(strstr(body_of(resp), "\"exe\":\"/usr/bin/dd\"") != NULL,
+	      "json ident exe");
+
+	CHECK(http_get_host(addr, "/status", "localhost", resp, sizeof(resp)) > 0,
+	      "localhost host");
+	CHECK(strstr(resp, "HTTP/1.0 200") != NULL, "localhost allowed");
+	CHECK(http_get_host(addr, "/status", "[::1]", resp, sizeof(resp)) > 0,
+	      "ipv6 loopback host");
+	CHECK(strstr(resp, "HTTP/1.0 200") != NULL, "[::1] allowed");
+	CHECK(http_get_host(addr, "/status", "evil.example", resp, sizeof(resp)) > 0,
+	      "foreign host");
+	CHECK(strstr(resp, "403") != NULL, "rebinding host rejected");
+	CHECK(http_get_host(addr, "/status", NULL, resp, sizeof(resp)) > 0,
+	      "missing host");
+	CHECK(strstr(resp, "403") != NULL, "missing host rejected");
 
 	CHECK(http_get(addr, "/events", resp, sizeof(resp)) > 0, "GET /events");
 	CHECK(strstr(body_of(resp), "/usr/bin/dd") != NULL, "events tail");

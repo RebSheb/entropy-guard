@@ -2,8 +2,11 @@
 
 #define _GNU_SOURCE
 
+#include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "dashboard.h"
@@ -15,7 +18,8 @@ static void test_html(void)
 
 	CHECK(html != NULL, "html");
 	CHECK(strstr(html, "entropy-guard") != NULL, "title");
-	CHECK(strstr(html, "fetch('/status'") != NULL, "reads status");
+	CHECK(strstr(html, "fetch('/dashboard.json'") != NULL, "reads json snapshot");
+	CHECK(strstr(html, "fetch('/status'") == NULL, "does not parse status text");
 	CHECK(strstr(html, "fetch('/events'") != NULL, "reads jsonl");
 	CHECK(strstr(html, "fetch('/ledger'") != NULL, "reads ledger");
 	CHECK(strstr(html, "/metrics") != NULL, "metrics link");
@@ -62,9 +66,42 @@ static void test_tail(void)
 	unlink(path);
 }
 
+static void test_non_regular(void)
+{
+	char fifo[] = "/tmp/eg-dash-fifo";
+	char target[] = "/tmp/eg-dash-target.jsonl";
+	char link[] = "/tmp/eg-dash-link.jsonl";
+	char buf[128];
+	FILE *fp;
+
+	unlink(fifo);
+	unlink(target);
+	unlink(link);
+	CHECK(mkfifo(fifo, 0600) == 0, "mkfifo");
+	alarm(2);
+	CHECK_EQ_U(dashboard_tail_file(fifo, buf, sizeof(buf)), 0);
+	alarm(0);
+	CHECK(buf[0] == '\0', "fifo ignored");
+
+	fp = fopen(target, "w");
+	CHECK(fp != NULL, "symlink target");
+	fputs("{\"kind\":\"ledger\",\"tgid\":9}\n", fp);
+	fclose(fp);
+	CHECK(symlink(target, link) == 0, "symlink");
+	CHECK_EQ_U(dashboard_tail_file(link, buf, sizeof(buf)), 0);
+	CHECK(buf[0] == '\0', "symlink ignored");
+	CHECK(dashboard_tail_file(target, buf, sizeof(buf)) > 0, "regular file ok");
+
+	unlink(fifo);
+	unlink(target);
+	unlink(link);
+}
+
 int main(void)
 {
+	signal(SIGALRM, SIG_DFL);
 	test_html();
 	test_tail();
+	test_non_regular();
 	return check_finish("test_dashboard");
 }

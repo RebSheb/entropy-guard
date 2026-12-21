@@ -116,6 +116,7 @@ static void test_series_and_counters(void)
 	      "ledger mmap counter");
 	CHECK(strstr(status, "ledger_example tgid=9 op=rewrite") != NULL,
 	      "ledger example");
+	CHECK(strstr(status, "path=\"doc.pdf\"") != NULL, "quoted ledger path");
 	CHECK(strstr(status, "op=read_overwrite") != NULL, "overwrite example");
 	CHECK(strstr(status, "op=mmap") != NULL, "mmap example");
 	CHECK(strstr(status, "ledger_top tgid=9") != NULL, "ledger top");
@@ -146,6 +147,32 @@ static void test_series_and_counters(void)
 	      "series gauge 1");
 }
 
+static void test_json_path_escape(void)
+{
+	struct telemetry t;
+	char json[8192];
+	char status[4096];
+
+	telemetry_init(&t);
+	telemetry_on_ledger(&t, 9, 42, 1, 1, "my file tgid=1");
+	telemetry_on_ledger(&t, 9, 43, 1, 1, "odd\ninject");
+	telemetry_render_json(&t, json, sizeof(json));
+	telemetry_render_status(&t, status, sizeof(status));
+
+	CHECK(strstr(json, "\"path\":\"my file tgid=1\"") != NULL,
+	      "json keeps spaced path");
+	CHECK(strstr(json, "\"tgid\":9") != NULL, "json tgid stays numeric");
+	CHECK(strstr(json, "\"path\":\"odd\\ninject\"") != NULL,
+	      "json escapes newline in path");
+	CHECK(strstr(json, "odd\ninject") == NULL, "json has no raw newline in path");
+
+	CHECK(strstr(status, "path=\"my file tgid=1\"") != NULL,
+	      "status quotes spaced path");
+	CHECK(strstr(status, "odd_inject") != NULL,
+	      "status replaces newline in path");
+	CHECK(strstr(status, "\ninject") == NULL, "newline in path does not inject a row");
+}
+
 static void test_series_cap(void)
 {
 	struct telemetry t;
@@ -169,6 +196,7 @@ static void test_series_cap(void)
 int main(void)
 {
 	test_series_and_counters();
+	test_json_path_escape();
 	test_series_cap();
 	return check_finish("test_telemetry");
 }
