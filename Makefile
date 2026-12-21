@@ -42,7 +42,7 @@ USER_SRC := src/userspace/entropy-guard.c src/userspace/lsm-attach.c \
 	src/userspace/canary.c src/userspace/freeze.c \
 	src/userspace/metrics.c src/userspace/scope_load.c \
 	src/userspace/proc_cache.c src/userspace/ledger.c \
-	src/userspace/dashboard.c
+	src/userspace/dashboard.c src/userspace/policy.c
 BIN := entropy-guard
 
 TEST_SHANNON := tests/test_shannon
@@ -61,10 +61,11 @@ TEST_PROC := tests/test_proc
 TEST_LEDGER := tests/test_ledger
 TEST_DASH := tests/test_dashboard
 TEST_METRICS := tests/test_metrics
+TEST_POLICY := tests/test_policy
 TEST_BINS := $(TEST_SHANNON) $(TEST_WINDOW) $(TEST_SAMPLE) $(TEST_BPF_LOAD) \
 	$(TEST_SCORE) $(TEST_CANARY) $(TEST_FREEZE) \
 	$(TEST_MAGIC) $(TEST_SCOPE) $(TEST_TELEM) $(TEST_CGROUP) $(TEST_PWRITE) \
-	$(TEST_PROC) $(TEST_LEDGER) $(TEST_DASH) $(TEST_METRICS)
+	$(TEST_PROC) $(TEST_LEDGER) $(TEST_DASH) $(TEST_METRICS) $(TEST_POLICY)
 
 .PHONY: all clean help test smoke smoke-podman
 
@@ -92,7 +93,7 @@ $(BIN): $(USER_SRC) $(EMBED_C) $(LSM_EMBED_C) src/bpf/entropy.h src/bpf/lsm.h \
 		src/userspace/telemetry.h src/userspace/metrics.h \
 		src/userspace/scope_parse.h src/userspace/scope_load.h \
 		src/userspace/proc_cache.h src/userspace/ledger.h src/bpf/proc.h \
-		src/userspace/dashboard.h
+		src/userspace/dashboard.h src/userspace/policy.h
 	$(CC) $(CFLAGS) $(SYSTEMD_CFLAGS) -I src/bpf -I src/userspace -o $@ \
 		$(USER_SRC) $(EMBED_C) $(LSM_EMBED_C) $(LDFLAGS)
 
@@ -166,6 +167,12 @@ $(TEST_METRICS): tests/test_metrics.c tests/check.h src/userspace/metrics.c \
 		tests/test_metrics.c src/userspace/metrics.c \
 		src/userspace/dashboard.c -pthread
 
+$(TEST_POLICY): tests/test_policy.c tests/check.h src/userspace/policy.c \
+		src/userspace/policy.h src/userspace/scope_parse.h \
+		src/bpf/scope.h src/bpf/magic.h src/bpf/entropy.h
+	$(CC) $(CFLAGS) -I src/bpf -I src/userspace -I tests -o $@ \
+		tests/test_policy.c src/userspace/policy.c
+
 test: $(TEST_BINS) $(BIN)
 	$(TEST_SHANNON)
 	$(TEST_WINDOW)
@@ -182,6 +189,7 @@ test: $(TEST_BINS) $(BIN)
 	$(TEST_LEDGER)
 	$(TEST_DASH)
 	$(TEST_METRICS)
+	$(TEST_POLICY)
 	@if [ "$$(id -u)" -eq 0 ]; then \
 		$(TEST_BPF_LOAD); \
 	elif sudo -n true >/dev/null 2>&1; then \

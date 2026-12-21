@@ -192,8 +192,10 @@ struct tgid_window {
 	__u32 magic_flips;
 	__u64 magic_ino;
 	__u64 cgroup_id;
+	__u64 last_ino;
+	__u32 last_dev;
 	__u8 in_userns;
-	__u8 _pad_id[7];
+	__u8 _pad_id[3];
 	char comm[ENTROPY_COMM_LEN];
 };
 
@@ -1283,6 +1285,12 @@ static __always_inline void emit_window(struct tgid_window *w)
 	e->cgroup_id = w->cgroup_id;
 	e->uid_ns = 0;
 	e->in_userns = w->in_userns;
+	e->_pad3[0] = 0;
+	e->_pad3[1] = 0;
+	e->_pad3[2] = 0;
+	e->last_ino = w->last_ino;
+	e->last_dev = w->last_dev;
+	e->_pad4 = 0;
 
 	bpf_ringbuf_submit(e, 0);
 }
@@ -1309,6 +1317,8 @@ static __always_inline void window_reset(struct tgid_window *w, __u64 now)
 	w->magic_ino = 0;
 	w->magic_from = 0;
 	w->magic_to = 0;
+	w->last_ino = 0;
+	w->last_dev = 0;
 	w->gen++;
 	if (w->gen == 0)
 		w->gen = 1;
@@ -1520,6 +1530,8 @@ eg_write_account(struct file *file, const char *buf, unsigned long count,
 
 	w->cgroup_id = bpf_get_current_cgroup_id();
 	w->in_userns = eg_in_userns();
+	w->last_ino = ino;
+	w->last_dev = dev;
 	{
 		struct eg_ino_key ck = {};
 		__u8 *ckind;

@@ -1,0 +1,30 @@
+# Host-first observe policy. Opt-in: without --policy the daemon still
+# scores every regular file and freezes nobody.
+#
+# Shape is hook / selector / action. Selectors AND together. The first
+# matching rule wins. Path prefixes bind to host dev+inode at load.
+# deny and freeze may be named. freeze stays inert unless --freeze.
+# deny stays inert unless --lsm-deny, or --freeze-deny with --freeze.
+# --freeze-deny without --freeze is dry-run. Blanket deny is refused.
+# Container processes match by cgroup id/path or exact container id.
+# There is no Kubernetes namespace, pod, or workload selector.
+
+- name: documents-rewrite
+  hook: lsm.file_permission
+  selector:
+    path: /home/rob/Documents
+    binary: /usr/bin/unknown-writer
+  action: score
+
+- name: postgres-data
+  hook: write
+  selector:
+    path: /var/lib/postgresql
+    binary: /usr/lib/postgresql/16/bin/postgres
+  action: ignore
+
+- name: container-writer
+  hook: any
+  selector:
+    container: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  action: nofreeze

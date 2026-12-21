@@ -40,6 +40,7 @@ CO-RE eBPF program + userspace reader:
 | Userspace rolling score + canary trip + optional freeze | Opening files from userspace on every write |
 | Header type from the existing 256-byte sample; per-inode last type | Shannon on every write; a second buffer copy for magic |
 | Path and process allowlists (opt-in; default still sees every regular file) | Freezing an allowlisted process |
+| Host policy file: hook, selector (path / binary / cgroup / uid), observe actions | Kubernetes CRDs, pod selectors, or default-on deny/freeze |
 | Localhost dashboard, `/metrics`, and `entropy-guard status` (JSONL/journald stay the log) | Anything that writes the disk on the hot path |
 | Process identity cache (exec/fork/exit): binary, parent, start time | A per-exec log firehose; full ancestor chain to pid 1 |
 | File ledger `{tgid, inode, dev, path, op}` on rewrite, rename, unlink, canary, open, read-then-overwrite, mmap | Snapshot undo, pre-images, or write blocking |
@@ -174,6 +175,7 @@ make test
 | `tests/test_telemetry` | Per-tgid window series, warn/action/magic counts, Prometheus text, same-ktime merge, process-cache and ledger gauges, status identity, JSON path escape | no |
 | `tests/test_proc` | Process cache put/get, exit tombstone, `/proc` seed of self, slot cap | no |
 | `tests/test_ledger` | Ledger ops, top-tgid rank, LSM unlink/open/overwrite/mmap mapping, JSONL durability | no |
+| `tests/test_policy` | Host policy parse, first-match, AND selectors, inode prefix, inert deny/freeze, Kubernetes keys refused, path normalize, whole-component cgroup match, safe file load, mixed-inode ignore vs deny, overlong fd path | no |
 | `tests/test_dashboard` | Dashboard HTML reads `/dashboard.json`, JSONL, and the ledger; bounded file tails; FIFO and symlink refused | no |
 | `tests/test_metrics` | Loopback `/`, `/dashboard.json`, `/metrics`, `/status`, `/events`, `/ledger`; Host must be loopback; Prometheus text unchanged | no |
 | `tests/test_bpf_load` | `bpf_object__load` of the embedded CO-RE object (verifier), including `eg_file_permission`, `eg_file_open`, `eg_mmap_file`, `entropy_vfs_iter_write`, and the exec/fork/exit cache programs. **No fentry attach.** | BTF + privilege; otherwise **SKIP** (exit 0) |
@@ -212,7 +214,7 @@ sudo ./entropy-guard --no-lsm
 sudo ./entropy-guard --profile detect
 ```
 
-`--jsonl PATH` appends one JSON object per record (`--jsonl -` writes JSONL to stdout and skips text). Window lines have `"kind":"window"`; magic flips `"kind":"magic"`; LSM lines `"kind":"lsm"`; score crossings `"kind":"score"`; canary trips `"kind":"canary"`; freeze decisions `"kind":"freeze"`. `--max-events N` exits after N **windows** (other kinds not counted). `--window-ms N` changes the per-tgid interval (default 1000). `--no-file` skips `/var/log` (or `--log-dir`). `--no-journal` skips sd-journal. `--no-lsm` skips BPF LSM attach. `--profile` / `--sample-*` / `--escalate-bits` set Shannon density (see Aggregation).
+`--jsonl PATH` appends one JSON object per record (`--jsonl -` writes JSONL to stdout and skips text). Window lines have `"kind":"window"`; magic flips `"kind":"magic"`; LSM lines `"kind":"lsm"`; score crossings `"kind":"score"`; canary trips `"kind":"canary"`; freeze decisions `"kind":"freeze"`; a matched policy `log` / `ignore` / `nofreeze` / live `deny` or `freeze` is `"kind":"policy"`. `--max-events N` exits after N **windows** (other kinds not counted). `--window-ms N` changes the per-tgid interval (default 1000). `--no-file` skips `/var/log` (or `--log-dir`). `--no-journal` skips sd-journal. `--no-lsm` skips BPF LSM attach. `--profile` / `--sample-*` / `--escalate-bits` set Shannon density (see Aggregation).
 
 JSONL and journald are the record of what happened. The daemon also listens on **127.0.0.1:9108** (loopback only) for a scrape, a short status dump, and a built-in dashboard, on a thread that does not share the ring-buffer poll. `--metrics 127.0.0.1:PORT` moves it; `--no-metrics` turns it off. A bind failure is a warning; entropy logging continues. A client that does not read is closed after a short deadline.
 
@@ -298,6 +300,23 @@ Path filtering uses the host kernel dev+inode of each watch, ignore, and canary 
 
 Workstation preset (not loaded unless you ask): watch `/home`, `/root`, `/etc`, `/opt`, `/srv`, `/var/lib`; ignore `/tmp`, `/var/tmp`, `/run`, `/dev/shm`, `/var/cache`, `/var/log`, `/etc/update-motd.d`; nofreeze `firefox`, `firefox-esr`, `chrome`, `chromium`, `systemd-journal`; ignore `updatedb`, `apt`, `dpkg`, `00-header`, `storage-driver`, `containers-stor`; ignore exe `/usr/bin/podman`, `/usr/bin/fuse-overlayfs`, and anything under `/etc/update-motd.d/`. Server preset is the same extract/motd allowlists without the browser nofreeze list, and it does not watch `/home`. `allow-exe PATH/` (trailing slash) is a directory prefix. Config file lines are `watch|ignore|canary PATH` and `allow-comm|allow-exe|allow-cgroup SPEC ignore|nofreeze`. Apply order: preset, then `--config`, then the CLI flags, then canary directories.
 
+## Host policy
+
+`--policy FILE` loads named rules. No policy file keeps today's behaviour: every regular file is scored, nobody is frozen. The file copies Tetragon's TracingPolicy *shape* only: **hook**, **selector**, **action**. There is no Kubernetes CRD, namespace, pod, or workload selector. Container processes on this host match by cgroup id or path, or by exact container id.
+
+```bash
+sudo ./entropy-guard --policy examples/policy.yaml
+./entropy-guard policy examples/policy.yaml    # list rules, no probe
+```
+
+| Piece | Meaning |
+|------|---------|
+| Hook | `write`, `lsm.file_permission`, `lsm.inode_rename`, `lsm.inode_unlink`, `canary`, `lsm.file_open`, `lsm.read_overwrite`, `lsm.mmap_file`, or `any` |
+| Selector | `path` (directory prefix, bound to host dev+inode at load), `binary`, `cgroup` (id or path), `uid`, `container` (exact id). Fields in one selector AND together. |
+| Action | `log`, `ignore`, `score`, `nofreeze`. `log` still scores and records that the named rule fired; `score` is the quiet default observe path. `deny` and `freeze` may be named. `freeze` stays inert unless `--freeze`. `deny` stays inert unless `--lsm-deny`, or `--freeze-deny` together with `--freeze`. `--freeze-deny` without `--freeze` logs dry-run and does not deny. A selector-less `ignore`, or a `deny`/`freeze`/`ignore` whose only selector is `path: /`, is refused. |
+
+The first matching rule wins. Path-only rules can be bypassed with hard links; canaries and later deny prefer inode identity. Paths collapse `//`, strip a trailing slash, and reject `.` or `..`. A write window matches a path selector from the last vfs_write inode. `ignore` and `nofreeze` path rules do not apply when that window touched more than one inode, or when `unique_capped` is set. `deny`, `freeze`, `log`, and `score` path rules still apply to that last path. Cgroup selectors match a whole path component or prefix, not a substring. Host processes use their cgroup path even when they are not in a container. The policy file must be a regular file (no symlink), at most 1 MiB, with no NUL bytes, and at least one rule. A canary still trips under a path-only `ignore`; a binary, cgroup, uid, or container `ignore` still suppresses it. Freeze and deny stay off by default.
+
 ## Telemetry
 
 JSONL and journald stay the source of truth (one object per window, magic flip, score, canary, freeze). Window, LSM, score, and canary lines carry `exe` and `ppid` when the process cache knows them. Ledger records go to `ledger.jsonl`. The in-memory view is for a human or a scraper on the same machine, and it is not written to disk on the write path:
@@ -339,7 +358,7 @@ Without `--freeze`, an action or canary logs `freeze mode=dry_run` (what *would*
 - `SIGSTOP` via a pidfd, after checking `/proc/<tgid>/stat` starttime before and after the open. A mismatch means the pid was reused and is not signaled.
 - Never stop pid 1, the daemon, its parents, `sshd`, `systemd*`, or a display server (`Xorg`, `gnome-shell`, `kwin_wayland`, and the same short list). Those log `mode=protected` and are not counted as a freeze.
 - `--cgroup-freeze`: write `cgroup.freeze` on the **container's own** cgroup (the `libpod-`, `docker-`, `containerd-`, or `crio-` scope, walking up from a nested `container` child, or a bare 64-hex cgroupfs leaf). At freeze time the daemon re-reads `/proc/<tgid>/cgroup` and writes only if that leaf is still the container and `cgroup.procs` lists the tgid. A failed or empty parse leaves the pidfd stop as the only action. The daemon does not create a cgroup or move `cgroup.procs`. Root, `user@.service`, `session-*.scope`, `system.slice`, `user.slice`, `init.scope`, `machine.slice`, and `user-UID.slice` are refused; the pidfd stop still runs when `--freeze` is set. A dry-run log names the target (`pid:N` and, when allowed, `cgroup:/sys/fs/cgroup/...`). Aggregate action uses that cgroup, or the parent tgid. Paths actually frozen are recorded in `/run/entropy-guard.frozen` and thawed on the next start. `entropy-guard thaw TGID` writes `0` to that `cgroup.freeze` and sends `SIGCONT`.
-- `--freeze-deny`: insert that tgid into the deny map for 60 seconds. Not blanket deny, and not a single slot.
+- `--freeze-deny`: with `--freeze`, insert that tgid into the deny map for 60 seconds. Without `--freeze`, log dry-run and do not deny. Not blanket deny, and not a single slot.
 - `entropy-guard thaw TGID` sends `SIGCONT` the same way (pidfd + starttime). On exit the daemon thaws every tgid it actually stopped. A reused pid is left alone. Task exit, or a starttime change on the same tgid, clears the score and the deny entry.
 
 The daemon skips its own tgid only. `comm=entropy-guard` is not a skip. A process allowlisted as `ignore` or `nofreeze` logs `freeze mode=allowlist` and is not stopped. That counter is `freezes_allowlisted`, separate from dry-run.
@@ -413,10 +432,13 @@ src/userspace/container.h    # cgroup id → id/name/image cache
 src/userspace/uidns.h        # /proc uid_map
 src/userspace/proc_cache.c   # process identity cache
 src/userspace/ledger.c       # observe-only file ledger
+src/userspace/policy.c       # host policy parse, inode bind, first-match
+src/userspace/policy.h
 src/userspace/iov_sample.h   # first-segment vectored-write sample
 src/userspace/tgid_window.h  # per-tgid count/mean/max (tests)
 examples/workstation.conf    # opt-in desktop scope (same as --scope workstation)
 examples/server.conf         # opt-in server scope (same as --scope server)
+examples/policy.yaml         # opt-in host policy (hook / selector / action)
 tests/check.h
 tests/test_shannon.c
 tests/test_window.c
@@ -434,6 +456,7 @@ tests/test_proc.c
 tests/test_ledger.c
 tests/test_dashboard.c
 tests/test_metrics.c
+tests/test_policy.c
 scripts/embed.py
 scripts/smoke.sh          # attach smoke; needs BTF + root
 scripts/smoke-podman.sh   # dry-run podman smoke; skips if podman is missing
