@@ -44,6 +44,8 @@ static void test_series_and_counters(void)
 	b.samples = 1;
 	again.samples = 1;
 	cold.samples = 1;
+	a.cgroup_id = 42;
+	a.uid = 1000;
 	telemetry_on_window(&t, &a);
 	telemetry_on_window(&t, &b);
 	telemetry_on_window(&t, &again);
@@ -59,6 +61,8 @@ static void test_series_and_counters(void)
 	telemetry_on_ledger(&t, 9, 43, 1, 6, "doc.pdf");
 	telemetry_on_ledger(&t, 9, 44, 1, 7, "map.bin");
 	telemetry_set_ledger_top(&t, 0, 9, 3, "dd");
+	telemetry_set_ident(&t, 0, 9, 1, 1000, 42, "/usr/bin/dd", NULL, NULL,
+			    NULL);
 
 	CHECK_EQ_U(t.windows, 3); /* two for tgid 9, one for 3; re-emit merged */
 	CHECK_EQ_U(t.high_entropy_windows, 1); /* only 7.984 >= 7.0; 1.200 is not */
@@ -82,6 +86,12 @@ static void test_series_and_counters(void)
 	hot = strstr(status, "hot tgid=9");
 	cold_at = strstr(status, "hot tgid=3");
 	CHECK(hot && cold_at && hot < cold_at, "hot tgid listed before cold");
+	CHECK(strstr(status, "uid=1000") != NULL, "hot uid");
+	CHECK(strstr(status, "cgroup=42") != NULL, "hot cgroup");
+	CHECK(strstr(status, "ringbuf_drops=4") != NULL, "status drops");
+	CHECK(strstr(status, "ringbuf_lag_bytes=128") != NULL, "status lag");
+	CHECK(strstr(status, "ident tgid=9 exe=/usr/bin/dd ppid=1") != NULL,
+	      "ident binary and parent");
 
 	CHECK(strstr(metrics, "entropy_guard_windows_total 3") != NULL, "windows counter");
 	CHECK(strstr(metrics, "entropy_guard_magic_flips_total 1") != NULL, "flips");
