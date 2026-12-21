@@ -8,6 +8,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -237,9 +238,64 @@ static int parse_u32(const char *s, __u32 *out)
 		return -EINVAL;
 	errno = 0;
 	v = strtoul(s, &end, 10);
-	if (errno || !end || *end || v > 0xffffffffUL)
+	if (errno == ERANGE || !end || end == s || *end || v > 0xffffffffUL)
 		return -EINVAL;
 	*out = (__u32)v;
+	return 0;
+}
+
+static int parse_u64(const char *s, __u64 *out)
+{
+	char *end = NULL;
+	unsigned long long v;
+
+	if (!s || !out || !s[0])
+		return -EINVAL;
+	errno = 0;
+	v = strtoull(s, &end, 10);
+	if (errno == ERANGE || !end || end == s || *end)
+		return -EINVAL;
+	*out = (__u64)v;
+	return 0;
+}
+
+/* Absolute path: collapse //, strip a trailing slash, reject . and ... */
+int policy_normalize_path(char *dst, size_t dst_sz, const char *src)
+{
+	size_t o = 0;
+	const char *p;
+
+	if (!dst || dst_sz < 2 || !src || src[0] != '/')
+		return -EINVAL;
+	p = src;
+	dst[o++] = '/';
+	while (*p) {
+		const char *start;
+		size_t len;
+
+		while (*p == '/')
+			p++;
+		if (!*p)
+			break;
+		start = p;
+		while (*p && *p != '/')
+			p++;
+		len = (size_t)(p - start);
+		if (len == 1 && start[0] == '.')
+			return -EINVAL;
+		if (len == 2 && start[0] == '.' && start[1] == '.')
+			return -EINVAL;
+		if (o > 1) {
+			if (o + 1 >= dst_sz)
+				return -ENAMETOOLONG;
+			dst[o++] = '/';
+		}
+		if (o + len >= dst_sz)
+			return -ENAMETOOLONG;
+		memcpy(dst + o, start, len);
+		o += len;
+	}
+	dst[o] = '\0';
 	return 0;
 }
 
@@ -256,8 +312,9 @@ static int bind_cgroup_spec(struct eg_policy_rule *r)
 			break;
 	}
 	if (*p == '\0') {
-		r->cgroup_id = (__u64)strtoull(r->cgroup, NULL, 10);
-		return r->cgroup_id ? 0 : -EINVAL;
+		if (parse_u64(r->cgroup, &r->cgroup_id) != 0 || r->cgroup_id == 0)
+			return -EINVAL;
+		return 0;
 	}
 	if (r->cgroup[0] == '/')
 		snprintf(path, sizeof(path), "%s", r->cgroup);
@@ -279,19 +336,56 @@ static int finish_rule(struct policy_set *p, struct eg_policy_rule *r)
 		return -EINVAL;
 	if (r->action == EG_ACT_NONE)
 		return -EINVAL;
+	if (r->action == EG_ACT_IGNORE && policy_selector_empty(r))
+		return -EPERM; /* selector-less ignore would drop every event */
 	if ((r->action == EG_ACT_DENY || r->action == EG_ACT_FREEZE) &&
 	    policy_selector_empty(r))
 		return -EPERM; /* blanket deny/freeze refused */
-	if (r->has_path && r->path[0] != '/')
-		return -EINVAL;
-	if (r->has_binary && r->binary[0] != '/')
-		return -EINVAL;
+	if (r->has_path) {
+		char norm[EG_POLICY_PATH];
+
+		if (policy_normalize_path(norm, sizeof(norm), r->path) != 0)
+			return -EINVAL;
+		memcpy(r->path, norm, strlen(norm) + 1);
+	}
+	if (r->has_binary) {
+		char norm[EG_POLICY_BIN];
+		size_t n = strlen(r->binary);
+		int prefix = r->binary_prefix;
+
+		if (n > 1 && r->binary[n - 1] == '/') {
+			r->binary[n - 1] = '\0';
+			prefix = 1;
+		}
+		if (policy_normalize_path(norm, sizeof(norm), r->binary) != 0)
+			return -EINVAL;
+		memcpy(r->binary, norm, strlen(norm) + 1);
+		r->binary_prefix = prefix ? 1 : 0;
+	}
+	if ((r->action == EG_ACT_DENY || r->action == EG_ACT_FREEZE ||
+	     r->action == EG_ACT_IGNORE) &&
+	    r->has_path && strcmp(r->path, "/") == 0 && !r->has_binary &&
+	    !r->has_cgroup && !r->has_uid && !r->has_container)
+		return -EPERM; /* path:/ is a blanket selector */
 	err = bind_cgroup_spec(r);
 	if (err)
 		return err;
 	if (p->nrules >= EG_POLICY_RULES)
 		return -ENOSPC;
 	p->rules[p->nrules++] = *r;
+	return 0;
+}
+
+static int text_has_nul(const char *text, size_t len)
+{
+	size_t i;
+
+	if (!text)
+		return 0;
+	for (i = 0; i < len; i++) {
+		if (text[i] == '\0')
+			return 1;
+	}
 	return 0;
 }
 
@@ -314,10 +408,8 @@ static int apply_selector(struct eg_policy_rule *r, const char *key,
 		if (copy_field(r->binary, sizeof(r->binary), val) != 0)
 			return -ENAMETOOLONG;
 		n = strlen(r->binary);
-		if (n > 1 && r->binary[n - 1] == '/') {
-			r->binary[n - 1] = '\0';
+		if (n > 1 && r->binary[n - 1] == '/')
 			r->binary_prefix = 1;
-		}
 		r->has_binary = 1;
 		return 0;
 	}
@@ -467,46 +559,68 @@ int policy_parse_buffer(struct policy_set *p, const char *text)
 		if (err)
 			return err;
 	}
+	if (p->nrules == 0)
+		return -EINVAL;
 	return 0;
 }
 
 int policy_parse_file(struct policy_set *p, const char *path)
 {
-	FILE *fp;
+	struct stat st;
 	char *text = NULL;
-	size_t len = 0, cap = 0;
-	char buf[1024];
+	size_t got = 0;
+	int fd;
 	int err;
 
 	if (!p || !path)
 		return -EINVAL;
-	fp = fopen(path, "r");
-	if (!fp)
+	fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0)
 		return -errno;
-	while (fgets(buf, sizeof(buf), fp)) {
-		size_t n = strlen(buf);
-		char *grown;
-
-		if (len + n + 1 > cap) {
-			size_t next = cap ? cap * 2 : 4096;
-
-			while (next < len + n + 1)
-				next *= 2;
-			grown = realloc(text, next);
-			if (!grown) {
-				free(text);
-				fclose(fp);
-				return -ENOMEM;
-			}
-			text = grown;
-			cap = next;
-		}
-		memcpy(text + len, buf, n);
-		len += n;
-		text[len] = '\0';
+	if (fstat(fd, &st) != 0) {
+		err = -errno;
+		close(fd);
+		return err;
 	}
-	fclose(fp);
-	err = policy_parse_buffer(p, text ? text : "");
+	if (!S_ISREG(st.st_mode)) {
+		close(fd);
+		return -EINVAL;
+	}
+	if (st.st_size < 0 || (unsigned long long)st.st_size > EG_POLICY_FILE_MAX) {
+		close(fd);
+		return -EFBIG;
+	}
+	text = malloc((size_t)st.st_size + 1);
+	if (!text) {
+		close(fd);
+		return -ENOMEM;
+	}
+	while (got < (size_t)st.st_size) {
+		ssize_t n = read(fd, text + got, (size_t)st.st_size - got);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			err = -errno;
+			free(text);
+			close(fd);
+			return err;
+		}
+		if (n == 0)
+			break;
+		got += (size_t)n;
+	}
+	close(fd);
+	if (got != (size_t)st.st_size) {
+		free(text);
+		return -EIO;
+	}
+	if (text_has_nul(text, got)) {
+		free(text);
+		return -EINVAL;
+	}
+	text[got] = '\0';
+	err = policy_parse_buffer(p, text);
 	free(text);
 	return err;
 }
@@ -651,28 +765,76 @@ static int binary_matches(const struct eg_policy_rule *r, const char *binary)
 	return strcmp(r->binary, binary) == 0;
 }
 
+static const char *cgroup_body(const char *path)
+{
+	if (!path)
+		return "";
+	if (strncmp(path, "0::", 3) == 0)
+		path += 3;
+	if (strncmp(path, "/sys/fs/cgroup", 14) == 0 &&
+	    (path[14] == '/' || path[14] == '\0'))
+		path += 14;
+	if (path[0] == '\0')
+		return "/";
+	return path;
+}
+
+/* Whole-component prefix: /user.slice matches /user.slice/foo, not /user.slice2. */
+static int cgroup_path_prefix(const char *rule, const char *event)
+{
+	const char *rbody;
+	const char *ebody;
+	size_t n;
+
+	if (!rule || !event || !rule[0] || !event[0])
+		return 0;
+	rbody = cgroup_body(rule);
+	ebody = cgroup_body(event);
+	if (strcmp(rbody, ebody) == 0)
+		return 1;
+	n = strlen(rbody);
+	if (n == 0)
+		return 0;
+	if (rbody[0] == '/') {
+		if (strncmp(ebody, rbody, n) != 0)
+			return 0;
+		return ebody[n] == '\0' || ebody[n] == '/';
+	}
+	/* Relative selector: match a whole path suffix or interior components. */
+	if (strcmp(ebody, rbody) == 0)
+		return 1;
+	if (strncmp(ebody, rbody, n) == 0 && (ebody[n] == '/' || ebody[n] == '\0'))
+		return 1;
+	{
+		const char *p = ebody;
+
+		while ((p = strstr(p, rbody)) != NULL) {
+			int left_ok = (p == ebody) || p[-1] == '/';
+			int right_ok = p[n] == '\0' || p[n] == '/';
+
+			if (left_ok && right_ok)
+				return 1;
+			p++;
+		}
+	}
+	return 0;
+}
+
 static int cgroup_matches(const struct eg_policy_rule *r,
 			  const struct policy_event *ev)
 {
+	__u64 id = 0;
+
 	if (!r->has_cgroup)
 		return 1;
 	if (r->cgroup_id && ev->have_cgroup && ev->cgroup_id == r->cgroup_id)
 		return 1;
-	if (ev->cgroup_path && ev->cgroup_path[0] && r->cgroup[0]) {
-		if (strcmp(ev->cgroup_path, r->cgroup) == 0)
-			return 1;
-		if (eg_dir_prefix(r->cgroup, ev->cgroup_path))
-			return 1;
-		if (r->cgroup[0] != '/' &&
-		    strstr(ev->cgroup_path, r->cgroup) != NULL)
-			return 1;
-	}
-	if (ev->have_cgroup && r->cgroup[0] >= '0' && r->cgroup[0] <= '9') {
-		__u64 id = (__u64)strtoull(r->cgroup, NULL, 10);
-
-		if (id && ev->cgroup_id == id)
-			return 1;
-	}
+	if (ev->cgroup_path && ev->cgroup_path[0] && r->cgroup[0] &&
+	    cgroup_path_prefix(r->cgroup, ev->cgroup_path))
+		return 1;
+	if (ev->have_cgroup && parse_u64(r->cgroup, &id) == 0 && id &&
+	    ev->cgroup_id == id)
+		return 1;
 	return 0;
 }
 
@@ -683,6 +845,11 @@ static int path_matches(const struct eg_policy_rule *r,
 
 	if (!r->has_path)
 		return 1;
+	/* A write window with more than one inode cannot be attributed to
+	 * one path tree from last_ino alone.
+	 */
+	if (ev->have_unique && ev->unique_inodes > 1)
+		return 0;
 	if (ev->path && ev->path[0] && eg_dir_prefix(r->path, ev->path))
 		return 1;
 	if (r->nino && ev->anc && ev->nanc) {
@@ -812,7 +979,7 @@ int policy_resolve_fd_path(__u32 tgid, __u64 ino, __u32 dev, char *out,
 	if (!dir)
 		return -errno;
 	while ((de = readdir(dir)) != NULL) {
-		char fdpath[80];
+		char fdpath[320];
 		char target[EG_POLICY_PATH];
 		struct stat st;
 		ssize_t n;
@@ -820,8 +987,9 @@ int policy_resolve_fd_path(__u32 tgid, __u64 ino, __u32 dev, char *out,
 
 		if (de->d_name[0] == '.')
 			continue;
-		snprintf(fdpath, sizeof(fdpath), "/proc/%u/fd/%s", tgid,
-			 de->d_name);
+		if (snprintf(fdpath, sizeof(fdpath), "/proc/%u/fd/%s", tgid,
+			     de->d_name) >= (int)sizeof(fdpath))
+			continue;
 		if (stat(fdpath, &st) != 0)
 			continue;
 		if ((__u64)st.st_ino != ino)
@@ -845,6 +1013,30 @@ int policy_resolve_fd_path(__u32 tgid, __u64 ino, __u32 dev, char *out,
 	return -ENOENT;
 }
 
+int policy_format_rule(const struct eg_policy_rule *r, char *out, size_t out_sz)
+{
+	char uidbuf[16];
+	int n;
+
+	if (!r || !out || out_sz == 0)
+		return -EINVAL;
+	if (r->has_uid)
+		snprintf(uidbuf, sizeof(uidbuf), "%u", r->uid);
+	else
+		snprintf(uidbuf, sizeof(uidbuf), "-");
+	n = snprintf(out, out_sz,
+		     "name=%s hook=%s action=%s path=%s binary=%s cgroup=%s uid=%s container=%s inos=%u\n",
+		     r->name, policy_hook_name(r->hook),
+		     policy_action_name(r->action),
+		     r->has_path ? r->path : "-",
+		     r->has_binary ? r->binary : "-",
+		     r->has_cgroup ? r->cgroup : "-", uidbuf,
+		     r->has_container ? r->container : "-", r->nino);
+	if (n < 0 || (size_t)n >= out_sz)
+		return -ENOSPC;
+	return n;
+}
+
 int policy_list(const struct policy_set *p, char *out, size_t out_sz)
 {
 	unsigned i;
@@ -854,28 +1046,10 @@ int policy_list(const struct policy_set *p, char *out, size_t out_sz)
 		return -EINVAL;
 	out[0] = '\0';
 	for (i = 0; i < p->nrules; i++) {
-		const struct eg_policy_rule *r = &p->rules[i];
-		int n;
+		int n = policy_format_rule(&p->rules[i], out + o, out_sz - o);
 
-		{
-			char uidbuf[16];
-
-			if (r->has_uid)
-				snprintf(uidbuf, sizeof(uidbuf), "%u", r->uid);
-			else
-				snprintf(uidbuf, sizeof(uidbuf), "-");
-			n = snprintf(out + o, out_sz - o,
-				     "name=%s hook=%s action=%s path=%s binary=%s cgroup=%s uid=%s container=%s inos=%u\n",
-				     r->name, policy_hook_name(r->hook),
-				     policy_action_name(r->action),
-				     r->has_path ? r->path : "-",
-				     r->has_binary ? r->binary : "-",
-				     r->has_cgroup ? r->cgroup : "-", uidbuf,
-				     r->has_container ? r->container : "-",
-				     r->nino);
-		}
-		if (n < 0 || (size_t)n >= out_sz - o)
-			return -ENOSPC;
+		if (n < 0)
+			return n;
 		o += (size_t)n;
 	}
 	return (int)p->nrules;

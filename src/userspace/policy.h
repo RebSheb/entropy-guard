@@ -22,6 +22,7 @@
 #define EG_POLICY_CTR 80
 #define EG_POLICY_INOS 8
 #define EG_POLICY_ANC 24
+#define EG_POLICY_FILE_MAX (1u << 20)
 
 enum eg_policy_hook {
 	EG_HOOK_ANY = 0,
@@ -82,7 +83,9 @@ struct policy_event {
 	__u8 have_uid;
 	__u8 have_cgroup;
 	__u8 have_ino;
+	__u8 have_unique;
 	__u32 uid;
+	__u32 unique_inodes;
 	__u32 tgid;
 	__u32 dev;
 	__u64 ino;
@@ -134,6 +137,8 @@ int policy_ancestors_from_path(const char *path, struct eg_ino_key *anc,
 int policy_resolve_fd_path(__u32 tgid, __u64 ino, __u32 dev, char *out,
 			   size_t out_sz);
 
+int policy_format_rule(const struct eg_policy_rule *r, char *out, size_t out_sz);
 int policy_list(const struct policy_set *p, char *out, size_t out_sz);
+int policy_normalize_path(char *dst, size_t dst_sz, const char *src);
 
 #endif /* ENTROPY_GUARD_POLICY_H */

@@ -166,6 +166,7 @@ static void telem_unlock(void)
 static void telem_fill_ledger_proc(void);
 static void telem_refresh_ident(void);
 static void emit_record(const char *text, const char *json, int priority);
+static void json_escape(const char *in, char *out, size_t out_sz);
 static void ident_lookup(void *user, __u32 tgid, char *exe, size_t exe_sz,
 			 __u32 *ppid);
 
@@ -395,6 +396,11 @@ static void policy_scratch_fill(struct policy_scratch *sc, struct policy_event *
 		snprintf(sc->cgroup_path, sizeof(sc->cgroup_path), "%s",
 			 c->cgroup);
 		ev->cgroup_path = sc->cgroup_path;
+	} else if (g_proc.proc_fs_ok && tgid &&
+		   eg_proc_cgroup(tgid, sc->cgroup_path,
+				  sizeof(sc->cgroup_path)) == 0 &&
+		   sc->cgroup_path[0]) {
+		ev->cgroup_path = sc->cgroup_path;
 	}
 	if (path_hint && path_hint[0] == '/')
 		snprintf(sc->path, sizeof(sc->path), "%s", path_hint);
@@ -416,14 +422,21 @@ static void policy_scratch_fill(struct policy_scratch *sc, struct policy_event *
 	}
 }
 
+static int policy_deny_live(void)
+{
+	/* --freeze-deny without --freeze stays dry-run, same as score action. */
+	return g_ctx.lsm_deny || (g_ctx.freeze_deny && g_ctx.freeze.enable);
+}
+
 static int policy_decide(__u8 hook, __u32 tgid, __u32 uid, __u64 cgroup_id,
 			 __u64 ino, __u32 dev, const char *path_hint,
+			 __u32 unique_inodes, int have_unique,
 			 struct policy_match *out)
 {
 	struct policy_scratch sc;
 	struct policy_event ev;
 	int freeze_on = g_ctx.freeze.enable;
-	int deny_on = g_ctx.freeze_deny || g_ctx.lsm_deny;
+	int deny_on = policy_deny_live();
 
 	if (!g_policy.nrules) {
 		if (out) {
@@ -434,6 +447,10 @@ static int policy_decide(__u8 hook, __u32 tgid, __u32 uid, __u64 cgroup_id,
 	}
 	policy_scratch_fill(&sc, &ev, tgid, uid, cgroup_id, ino, dev, path_hint);
 	ev.hook = hook;
+	if (have_unique) {
+		ev.have_unique = 1;
+		ev.unique_inodes = unique_inodes;
+	}
 	return policy_match(&g_policy, &ev, freeze_on, deny_on, out);
 }
 
@@ -449,13 +466,18 @@ static int policy_selector_hard(const struct policy_match *m)
 
 static void emit_policy(const struct policy_match *m, __u8 hook, __u32 tgid)
 {
-	char text[384];
-	char json[448];
+	char text[512];
+	char json[640];
+	char name[EG_POLICY_NAME * 2];
 
 	if (!m || !m->matched)
 		return;
-	if (m->effective == EG_ACT_SCORE || m->effective == EG_ACT_LOG)
+	/* score is the default observe path and stays quiet.
+	 * log still scores, and records that the named rule fired.
+	 */
+	if (m->effective == EG_ACT_SCORE && m->action != EG_ACT_LOG)
 		return;
+	json_escape(m->name ? m->name : "-", name, sizeof(name));
 	snprintf(text, sizeof(text),
 		 "policy name=%s hook=%s action=%s effective=%s inert=%u tgid=%u",
 		 m->name ? m->name : "-", policy_hook_name(hook),
@@ -463,10 +485,36 @@ static void emit_policy(const struct policy_match *m, __u8 hook, __u32 tgid)
 		 m->inert, tgid);
 	snprintf(json, sizeof(json),
 		 "{\"kind\":\"policy\",\"name\":\"%s\",\"hook\":\"%s\",\"action\":\"%s\",\"effective\":\"%s\",\"inert\":%s,\"tgid\":%u}",
-		 m->name ? m->name : "-", policy_hook_name(hook),
+		 name, policy_hook_name(hook),
 		 policy_action_name(m->action), policy_action_name(m->effective),
 		 m->inert ? "true" : "false", tgid);
 	emit_record(text, json, 4);
+}
+
+static void policy_apply_deny(const struct policy_match *m, __u32 tgid)
+{
+	if (!m || !m->matched || m->action != EG_ACT_DENY)
+		return;
+	if (!g_ctx.lsm || !g_ctx.lsm->attached)
+		return;
+	if (g_ctx.freeze_deny && !g_ctx.freeze.enable && !g_ctx.lsm_deny) {
+		char text[256], json[320];
+
+		snprintf(text, sizeof(text),
+			 "freeze-deny dry_run tgid=%u (would enable scoped LSM -EPERM for %ds)",
+			 tgid, FREEZE_DENY_SEC);
+		snprintf(json, sizeof(json),
+			 "{\"kind\":\"lsm_deny\",\"mode\":\"dry_run\",\"tgid\":%u,\"sec\":%d}",
+			 tgid, FREEZE_DENY_SEC);
+		emit_record(text, json, 4);
+		return;
+	}
+	if (m->effective == EG_ACT_DENY) {
+		__u64 exp = mono_ns() +
+			    (unsigned long long)FREEZE_DENY_SEC * 1000000000ULL;
+
+		(void)lsm_deny_add(g_ctx.lsm, tgid, exp);
+	}
 }
 
 static void fill_parent_from_cache(struct tgid_score *s, __u32 tgid)
@@ -580,8 +628,6 @@ static int scope_kind_event(__u32 tgid, const char *comm, int nofreeze)
 		kind = eg_proc_combine(kind, EG_PROC_NOFREEZE);
 	return kind;
 }
-
-static void json_escape(const char *in, char *out, size_t out_sz);
 
 static __u32 kernel_tgid_of_self(struct bpf_object *obj)
 {
@@ -1075,7 +1121,8 @@ static void on_window_score(const struct entropy_event *e)
 		struct policy_match pm;
 
 		if (policy_decide(EG_HOOK_WRITE, e->tgid, e->uid, e->cgroup_id,
-				  e->last_ino, e->last_dev, NULL, &pm) &&
+				  e->last_ino, e->last_dev, NULL,
+				  e->unique_inodes, 1, &pm) &&
 		    pm.effective == EG_ACT_IGNORE) {
 			emit_policy(&pm, EG_HOOK_WRITE, e->tgid);
 			return;
@@ -1124,15 +1171,8 @@ static void on_window_score(const struct entropy_event *e)
 
 			policy_decide(EG_HOOK_WRITE, e->tgid, e->uid,
 				      e->cgroup_id, e->last_ino, e->last_dev,
-				      NULL, &pm);
-			if (pm.matched && pm.effective == EG_ACT_DENY &&
-			    g_ctx.lsm && g_ctx.lsm->attached) {
-				__u64 exp = mono_ns() +
-					    (unsigned long long)FREEZE_DENY_SEC *
-						    1000000000ULL;
-
-				(void)lsm_deny_add(g_ctx.lsm, e->tgid, exp);
-			}
+				      NULL, e->unique_inodes, 1, &pm);
+			policy_apply_deny(&pm, e->tgid);
 			if (pm.matched && pm.effective == EG_ACT_FREEZE &&
 			    g_ctx.freeze.enable)
 				act_on_tgid(s, "policy", 0);
@@ -1190,7 +1230,7 @@ static void trip_canary(struct canary *c, __u32 tgid, const char *comm,
 			__u64 cg = known ? known->cgroup_id : 0;
 
 			policy_decide(EG_HOOK_CANARY, id, uid, cg, c->ino, c->dev,
-				      c->path, &pm);
+				      c->path, 0, 0, &pm);
 			if (pm.matched && pm.effective == EG_ACT_IGNORE &&
 			    policy_selector_hard(&pm)) {
 				emit_policy(&pm, EG_HOOK_CANARY, id);
@@ -1280,21 +1320,14 @@ static void on_lsm_score(void *user, const struct lsm_event *e)
 		__u8 hook = lsm_policy_hook(e->op);
 
 		policy_decide(hook, e->tgid, e->uid, e->cgroup_id, e->inode,
-			      e->dev, NULL, &pm);
+			      e->dev, NULL, 0, 0, &pm);
 		if (pm.matched && pm.effective == EG_ACT_IGNORE) {
 			emit_policy(&pm, hook, e->tgid);
 			return;
 		}
 		if (pm.matched)
 			emit_policy(&pm, hook, e->tgid);
-		if (pm.matched && pm.effective == EG_ACT_DENY && g_ctx.lsm &&
-		    g_ctx.lsm->attached) {
-			__u64 exp = mono_ns() +
-				    (unsigned long long)FREEZE_DENY_SEC *
-					    1000000000ULL;
-
-			(void)lsm_deny_add(g_ctx.lsm, e->tgid, exp);
-		}
+		policy_apply_deny(&pm, e->tgid);
 		if (pm.matched && pm.effective == EG_ACT_NOFREEZE) {
 			s = score_get(&g_ctx.table, e->tgid);
 			if (s)
@@ -1398,7 +1431,8 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 		struct policy_match pm;
 
 		policy_decide(EG_HOOK_WRITE, e->tgid, e->uid, e->cgroup_id,
-			      e->last_ino, e->last_dev, NULL, &pm);
+			      e->last_ino, e->last_dev, NULL, e->unique_inodes,
+			      1, &pm);
 		if (pm.matched && pm.effective == EG_ACT_IGNORE) {
 			emit_policy(&pm, EG_HOOK_WRITE, e->tgid);
 			return 0;
@@ -1567,7 +1601,7 @@ static void usage(const char *argv0)
 		"      --freeze             SIGSTOP tgid on action/canary (default: log would-freeze)\n"
 		"      --cgroup-freeze      Freeze the writer's container cgroup (cgroup.freeze).\n"
 		"                           Refuses root, user@.service, session, and system cgroups.\n"
-		"      --freeze-deny        On action/canary, scoped LSM -EPERM for that tgid\n"
+		"      --freeze-deny        With --freeze, scoped LSM -EPERM for that tgid (else dry-run)\n"
 		"      --watch PATH         Score only these directory trees (repeatable)\n"
 		"      --ignore PATH        Drop writes under PATH (canary dirs still count)\n"
 		"      --allow-comm NAME=MODE   MODE is ignore or nofreeze\n"
@@ -1609,7 +1643,7 @@ static int status_main(int argc, char **argv)
 static int policy_main(int argc, char **argv)
 {
 	struct policy_set p;
-	char list[4096];
+	unsigned i;
 	int err;
 
 	if (argc != 3) {
@@ -1623,11 +1657,15 @@ static int policy_main(int argc, char **argv)
 		return 1;
 	}
 	(void)policy_bind_inos(&p);
-	if (policy_list(&p, list, sizeof(list)) < 0) {
-		fprintf(stderr, "policy list overflow\n");
-		return 1;
+	for (i = 0; i < p.nrules; i++) {
+		char line[2048];
+
+		if (policy_format_rule(&p.rules[i], line, sizeof(line)) < 0) {
+			fprintf(stderr, "policy list overflow\n");
+			return 1;
+		}
+		fputs(line, stdout);
 	}
-	fputs(list, stdout);
 	return 0;
 }
 
