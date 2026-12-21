@@ -326,8 +326,71 @@ static void test_normalize_and_cgroup(void)
 	ev.cgroup_path = "/user.slice/user-1000.slice";
 	ev.have_unique = 1;
 	ev.unique_inodes = 2;
-	CHECK_EQ_U(policy_match(&p, &ev, 0, 0, &m), 0);
-	CHECK(!m.matched, "multi-inode write window skips path selector");
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 0, &m), 1);
+	CHECK_EQ_U(m.action, EG_ACT_SCORE);
+	CHECK(m.matched, "mixed window still applies path score");
+}
+
+static void test_mixed_inode_ignore_vs_deny(void)
+{
+	struct policy_set p;
+	struct policy_event ev;
+	struct policy_match m;
+	const char *yaml =
+		"- name: drop-docs\n"
+		"  hook: write\n"
+		"  selector:\n"
+		"    path: /home/rob/Documents\n"
+		"  action: ignore\n"
+		"- name: deny-docs\n"
+		"  hook: write\n"
+		"  selector:\n"
+		"    path: /home/rob/Documents\n"
+		"  action: deny\n"
+		"- name: quiet-data\n"
+		"  hook: write\n"
+		"  selector:\n"
+		"    path: /var/lib/data\n"
+		"  action: nofreeze\n"
+		"- name: note-data\n"
+		"  hook: write\n"
+		"  selector:\n"
+		"    path: /var/lib/data\n"
+		"  action: log\n";
+
+	policy_set_init(&p);
+	CHECK_EQ_U(policy_parse_buffer(&p, yaml), 0);
+
+	memset(&ev, 0, sizeof(ev));
+	ev.hook = EG_HOOK_WRITE;
+	ev.path = "/home/rob/Documents/a";
+	ev.have_unique = 1;
+	ev.unique_inodes = 1;
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 1);
+	CHECK_EQ_U(m.action, EG_ACT_IGNORE);
+	CHECK(strcmp(m.name, "drop-docs") == 0, "one inode still ignores");
+
+	ev.unique_inodes = 2;
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 1);
+	CHECK_EQ_U(m.action, EG_ACT_DENY);
+	CHECK_EQ_U(m.effective, EG_ACT_DENY);
+	CHECK(strcmp(m.name, "deny-docs") == 0,
+	      "mixed window skips ignore and still applies deny");
+
+	ev.unique_inodes = 1;
+	ev.unique_capped = 1;
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 1);
+	CHECK_EQ_U(m.action, EG_ACT_DENY);
+	CHECK(strcmp(m.name, "deny-docs") == 0,
+	      "capped unique map skips ignore and still applies deny");
+
+	ev.path = "/var/lib/data/x";
+	ev.unique_inodes = 3;
+	ev.unique_capped = 0;
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 0, &m), 1);
+	CHECK_EQ_U(m.action, EG_ACT_LOG);
+	CHECK(strcmp(m.name, "note-data") == 0,
+	      "mixed window skips nofreeze and still applies log");
 }
 
 static int write_temp(char *path, size_t path_sz, const char *data, size_t n)
@@ -358,7 +421,7 @@ static void test_file_load(void)
 		"  selector:\n"
 		"    uid: 1\n"
 		"  action: log\n";
-	char nulbuf[64];
+	char nulbuf[128];
 	size_t nuln;
 
 	CHECK_EQ_U(write_temp(path, sizeof(path), ok, strlen(ok)), 0);
@@ -419,18 +482,20 @@ static void test_bind_tmp_inode(void)
 	struct policy_match m;
 	struct eg_ino_key anc[EG_POLICY_ANC];
 	__u32 nanc = 0;
-	char yaml[256];
+	char yaml[512];
 	char cwd[256];
+	int nw;
 
 	if (!getcwd(cwd, sizeof(cwd)))
 		return;
-	snprintf(yaml, sizeof(yaml),
-		 "- name: cwd-ignore\n"
-		 "  hook: canary\n"
-		 "  selector:\n"
-		 "    path: %s\n"
-		 "  action: ignore\n",
-		 cwd);
+	nw = snprintf(yaml, sizeof(yaml),
+		      "- name: cwd-ignore\n"
+		      "  hook: canary\n"
+		      "  selector:\n"
+		      "    path: %s\n"
+		      "  action: ignore\n",
+		      cwd);
+	CHECK(nw > 0 && (size_t)nw < sizeof(yaml), "cwd policy fits");
 	policy_set_init(&p);
 	CHECK_EQ_U(policy_parse_buffer(&p, yaml), 0);
 	CHECK(policy_bind_inos(&p) >= 1, "cwd path binds a host inode");
@@ -445,6 +510,64 @@ static void test_bind_tmp_inode(void)
 	CHECK_EQ_U(m.action, EG_ACT_IGNORE);
 }
 
+static void test_overlong_fd_path(void)
+{
+	char base[] = "/tmp/eg-longfd-XXXXXX";
+	char comp[181];
+	char d1[256];
+	char d2[512];
+	char d3[768];
+	char file[800];
+	char shortp[64];
+	char out[EG_POLICY_PATH];
+	int fd = -1;
+	int sfd = -1;
+	struct stat st;
+
+	memset(comp, 'p', 180);
+	comp[180] = '\0';
+	if (!mkdtemp(base)) {
+		CHECK(0, "long-path temp dir");
+		return;
+	}
+	snprintf(d1, sizeof(d1), "%s/%s", base, comp);
+	snprintf(d2, sizeof(d2), "%s/%s", d1, comp);
+	snprintf(d3, sizeof(d3), "%s/%s", d2, comp);
+	snprintf(file, sizeof(file), "%s/file", d3);
+	CHECK(strlen(file) > 511, "fixture path is longer than 511");
+	CHECK_EQ_U(mkdir(d1, 0700), 0);
+	CHECK_EQ_U(mkdir(d2, 0700), 0);
+	CHECK_EQ_U(mkdir(d3, 0700), 0);
+	fd = open(file, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+	CHECK(fd >= 0, "open overlong path");
+	if (fd >= 0 && fstat(fd, &st) == 0) {
+		out[0] = 'x';
+		CHECK(policy_resolve_fd_path((__u32)getpid(), st.st_ino, 0, out,
+					     sizeof(out)) != 0,
+		      "overlong fd path is unknown");
+		CHECK(out[0] == '\0', "truncated path is not returned");
+	}
+	snprintf(shortp, sizeof(shortp), "%s/s", base);
+	sfd = open(shortp, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+	CHECK(sfd >= 0, "open short path");
+	if (sfd >= 0 && fstat(sfd, &st) == 0) {
+		CHECK_EQ_U(policy_resolve_fd_path((__u32)getpid(), st.st_ino, 0,
+						  out, sizeof(out)),
+			   0);
+		CHECK(strcmp(out, shortp) == 0, "short fd path resolves");
+	}
+	if (fd >= 0)
+		close(fd);
+	if (sfd >= 0)
+		close(sfd);
+	unlink(file);
+	unlink(shortp);
+	rmdir(d3);
+	rmdir(d2);
+	rmdir(d1);
+	rmdir(base);
+}
+
 int main(void)
 {
 	test_parse_and_first_match();
@@ -453,7 +576,9 @@ int main(void)
 	test_rejects();
 	test_no_policy_and_log();
 	test_normalize_and_cgroup();
+	test_mixed_inode_ignore_vs_deny();
 	test_file_load();
 	test_bind_tmp_inode();
+	test_overlong_fd_path();
 	return check_finish("test_policy");
 }
