@@ -64,6 +64,9 @@ struct entropy_event {
 	__u32 uid_ns; /* 0 in BPF; userspace fills it from /proc/<tgid>/uid_map */
 	__u8 in_userns; /* 1 if cred->user_ns is not the init user namespace */
 	__u8 _pad3[3];
+	__u64 last_ino; /* inode of the last vfs_write in this window */
+	__u32 last_dev; /* kernel dev of last_ino */
+	__u32 _pad4;
 };
 
 #endif /* ENTROPY_GUARD_ENTROPY_H */
