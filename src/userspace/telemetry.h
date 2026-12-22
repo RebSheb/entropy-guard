@@ -30,6 +30,8 @@ struct telem_point {
 	__u16 entropy_max_mbit;
 	__u16 entropy_mean_mbit;
 	__u32 magic_flips;
+	__u32 opens; /* file_open interest folded into this tgid window */
+	__u32 reads; /* read-then-overwrite interest in this window */
 	__u8 escalated;
 	__u8 _pad[3];
 };
@@ -56,8 +58,20 @@ struct telem_proc {
 	__u8 in_use;
 	__u8 nseries;
 	__u8 head; /* next write index */
-	__u8 _pad;
+	__u8 match_inert; /* 1 if a named deny/freeze stayed inert */
+	__u64 window_ns;
 	char comm[ENTROPY_COMM_LEN];
+	/* Last rule that applied to this tgid. via is "policy" or an allowlist
+	 * kind (allow-comm, allow-exe, allow-cgroup, allow-container). Empty
+	 * via means no rule matched. allow_* is set when an allowlist matched
+	 * and the primary match is a policy rule.
+	 */
+	char match_via[24];
+	char match_name[64];
+	char match_action[16];
+	char allow_via[24];
+	char allow_name[128];
+	char allow_action[16];
 	struct telem_point series[TELEM_SERIES];
 };
 
@@ -103,10 +117,54 @@ struct telem_ident {
 	__u32 _pad;
 	__u64 cgroup_id;
 	char exe[EG_PROC_EXE_LEN];
+	char pexe[EG_PROC_EXE_LEN]; /* parent binary, when the cache has it */
 	char container_id[64];
 	char container_name[64];
 	char container_image[96];
 	__u8 in_use;
+};
+
+/* Last ledger ops for a tgid, kept off the hot ranking. Basename only. */
+#define TELEM_LAST_OPS 4
+#define TELEM_OP_BASE 48
+
+struct telem_op {
+	__u64 inode;
+	__u8 op;
+	char base[TELEM_OP_BASE];
+};
+
+struct telem_ops {
+	__u32 tgid;
+	__u8 in_use;
+	__u8 n;
+	__u8 head;
+	__u64 seq;
+	struct telem_op op[TELEM_LAST_OPS];
+};
+
+/* Open/read counts that arrived before the window record. */
+struct telem_pend {
+	__u32 tgid;
+	__u32 opens;
+	__u32 reads;
+	__u8 in_use;
+	__u64 seq;
+};
+
+/* Rule seen before the tgid had a window slot. */
+struct telem_rule_stash {
+	__u32 tgid;
+	__u8 in_use;
+	__u8 inert;
+	__u8 have_allow;
+	__u64 seq;
+	char via[24];
+	char name[64];
+	char action[16];
+	char allow_via[24];
+	char allow_name[128];
+	char allow_action[16];
 };
 
 struct telem_ledger_ex {
@@ -165,6 +223,10 @@ struct telemetry {
 	__u8 ledger_ex_i;
 	__u8 _pad_led[7];
 	struct telem_ident idents[TELEM_IDENT];
+	struct telem_ops ops[TELEM_TGIDS];
+	struct telem_pend pend[TELEM_TGIDS];
+	struct telem_rule_stash rule_stash[TELEM_TGIDS];
+	__u64 side_seq;
 };
 
 static inline __u64 telem_now_s(void)
@@ -242,6 +304,278 @@ static inline struct telem_proc *telem_get(struct telemetry *t, __u32 tgid)
 	t->procs[victim].in_use = 1;
 	t->procs[victim].tgid = tgid;
 	return &t->procs[victim];
+}
+
+static inline struct telem_proc *telem_find(struct telemetry *t, __u32 tgid)
+{
+	unsigned i;
+
+	if (!t || tgid == 0)
+		return NULL;
+	for (i = 0; i < TELEM_TGIDS; i++) {
+		if (t->procs[i].in_use && t->procs[i].tgid == tgid)
+			return &t->procs[i];
+	}
+	return NULL;
+}
+
+static inline const char *telem_base(const char *path)
+{
+	const char *s, *b;
+
+	if (!path || !path[0])
+		return "";
+	b = path;
+	for (s = path; *s; s++) {
+		if (*s == '/' && s[1])
+			b = s + 1;
+	}
+	return b;
+}
+
+static inline const char *telem_op_name(__u8 op)
+{
+	if (op == 1)
+		return "rewrite";
+	if (op == 2)
+		return "rename";
+	if (op == 3)
+		return "unlink";
+	if (op == 4)
+		return "canary";
+	if (op == 5)
+		return "open";
+	if (op == 6)
+		return "read_overwrite";
+	if (op == 7)
+		return "mmap";
+	return "unknown";
+}
+
+static inline struct telem_ops *telem_ops_slot(struct telemetry *t, __u32 tgid)
+{
+	unsigned i, victim = 0;
+	__u64 oldest;
+
+	if (!t || tgid == 0)
+		return NULL;
+	for (i = 0; i < TELEM_TGIDS; i++) {
+		if (t->ops[i].in_use && t->ops[i].tgid == tgid)
+			return &t->ops[i];
+	}
+	for (i = 0; i < TELEM_TGIDS; i++) {
+		if (!t->ops[i].in_use) {
+			memset(&t->ops[i], 0, sizeof(t->ops[i]));
+			t->ops[i].in_use = 1;
+			t->ops[i].tgid = tgid;
+			return &t->ops[i];
+		}
+	}
+	oldest = t->ops[0].seq;
+	for (i = 1; i < TELEM_TGIDS; i++) {
+		if (t->ops[i].seq < oldest) {
+			oldest = t->ops[i].seq;
+			victim = i;
+		}
+	}
+	memset(&t->ops[victim], 0, sizeof(t->ops[victim]));
+	t->ops[victim].in_use = 1;
+	t->ops[victim].tgid = tgid;
+	return &t->ops[victim];
+}
+
+static inline const struct telem_ops *telem_ops_of(const struct telemetry *t,
+						   __u32 tgid)
+{
+	unsigned i;
+
+	if (!t || tgid == 0)
+		return NULL;
+	for (i = 0; i < TELEM_TGIDS; i++) {
+		if (t->ops[i].in_use && t->ops[i].tgid == tgid)
+			return &t->ops[i];
+	}
+	return NULL;
+}
+
+static inline const struct telem_op *telem_op_at(const struct telem_ops *s,
+						 __u8 age)
+{
+	__u8 idx;
+
+	if (!s || age >= s->n)
+		return NULL;
+	idx = (__u8)((s->head + TELEM_LAST_OPS - s->n + age) % TELEM_LAST_OPS);
+	return &s->op[idx];
+}
+
+static inline void telem_note_op(struct telemetry *t, __u32 tgid, __u64 inode,
+				 __u8 op, const char *path)
+{
+	struct telem_ops *s;
+	struct telem_op *slot;
+	const char *base;
+	unsigned i;
+
+	s = telem_ops_slot(t, tgid);
+	if (!s)
+		return;
+	slot = &s->op[s->head];
+	memset(slot, 0, sizeof(*slot));
+	slot->inode = inode;
+	slot->op = op;
+	base = telem_base(path);
+	for (i = 0; i + 1 < sizeof(slot->base) && base[i]; i++)
+		slot->base[i] = base[i];
+	s->head = (__u8)((s->head + 1) % TELEM_LAST_OPS);
+	if (s->n < TELEM_LAST_OPS)
+		s->n++;
+	t->side_seq++;
+	s->seq = t->side_seq;
+}
+
+static inline struct telem_pend *telem_pend_find(struct telemetry *t, __u32 tgid,
+						 int create)
+{
+	unsigned i, victim = 0;
+	__u64 oldest;
+
+	if (!t || tgid == 0)
+		return NULL;
+	for (i = 0; i < TELEM_TGIDS; i++) {
+		if (t->pend[i].in_use && t->pend[i].tgid == tgid)
+			return &t->pend[i];
+	}
+	if (!create)
+		return NULL;
+	for (i = 0; i < TELEM_TGIDS; i++) {
+		if (!t->pend[i].in_use) {
+			memset(&t->pend[i], 0, sizeof(t->pend[i]));
+			t->pend[i].in_use = 1;
+			t->pend[i].tgid = tgid;
+			return &t->pend[i];
+		}
+	}
+	oldest = t->pend[0].seq;
+	for (i = 1; i < TELEM_TGIDS; i++) {
+		if (t->pend[i].seq < oldest) {
+			oldest = t->pend[i].seq;
+			victim = i;
+		}
+	}
+	memset(&t->pend[victim], 0, sizeof(t->pend[victim]));
+	t->pend[victim].in_use = 1;
+	t->pend[victim].tgid = tgid;
+	return &t->pend[victim];
+}
+
+static inline struct telem_point *telem_series_mut(struct telem_proc *p,
+						   __u8 age_from_oldest)
+{
+	__u8 idx;
+
+	if (!p || age_from_oldest >= p->nseries)
+		return NULL;
+	idx = (__u8)((p->head + TELEM_SERIES - p->nseries + age_from_oldest) %
+		     TELEM_SERIES);
+	return &p->series[idx];
+}
+
+static inline void telem_copy_field(char *dst, size_t dst_sz, const char *src)
+{
+	size_t i;
+
+	if (!dst || dst_sz == 0)
+		return;
+	dst[0] = '\0';
+	if (!src)
+		return;
+	for (i = 0; i + 1 < dst_sz && src[i]; i++)
+		dst[i] = src[i];
+	dst[i] = '\0';
+}
+
+static inline struct telem_rule_stash *telem_stash_find(struct telemetry *t,
+							__u32 tgid, int create)
+{
+	unsigned i, victim = 0;
+	__u64 oldest;
+
+	if (!t || tgid == 0)
+		return NULL;
+	for (i = 0; i < TELEM_TGIDS; i++) {
+		if (t->rule_stash[i].in_use && t->rule_stash[i].tgid == tgid)
+			return &t->rule_stash[i];
+	}
+	if (!create)
+		return NULL;
+	for (i = 0; i < TELEM_TGIDS; i++) {
+		if (!t->rule_stash[i].in_use) {
+			memset(&t->rule_stash[i], 0, sizeof(t->rule_stash[i]));
+			t->rule_stash[i].in_use = 1;
+			t->rule_stash[i].tgid = tgid;
+			return &t->rule_stash[i];
+		}
+	}
+	oldest = t->rule_stash[0].seq;
+	for (i = 1; i < TELEM_TGIDS; i++) {
+		if (t->rule_stash[i].seq < oldest) {
+			oldest = t->rule_stash[i].seq;
+			victim = i;
+		}
+	}
+	memset(&t->rule_stash[victim], 0, sizeof(t->rule_stash[victim]));
+	t->rule_stash[victim].in_use = 1;
+	t->rule_stash[victim].tgid = tgid;
+	return &t->rule_stash[victim];
+}
+
+static inline void telem_apply_stash(struct telemetry *t, struct telem_proc *p)
+{
+	struct telem_rule_stash *s;
+
+	if (!t || !p)
+		return;
+	s = telem_stash_find(t, p->tgid, 0);
+	if (!s)
+		return;
+	if (s->via[0]) {
+		telem_copy_field(p->match_via, sizeof(p->match_via), s->via);
+		telem_copy_field(p->match_name, sizeof(p->match_name), s->name);
+		telem_copy_field(p->match_action, sizeof(p->match_action),
+				 s->action);
+		p->match_inert = s->inert;
+	}
+	if (s->have_allow) {
+		telem_copy_field(p->allow_via, sizeof(p->allow_via), s->allow_via);
+		telem_copy_field(p->allow_name, sizeof(p->allow_name),
+				 s->allow_name);
+		telem_copy_field(p->allow_action, sizeof(p->allow_action),
+				 s->allow_action);
+		if (!p->match_via[0]) {
+			telem_copy_field(p->match_via, sizeof(p->match_via),
+					 s->allow_via);
+			telem_copy_field(p->match_name, sizeof(p->match_name),
+					 s->allow_name);
+			telem_copy_field(p->match_action, sizeof(p->match_action),
+					 s->allow_action);
+			p->match_inert = 0;
+		}
+	}
+	s->in_use = 0;
+}
+
+static inline void telem_clear_rule(struct telem_proc *p)
+{
+	if (!p)
+		return;
+	p->match_via[0] = '\0';
+	p->match_name[0] = '\0';
+	p->match_action[0] = '\0';
+	p->allow_via[0] = '\0';
+	p->allow_name[0] = '\0';
+	p->allow_action[0] = '\0';
+	p->match_inert = 0;
 }
 
 static inline void telem_note_magic(struct telemetry *t, const struct entropy_event *e)
@@ -332,6 +666,9 @@ static inline void telemetry_on_window(struct telemetry *t,
 	if (same) {
 		__u8 idx = (p->head + TELEM_SERIES - 1) % TELEM_SERIES;
 
+		/* A re-emitted window keeps open/read interest already folded in. */
+		pt.opens = p->series[idx].opens;
+		pt.reads = p->series[idx].reads;
 		p->series[idx] = pt;
 		if (e->magic_flips > p->last_window_flips) {
 			__u32 d = e->magic_flips - p->last_window_flips;
@@ -341,6 +678,15 @@ static inline void telemetry_on_window(struct telemetry *t,
 		}
 		p->last_window_flips = e->magic_flips;
 	} else {
+		{
+			struct telem_pend *pend = telem_pend_find(t, e->tgid, 0);
+
+			if (pend) {
+				pt.opens += pend->opens;
+				pt.reads += pend->reads;
+				pend->in_use = 0;
+			}
+		}
 		p->series[p->head] = pt;
 		p->head = (p->head + 1) % TELEM_SERIES;
 		if (p->nseries < TELEM_SERIES)
@@ -350,13 +696,151 @@ static inline void telemetry_on_window(struct telemetry *t,
 		p->magic_flips += e->magic_flips;
 		t->magic_flips += e->magic_flips;
 		t->windows++;
+		telem_clear_rule(p);
+		telem_apply_stash(t, p);
 	}
+	if (e->window_ns)
+		p->window_ns = e->window_ns;
 	if (e->magic_flips)
 		telem_note_magic(t, e);
 	if (!same && e->samples && t->high_entropy_mbit &&
 	    e->entropy_max_mbit >= t->high_entropy_mbit)
 		t->high_entropy_windows++;
 	telemetry_touch(t);
+}
+
+/* Fold open/read interest into the current tgid window, or hold it until
+ * that window record arrives. Does not create a hot slot and does not emit
+ * a per-open record.
+ */
+static inline void telemetry_note_interest(struct telemetry *t, __u32 tgid,
+					   __u64 ktime_ns, __u32 opens,
+					   __u32 reads)
+{
+	struct telem_proc *p;
+	struct telem_point *pt;
+	struct telem_pend *pend;
+
+	if (!t || tgid == 0 || (opens == 0 && reads == 0))
+		return;
+	p = telem_find(t, tgid);
+	if (p && p->nseries && p->window_ns && ktime_ns >= p->last_ktime &&
+	    ktime_ns < p->last_ktime + p->window_ns) {
+		pt = telem_series_mut(p, (__u8)(p->nseries - 1));
+		if (pt) {
+			pt->opens += opens;
+			pt->reads += reads;
+			telemetry_touch(t);
+			return;
+		}
+	}
+	pend = telem_pend_find(t, tgid, 1);
+	if (!pend)
+		return;
+	pend->opens += opens;
+	pend->reads += reads;
+	t->side_seq++;
+	pend->seq = t->side_seq;
+	telemetry_touch(t);
+}
+
+static inline void telemetry_set_rule(struct telemetry *t, __u32 tgid,
+				      const char *via, const char *name,
+				      const char *action, int inert)
+{
+	struct telem_proc *p;
+	struct telem_rule_stash *s;
+
+	if (!t || tgid == 0 || !via || !via[0])
+		return;
+	p = telem_find(t, tgid);
+	if (p) {
+		telem_copy_field(p->match_via, sizeof(p->match_via), via);
+		telem_copy_field(p->match_name, sizeof(p->match_name), name);
+		telem_copy_field(p->match_action, sizeof(p->match_action),
+				 action);
+		p->match_inert = inert ? 1 : 0;
+		s = telem_stash_find(t, tgid, 0);
+		if (s)
+			s->in_use = 0;
+		telemetry_touch(t);
+		return;
+	}
+	s = telem_stash_find(t, tgid, 1);
+	if (!s)
+		return;
+	telem_copy_field(s->via, sizeof(s->via), via);
+	telem_copy_field(s->name, sizeof(s->name), name);
+	telem_copy_field(s->action, sizeof(s->action), action);
+	s->inert = inert ? 1 : 0;
+	t->side_seq++;
+	s->seq = t->side_seq;
+	telemetry_touch(t);
+}
+
+static inline void telemetry_set_allow(struct telemetry *t, __u32 tgid,
+				       const char *via, const char *name,
+				       const char *action)
+{
+	struct telem_proc *p;
+	struct telem_rule_stash *s;
+
+	if (!t || tgid == 0 || !via || !via[0])
+		return;
+	p = telem_find(t, tgid);
+	if (p) {
+		telem_copy_field(p->allow_via, sizeof(p->allow_via), via);
+		telem_copy_field(p->allow_name, sizeof(p->allow_name), name);
+		telem_copy_field(p->allow_action, sizeof(p->allow_action),
+				 action);
+		if (!p->match_via[0]) {
+			telem_copy_field(p->match_via, sizeof(p->match_via), via);
+			telem_copy_field(p->match_name, sizeof(p->match_name),
+					 name);
+			telem_copy_field(p->match_action, sizeof(p->match_action),
+					 action);
+			p->match_inert = 0;
+		}
+		telemetry_touch(t);
+		return;
+	}
+	s = telem_stash_find(t, tgid, 1);
+	if (!s)
+		return;
+	s->have_allow = 1;
+	telem_copy_field(s->allow_via, sizeof(s->allow_via), via);
+	telem_copy_field(s->allow_name, sizeof(s->allow_name), name);
+	telem_copy_field(s->allow_action, sizeof(s->allow_action), action);
+	if (!s->via[0]) {
+		telem_copy_field(s->via, sizeof(s->via), via);
+		telem_copy_field(s->name, sizeof(s->name), name);
+		telem_copy_field(s->action, sizeof(s->action), action);
+		s->inert = 0;
+	}
+	t->side_seq++;
+	s->seq = t->side_seq;
+	telemetry_touch(t);
+}
+
+/* Container label fills the allow slot only when a process allowlist
+ * has not already named the rule.
+ */
+static inline void telemetry_fill_allow(struct telemetry *t, __u32 tgid,
+					const char *via, const char *name,
+					const char *action)
+{
+	struct telem_proc *p;
+	struct telem_rule_stash *s;
+
+	if (!t || tgid == 0)
+		return;
+	p = telem_find(t, tgid);
+	if (p && p->allow_via[0])
+		return;
+	s = telem_stash_find(t, tgid, 0);
+	if (s && s->have_allow)
+		return;
+	telemetry_set_allow(t, tgid, via, name, action);
 }
 
 static inline void telemetry_on_warn(struct telemetry *t, __u32 tgid)
@@ -503,6 +987,7 @@ static inline void telemetry_on_ledger(struct telemetry *t, __u32 tgid,
 			ex->path[i] = path[i];
 	}
 	t->ledger_ex_i = (__u8)((t->ledger_ex_i + 1) % TELEM_LEDGER_EX);
+	telem_note_op(t, tgid, inode, op, path);
 	telemetry_touch(t);
 }
 
@@ -532,7 +1017,8 @@ static inline void telemetry_clear_ident(struct telemetry *t)
 
 static inline void telemetry_set_ident(struct telemetry *t, unsigned i, __u32 tgid,
 				       __u32 ppid, __u32 uid, __u64 cgroup_id,
-				       const char *exe, const char *container_id,
+				       const char *exe, const char *pexe,
+				       const char *container_id,
 				       const char *container_name,
 				       const char *container_image)
 {
@@ -549,6 +1035,8 @@ static inline void telemetry_set_ident(struct telemetry *t, unsigned i, __u32 tg
 	id->cgroup_id = cgroup_id;
 	if (exe)
 		snprintf(id->exe, sizeof(id->exe), "%s", exe);
+	if (pexe)
+		snprintf(id->pexe, sizeof(id->pexe), "%s", pexe);
 	if (container_id)
 		snprintf(id->container_id, sizeof(id->container_id), "%s",
 			 container_id);
@@ -686,7 +1174,7 @@ static inline size_t telemetry_render_status(const struct telemetry *t, char *bu
 	unsigned order[TELEM_TGIDS];
 	unsigned n = 0, i, shown;
 	size_t used = 0;
-	char line[768];
+	char line[1536];
 	char comm[ENTROPY_COMM_LEN * 2];
 
 	if (!buf || sz == 0)
@@ -729,31 +1217,111 @@ static inline size_t telemetry_render_status(const struct telemetry *t, char *bu
 	shown = n > TELEM_TOP ? TELEM_TOP : n;
 	for (i = 0; i < shown; i++) {
 		const struct telem_proc *p = &t->procs[order[i]];
+		const struct telem_ident *id = NULL;
+		const struct telem_point *latest;
+		const struct telem_ops *ops;
 		__u16 mx = telem_latest_max(p);
-		__u8 s;
+		__u8 s, a;
+		unsigned ii;
+		char exe[EG_PROC_EXE_LEN * 2];
+		char pexe[EG_PROC_EXE_LEN * 2];
+		char cid[96], cname[96], cimage[160];
+		char match[220], allow[220], action[40];
+		char ppbuf[16];
+		__u32 opens = 0, reads = 0;
 
+		for (ii = 0; ii < TELEM_IDENT; ii++) {
+			if (t->idents[ii].in_use && t->idents[ii].tgid == p->tgid) {
+				id = &t->idents[ii];
+				break;
+			}
+		}
+		latest = p->nseries ? telem_series_at(p, (__u8)(p->nseries - 1))
+				    : NULL;
+		if (latest) {
+			opens = latest->opens;
+			reads = latest->reads;
+		}
 		telem_escape_label(p->comm, comm, sizeof(comm));
+		telem_escape_label(id ? id->exe : "", exe, sizeof(exe));
+		telem_escape_label(id ? id->pexe : "", pexe, sizeof(pexe));
+		telem_escape_label(id ? id->container_id : "", cid, sizeof(cid));
+		telem_escape_label(id ? id->container_name : "", cname,
+				   sizeof(cname));
+		telem_escape_label(id ? id->container_image : "", cimage,
+				   sizeof(cimage));
+		if (id && id->ppid)
+			snprintf(ppbuf, sizeof(ppbuf), "%u", id->ppid);
+		else
+			snprintf(ppbuf, sizeof(ppbuf), "-");
+		{
+			char raw_match[192], raw_allow[192];
+
+			if (p->match_via[0] && p->match_name[0])
+				snprintf(raw_match, sizeof(raw_match), "%s:%s",
+					 p->match_via, p->match_name);
+			else if (p->match_via[0])
+				snprintf(raw_match, sizeof(raw_match), "%s",
+					 p->match_via);
+			else
+				snprintf(raw_match, sizeof(raw_match), "-");
+			if (p->allow_via[0] && p->allow_name[0])
+				snprintf(raw_allow, sizeof(raw_allow), "%s:%s",
+					 p->allow_via, p->allow_name);
+			else if (p->allow_via[0])
+				snprintf(raw_allow, sizeof(raw_allow), "%s",
+					 p->allow_via);
+			else
+				snprintf(raw_allow, sizeof(raw_allow), "-");
+			telem_escape_label(raw_match, match, sizeof(match));
+			telem_escape_label(raw_allow, allow, sizeof(allow));
+		}
+		telem_escape_label(p->match_action[0] ? p->match_action : "-",
+				   action, sizeof(action));
 		snprintf(line, sizeof(line),
-			 "hot tgid=%u comm=%s uid=%u cgroup=%llu entropy_max=%u.%03u warns=%u actions=%u magic_flips=%u\n",
-			 p->tgid, comm[0] ? comm : "-", p->uid,
-			 (unsigned long long)p->cgroup_id, mx / 1000, mx % 1000,
-			 p->warns, p->actions, p->magic_flips);
+			 "hot tgid=%u comm=%s exe=%s ppid=%s pexe=%s uid=%u cgroup=%llu container=%s name=%s image=%s entropy_max=%u.%03u warns=%u actions=%u magic_flips=%u opens=%u reads=%u match=%s action=%s inert=%u allow=%s\n",
+			 p->tgid, comm[0] ? comm : "-", exe[0] ? exe : "-", ppbuf,
+			 pexe[0] ? pexe : "-", p->uid,
+			 (unsigned long long)p->cgroup_id, cid[0] ? cid : "-",
+			 cname[0] ? cname : "-", cimage[0] ? cimage : "-",
+			 mx / 1000, mx % 1000, p->warns, p->actions, p->magic_flips,
+			 opens, reads, match[0] ? match : "-",
+			 action[0] ? action : "-", p->match_inert,
+			 allow[0] ? allow : "-");
 		if (telem_append(buf, sz, &used, line) != 0)
 			break;
+		ops = telem_ops_of(t, p->tgid);
+		if (ops) {
+			for (a = 0; a < ops->n; a++) {
+				const struct telem_op *op = telem_op_at(ops, a);
+				char base[TELEM_OP_BASE * 2];
+
+				if (!op)
+					continue;
+				telem_escape_label(op->base, base, sizeof(base));
+				snprintf(line, sizeof(line),
+					 "ledger tgid=%u op=%s inode=%llu path=%s\n",
+					 p->tgid, telem_op_name(op->op),
+					 (unsigned long long)op->inode,
+					 base[0] ? base : "-");
+				if (telem_append(buf, sz, &used, line) != 0)
+					break;
+			}
+		}
 		for (s = 0; s < p->nseries; s++) {
 			const struct telem_point *pt = telem_series_at(p, s);
 
 			if (!pt)
 				continue;
 			snprintf(line, sizeof(line),
-				 "series idx=%u tgid=%u ktime_ns=%llu entropy_max=%u.%03u entropy_mean=%u.%03u bytes=%llu writes=%u magic_flips=%u\n",
+				 "series idx=%u tgid=%u ktime_ns=%llu entropy_max=%u.%03u entropy_mean=%u.%03u bytes=%llu writes=%u magic_flips=%u opens=%u reads=%u\n",
 				 s, p->tgid, (unsigned long long)pt->ktime_ns,
 				 pt->entropy_max_mbit / 1000,
 				 pt->entropy_max_mbit % 1000,
 				 pt->entropy_mean_mbit / 1000,
 				 pt->entropy_mean_mbit % 1000,
 				 (unsigned long long)pt->bytes, pt->writes,
-				 pt->magic_flips);
+				 pt->magic_flips, pt->opens, pt->reads);
 			if (telem_append(buf, sz, &used, line) != 0)
 				break;
 		}
@@ -761,17 +1329,20 @@ static inline size_t telemetry_render_status(const struct telemetry *t, char *bu
 	for (i = 0; i < TELEM_IDENT; i++) {
 		const struct telem_ident *id = &t->idents[i];
 		char exe[EG_PROC_EXE_LEN * 2];
+		char pexe[EG_PROC_EXE_LEN * 2];
 		char cid[96], cname[96], cimage[128];
 
 		if (!id->in_use)
 			continue;
 		telem_escape_label(id->exe, exe, sizeof(exe));
+		telem_escape_label(id->pexe, pexe, sizeof(pexe));
 		telem_escape_label(id->container_id, cid, sizeof(cid));
 		telem_escape_label(id->container_name, cname, sizeof(cname));
 		telem_escape_label(id->container_image, cimage, sizeof(cimage));
 		snprintf(line, sizeof(line),
-			 "ident tgid=%u exe=%s ppid=%u uid=%u cgroup=%llu container=%s name=%s image=%s\n",
-			 id->tgid, exe[0] ? exe : "-", id->ppid, id->uid,
+			 "ident tgid=%u exe=%s ppid=%u pexe=%s uid=%u cgroup=%llu container=%s name=%s image=%s\n",
+			 id->tgid, exe[0] ? exe : "-", id->ppid,
+			 pexe[0] ? pexe : "-", id->uid,
 			 (unsigned long long)id->cgroup_id, cid[0] ? cid : "-",
 			 cname[0] ? cname : "-", cimage[0] ? cimage : "-");
 		if (telem_append(buf, sz, &used, line) != 0)
@@ -991,8 +1562,11 @@ static inline size_t telemetry_render_metrics(const struct telemetry *t, char *b
 			if (!pt)
 				continue;
 			snprintf(line, sizeof(line),
-				 "entropy_guard_tgid_series_entropy_max_mbit{tgid=\"%u\",comm=\"%s\",idx=\"%u\"} %u\n",
-				 p->tgid, comm, s, pt->entropy_max_mbit);
+				 "entropy_guard_tgid_series_entropy_max_mbit{tgid=\"%u\",comm=\"%s\",idx=\"%u\"} %u\n"
+				 "entropy_guard_tgid_series_opens{tgid=\"%u\",comm=\"%s\",idx=\"%u\"} %u\n"
+				 "entropy_guard_tgid_series_reads{tgid=\"%u\",comm=\"%s\",idx=\"%u\"} %u\n",
+				 p->tgid, comm, s, pt->entropy_max_mbit, p->tgid, comm, s,
+				 pt->opens, p->tgid, comm, s, pt->reads);
 			if (telem_append(buf, sz, &used, line) != 0)
 				return used;
 		}
@@ -1136,7 +1710,7 @@ static inline size_t telemetry_render_json(const struct telemetry *t, char *buf,
 	unsigned order[TELEM_TGIDS];
 	unsigned n = 0, i, shown;
 	size_t used = 0;
-	char line[1024];
+	char line[2048];
 	char comm[ENTROPY_COMM_LEN * 2];
 	int first;
 
@@ -1193,14 +1767,89 @@ static inline size_t telemetry_render_json(const struct telemetry *t, char *buf,
 		const struct telem_proc *p = &t->procs[order[i]];
 		__u16 mx = telem_latest_max(p);
 
+		const struct telem_ident *id = NULL;
+		const struct telem_point *latest;
+		const struct telem_ops *ops;
+		unsigned ii;
+		__u8 a;
+		int led_first = 1;
+		char exe[EG_PROC_EXE_LEN * 2], pexe[EG_PROC_EXE_LEN * 2];
+		char cid[128], cname[128], cimage[192];
+		char match[160], allow[192], action[40];
+		__u32 opens = 0, reads = 0, ppid = 0;
+
+		for (ii = 0; ii < TELEM_IDENT; ii++) {
+			if (t->idents[ii].in_use && t->idents[ii].tgid == p->tgid) {
+				id = &t->idents[ii];
+				break;
+			}
+		}
+		latest = p->nseries ? telem_series_at(p, (__u8)(p->nseries - 1))
+				    : NULL;
+		if (latest) {
+			opens = latest->opens;
+			reads = latest->reads;
+		}
+		if (id)
+			ppid = id->ppid;
 		telem_json_escape(p->comm, comm, sizeof(comm));
+		telem_json_escape(id ? id->exe : "", exe, sizeof(exe));
+		telem_json_escape(id ? id->pexe : "", pexe, sizeof(pexe));
+		telem_json_escape(id ? id->container_id : "", cid, sizeof(cid));
+		telem_json_escape(id ? id->container_name : "", cname, sizeof(cname));
+		telem_json_escape(id ? id->container_image : "", cimage, sizeof(cimage));
+		telem_json_escape(p->match_action, action, sizeof(action));
+		{
+			char raw[192];
+
+			if (p->match_via[0] && p->match_name[0])
+				snprintf(raw, sizeof(raw), "%s:%s", p->match_via,
+					 p->match_name);
+			else if (p->match_via[0])
+				snprintf(raw, sizeof(raw), "%s", p->match_via);
+			else
+				raw[0] = '\0';
+			telem_json_escape(raw, match, sizeof(match));
+			if (p->allow_via[0] && p->allow_name[0])
+				snprintf(raw, sizeof(raw), "%s:%s", p->allow_via,
+					 p->allow_name);
+			else if (p->allow_via[0])
+				snprintf(raw, sizeof(raw), "%s", p->allow_via);
+			else
+				raw[0] = '\0';
+			telem_json_escape(raw, allow, sizeof(allow));
+		}
 		snprintf(line, sizeof(line),
-			 "%s{\"tgid\":%u,\"comm\":\"%s\",\"uid\":%u,\"cgroup\":%llu,"
-			 "\"entropy_max_mbit\":%u,\"warns\":%u,\"actions\":%u,\"magic_flips\":%u}",
-			 first ? "" : ",", p->tgid, comm, p->uid,
-			 (unsigned long long)p->cgroup_id, mx, p->warns, p->actions,
-			 p->magic_flips);
+			 "%s{\"tgid\":%u,\"comm\":\"%s\",\"exe\":\"%s\",\"ppid\":%u,\"pexe\":\"%s\","
+			 "\"uid\":%u,\"cgroup\":%llu,\"container\":\"%s\",\"name\":\"%s\",\"image\":\"%s\","
+			 "\"entropy_max_mbit\":%u,\"warns\":%u,\"actions\":%u,\"magic_flips\":%u,"
+			 "\"opens\":%u,\"reads\":%u,\"match\":\"%s\",\"action\":\"%s\",\"inert\":%u,"
+			 "\"allow\":\"%s\",\"ledger\":[",
+			 first ? "" : ",", p->tgid, comm, exe, ppid, pexe, p->uid,
+			 (unsigned long long)p->cgroup_id, cid, cname, cimage, mx,
+			 p->warns, p->actions, p->magic_flips, opens, reads, match,
+			 action, p->match_inert, allow);
 		if (telem_append(buf, sz, &used, line) != 0)
+			return used;
+		ops = telem_ops_of(t, p->tgid);
+		if (ops) {
+			for (a = 0; a < ops->n; a++) {
+				const struct telem_op *op = telem_op_at(ops, a);
+				char base[TELEM_OP_BASE * 2];
+
+				if (!op)
+					continue;
+				telem_json_escape(op->base, base, sizeof(base));
+				snprintf(line, sizeof(line),
+					 "%s{\"op\":\"%s\",\"inode\":%llu,\"path\":\"%s\"}",
+					 led_first ? "" : ",", telem_op_name(op->op),
+					 (unsigned long long)op->inode, base);
+				if (telem_append(buf, sz, &used, line) != 0)
+					return used;
+				led_first = 0;
+			}
+		}
+		if (telem_append(buf, sz, &used, "]}") != 0)
 			return used;
 		first = 0;
 	}
@@ -1210,18 +1859,20 @@ static inline size_t telemetry_render_json(const struct telemetry *t, char *buf,
 	for (i = 0; i < TELEM_IDENT; i++) {
 		const struct telem_ident *id = &t->idents[i];
 		char exe[EG_PROC_EXE_LEN * 2];
+		char pexe[EG_PROC_EXE_LEN * 2];
 		char cid[128], cname[128], cimage[192];
 
 		if (!id->in_use)
 			continue;
 		telem_json_escape(id->exe, exe, sizeof(exe));
+		telem_json_escape(id->pexe, pexe, sizeof(pexe));
 		telem_json_escape(id->container_id, cid, sizeof(cid));
 		telem_json_escape(id->container_name, cname, sizeof(cname));
 		telem_json_escape(id->container_image, cimage, sizeof(cimage));
 		snprintf(line, sizeof(line),
-			 "%s{\"tgid\":%u,\"exe\":\"%s\",\"ppid\":%u,\"uid\":%u,\"cgroup\":%llu,"
+			 "%s{\"tgid\":%u,\"exe\":\"%s\",\"ppid\":%u,\"pexe\":\"%s\",\"uid\":%u,\"cgroup\":%llu,"
 			 "\"container\":\"%s\",\"name\":\"%s\",\"image\":\"%s\"}",
-			 first ? "" : ",", id->tgid, exe, id->ppid, id->uid,
+			 first ? "" : ",", id->tgid, exe, id->ppid, pexe, id->uid,
 			 (unsigned long long)id->cgroup_id, cid, cname, cimage);
 		if (telem_append(buf, sz, &used, line) != 0)
 			return used;

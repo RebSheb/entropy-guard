@@ -231,11 +231,43 @@ static void test_deep_and_inode(void)
 	}
 }
 
+static void test_match_label(void)
+{
+	struct scope_set s;
+	struct eg_walk exe;
+	struct eg_match_desc d;
+
+	scope_set_init(&s);
+	CHECK_EQ_U(scope_add_comm(&s, EG_PROC_NOFREEZE, "firefox"), 0);
+	CHECK_EQ_U(scope_add_comm(&s, EG_PROC_IGNORE, "firefox"), 0);
+	CHECK_EQ_U(scope_add_exe(&s, EG_PROC_IGNORE, "/usr/bin/rsync"), 0);
+	exe = walk_of("/usr/bin/firefox");
+	CHECK_EQ_U(scope_match_desc(&s, "firefox", &exe, 1, 0, 0, &d), 0);
+	CHECK(strcmp(d.via, "allow-comm") == 0, "comm via");
+	CHECK(strcmp(d.name, "firefox") == 0, "comm name");
+	CHECK(strcmp(d.action, "nofreeze") == 0, "nofreeze preferred over ignore");
+
+	exe = walk_of("/usr/bin/rsync");
+	CHECK_EQ_U(scope_match_desc(&s, "rsync", &exe, 1, 0, 0, &d), 0);
+	CHECK(strcmp(d.via, "allow-exe") == 0, "exe via");
+	CHECK(strcmp(d.name, "/usr/bin/rsync") == 0, "exe path");
+	CHECK(strcmp(d.action, "ignore") == 0, "ignore action");
+
+	CHECK_EQ_U(scope_add_cgroup_id(&s, EG_PROC_NOFREEZE, 42), 0);
+	CHECK_EQ_U(scope_match_desc(&s, "other", NULL, 0, 42, 1, &d), 0);
+	CHECK(strcmp(d.via, "allow-cgroup") == 0, "cgroup via");
+	CHECK(strcmp(d.name, "42") == 0, "cgroup id");
+	CHECK(strcmp(d.action, "nofreeze") == 0, "cgroup nofreeze wins");
+	CHECK(scope_match_desc(&s, "other", NULL, 0, 0, 0, &d) != 0,
+	      "no rule is not a match");
+}
+
 int main(void)
 {
 	test_prefix_and_canary();
 	test_ignore_only_keeps_rest();
 	test_proc();
+	test_match_label();
 	test_workstation_and_config();
 	test_rejects();
 	test_deep_and_inode();

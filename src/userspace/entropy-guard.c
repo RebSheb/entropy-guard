@@ -286,7 +286,10 @@ static void telem_refresh_ident(void)
 		__u64 cg = cgroups[i];
 		struct eg_container *c = NULL;
 
+		char pexe[EG_PROC_EXE_LEN];
+
 		exe[0] = '\0';
+		pexe[0] = '\0';
 		ident_lookup(NULL, tgids[i], exe, sizeof(exe), &ppid);
 		if (s) {
 			if (!cg)
@@ -294,6 +297,8 @@ static void telem_refresh_ident(void)
 			if (!ppid)
 				ppid = s->ppid;
 		}
+		if (ppid)
+			ident_lookup(NULL, ppid, pexe, sizeof(pexe), NULL);
 		if (cg)
 			c = eg_container_resolve(&g_ctr, cg,
 						 g_proc.proc_fs_ok ? tgids[i] : 0);
@@ -303,6 +308,7 @@ static void telem_refresh_ident(void)
 		ids[i].uid = uids[i];
 		ids[i].cgroup_id = cg;
 		snprintf(ids[i].exe, sizeof(ids[i].exe), "%s", exe);
+		snprintf(ids[i].pexe, sizeof(ids[i].pexe), "%s", pexe);
 		if (c && c->id[0])
 			snprintf(ids[i].container_id, sizeof(ids[i].container_id),
 				 "%s", c->id);
@@ -546,7 +552,7 @@ static void telem_snap(struct telemetry *dst, void *user, int scrape)
 /* Comm is checked every time. Exe and cgroup are read from /proc when those
  * rules exist. IGNORE drops scoring; NOFREEZE still scores. */
 static int scope_kind_for(__u32 tgid, const char *comm, int *comm_only,
-			  int *nofreeze)
+			  int *nofreeze, struct eg_match_desc *match)
 {
 	char exe_path[512];
 	char proc[64];
@@ -556,6 +562,8 @@ static int scope_kind_for(__u32 tgid, const char *comm, int *comm_only,
 	int have_cg = 0;
 	ssize_t n;
 
+	if (match)
+		memset(match, 0, sizeof(*match));
 	if (g_scope.cfg.nproc == 0) {
 		if (comm_only)
 			*comm_only = 0;
@@ -618,16 +626,25 @@ static int scope_kind_for(__u32 tgid, const char *comm, int *comm_only,
 		*nofreeze = scope_nofreeze_applies(
 			&g_scope, comm ? comm : "", have_exe ? &exe : NULL,
 			have_exe, cg, have_cg);
+	if (match)
+		(void)scope_match_desc(&g_scope, comm ? comm : "",
+				       have_exe ? &exe : NULL, have_exe, cg,
+				       have_cg, match);
 	return scope_proc_kind(&g_scope, comm ? comm : "",
 			       have_exe ? &exe : NULL, have_exe, cg, have_cg);
 }
 
-static int scope_kind_event(__u32 tgid, const char *comm, int nofreeze)
+static int scope_kind_event(__u32 tgid, const char *comm, int nofreeze,
+			    struct eg_match_desc *match)
 {
-	int kind = scope_kind_for(tgid, comm, NULL, NULL);
+	int kind = scope_kind_for(tgid, comm, NULL, NULL, match);
 
 	if (nofreeze)
 		kind = eg_proc_combine(kind, EG_PROC_NOFREEZE);
+	if (nofreeze && match && !match->via[0]) {
+		snprintf(match->via, sizeof(match->via), "allow");
+		snprintf(match->action, sizeof(match->action), "nofreeze");
+	}
 	return kind;
 }
 
@@ -878,7 +895,7 @@ static void act_on_tgid(struct tgid_score *s, const char *reason,
 	if (s->frozen)
 		return;
 
-	kind = scope_kind_event(s->tgid, s->comm, s->nofreeze);
+	kind = scope_kind_event(s->tgid, s->comm, s->nofreeze, NULL);
 	if (override_comm_ignore && kind == EG_PROC_IGNORE)
 		kind = s->nofreeze ? EG_PROC_NOFREEZE : EG_PROC_TRACK;
 	if (kind != EG_PROC_TRACK) {
@@ -1026,7 +1043,7 @@ static void act_on_agg(struct agg_score *a, const char *reason)
 	tmp.tgid = target;
 	tmp.score = a->score;
 	score_copy_comm(tmp.comm, agg_kind_name(a->kind), sizeof(tmp.comm));
-	if (scope_kind_event(target, tmp.comm, 0) != EG_PROC_TRACK) {
+	if (scope_kind_event(target, tmp.comm, 0, NULL) != EG_PROC_TRACK) {
 		telem_lock();
 		telemetry_on_freeze(&g_telem, 2);
 		telem_unlock();
@@ -1112,30 +1129,37 @@ static void fold_agg(struct tgid_score *s, __u32 pts, __u32 sigs, __u64 now_ns,
 static void on_window_score(const struct entropy_event *e)
 {
 	struct tgid_score *s;
+	struct eg_match_desc allow;
+	struct policy_match pm;
 	__u32 sigs = 0;
 	__u32 pts;
 	int kind;
 
-	kind = scope_kind_event(e->tgid, e->comm, e->nofreeze);
+	memset(&allow, 0, sizeof(allow));
+	memset(&pm, 0, sizeof(pm));
+	kind = scope_kind_event(e->tgid, e->comm, e->nofreeze, &allow);
 	if (kind == EG_PROC_IGNORE)
 		return;
-	{
-		struct policy_match pm;
-
-		if (policy_decide(EG_HOOK_WRITE, e->tgid, e->uid, e->cgroup_id,
-				  e->last_ino, e->last_dev, NULL,
-				  e->unique_inodes, e->unique_capped, 1, &pm) &&
-		    pm.effective == EG_ACT_IGNORE) {
-			emit_policy(&pm, EG_HOOK_WRITE, e->tgid);
-			return;
-		}
-		if (pm.matched && pm.effective == EG_ACT_NOFREEZE)
-			kind = EG_PROC_NOFREEZE;
-		if (pm.matched)
-			emit_policy(&pm, EG_HOOK_WRITE, e->tgid);
+	if (policy_decide(EG_HOOK_WRITE, e->tgid, e->uid, e->cgroup_id,
+			  e->last_ino, e->last_dev, NULL, e->unique_inodes,
+			  e->unique_capped, 1, &pm) &&
+	    pm.effective == EG_ACT_IGNORE) {
+		emit_policy(&pm, EG_HOOK_WRITE, e->tgid);
+		return;
 	}
+	if (pm.matched && pm.effective == EG_ACT_NOFREEZE)
+		kind = EG_PROC_NOFREEZE;
+	if (pm.matched)
+		emit_policy(&pm, EG_HOOK_WRITE, e->tgid);
 	telem_lock();
 	telemetry_on_window(&g_telem, e);
+	if (pm.matched)
+		telemetry_set_rule(&g_telem, e->tgid, "policy",
+				   pm.name ? pm.name : "",
+				   policy_action_name(pm.action), pm.inert);
+	if (allow.via[0])
+		telemetry_set_allow(&g_telem, e->tgid, allow.via, allow.name,
+				    allow.action);
 	telem_unlock();
 	s = score_get(&g_ctx.table, e->tgid);
 	if (!s)
@@ -1157,6 +1181,18 @@ static void on_window_score(const struct entropy_event *e)
 			telemetry_note_container(&g_telem, c->id, c->name, c->image);
 			telem_unlock();
 		}
+		if (!allow.via[0] && c) {
+			char cvia[24], cname[96], cact[16];
+
+			if (eg_ctr_allow_label(g_callow, n_callow, c, cvia,
+					       sizeof(cvia), cname, sizeof(cname),
+					       cact, sizeof(cact)) == 0) {
+				telem_lock();
+				telemetry_fill_allow(&g_telem, e->tgid, cvia, cname,
+						     cact);
+				telem_unlock();
+			}
+		}
 		if (container_ignored(c, s))
 			return;
 		pts = score_from_window(e, &g_ctx.score, &sigs);
@@ -1168,18 +1204,10 @@ static void on_window_score(const struct entropy_event *e)
 		if (pts || e->magic_flips)
 			after_score(s);
 		fold_agg(s, pts, sigs, e->ktime_ns, c);
-		{
-			struct policy_match pm;
-
-			policy_decide(EG_HOOK_WRITE, e->tgid, e->uid,
-				      e->cgroup_id, e->last_ino, e->last_dev,
-				      NULL, e->unique_inodes, e->unique_capped,
-				      1, &pm);
-			policy_apply_deny(&pm, e->tgid);
-			if (pm.matched && pm.effective == EG_ACT_FREEZE &&
-			    g_ctx.freeze.enable)
-				act_on_tgid(s, "policy", 0);
-		}
+		policy_apply_deny(&pm, e->tgid);
+		if (pm.matched && pm.effective == EG_ACT_FREEZE &&
+		    g_ctx.freeze.enable)
+			act_on_tgid(s, "policy", 0);
 	}
 }
 
@@ -1217,7 +1245,7 @@ static void trip_canary(struct canary *c, __u32 tgid, const char *comm,
 	{
 		int comm_only = 0;
 		int nofreeze = 0;
-		int kind = scope_kind_for(id, comm, &comm_only, &nofreeze);
+		int kind = scope_kind_for(id, comm, &comm_only, &nofreeze, NULL);
 
 		/* Hard ignore (exe or cgroup) still suppresses the trip.
 		 * A comm-only ignore is spoofable and must not hide a canary.
@@ -1315,26 +1343,67 @@ static void on_lsm_score(void *user, const struct lsm_event *e)
 		}
 	}
 
-	if (scope_kind_for(e->tgid, e->comm, NULL, NULL) == EG_PROC_IGNORE)
-		return;
+	if (e->op == LSM_OP_FILE_OPEN || e->op == LSM_OP_READ_OVERWRITE) {
+		telem_lock();
+		telemetry_note_interest(&g_telem, e->tgid, e->ktime_ns,
+					e->op == LSM_OP_FILE_OPEN ? 1 : 0,
+					e->op == LSM_OP_READ_OVERWRITE ? 1 : 0);
+		telem_unlock();
+	}
 
 	{
-		struct policy_match pm;
-		__u8 hook = lsm_policy_hook(e->op);
+		struct eg_match_desc allow;
 
-		policy_decide(hook, e->tgid, e->uid, e->cgroup_id, e->inode,
-			      e->dev, NULL, 0, 0, 0, &pm);
-		if (pm.matched && pm.effective == EG_ACT_IGNORE) {
-			emit_policy(&pm, hook, e->tgid);
+		memset(&allow, 0, sizeof(allow));
+		if (scope_kind_for(e->tgid, e->comm, NULL, NULL, &allow) ==
+		    EG_PROC_IGNORE) {
+			if (allow.via[0]) {
+				telem_lock();
+				telemetry_set_allow(&g_telem, e->tgid, allow.via,
+						    allow.name, allow.action);
+				telem_unlock();
+			}
 			return;
 		}
-		if (pm.matched)
-			emit_policy(&pm, hook, e->tgid);
-		policy_apply_deny(&pm, e->tgid);
-		if (pm.matched && pm.effective == EG_ACT_NOFREEZE) {
-			s = score_get(&g_ctx.table, e->tgid);
-			if (s)
-				s->nofreeze = 1;
+
+		{
+			struct policy_match pm;
+			__u8 hook = lsm_policy_hook(e->op);
+
+			policy_decide(hook, e->tgid, e->uid, e->cgroup_id, e->inode,
+				      e->dev, NULL, 0, 0, 0, &pm);
+			if (pm.matched && pm.effective == EG_ACT_IGNORE) {
+				emit_policy(&pm, hook, e->tgid);
+				telem_lock();
+				telemetry_set_rule(&g_telem, e->tgid, "policy",
+						   pm.name ? pm.name : "",
+						   policy_action_name(pm.action),
+						   pm.inert);
+				if (allow.via[0])
+					telemetry_set_allow(&g_telem, e->tgid,
+							    allow.via, allow.name,
+							    allow.action);
+				telem_unlock();
+				return;
+			}
+			if (pm.matched)
+				emit_policy(&pm, hook, e->tgid);
+			telem_lock();
+			if (pm.matched)
+				telemetry_set_rule(&g_telem, e->tgid, "policy",
+						   pm.name ? pm.name : "",
+						   policy_action_name(pm.action),
+						   pm.inert);
+			if (allow.via[0])
+				telemetry_set_allow(&g_telem, e->tgid, allow.via,
+						    allow.name, allow.action);
+			telem_unlock();
+			policy_apply_deny(&pm, e->tgid);
+			if (pm.matched && pm.effective == EG_ACT_NOFREEZE) {
+				s = score_get(&g_ctx.table, e->tgid);
+				if (s)
+					s->nofreeze = 1;
+			}
 		}
 	}
 
@@ -1349,7 +1418,15 @@ static void on_lsm_score(void *user, const struct lsm_event *e)
 	}
 	{
 		struct eg_container *ctr = observe_container(s, e->tgid, e->cgroup_id);
+		char cvia[24], cname[96], cact[16];
 
+		if (ctr && eg_ctr_allow_label(g_callow, n_callow, ctr, cvia,
+					      sizeof(cvia), cname, sizeof(cname),
+					      cact, sizeof(cact)) == 0) {
+			telem_lock();
+			telemetry_fill_allow(&g_telem, e->tgid, cvia, cname, cact);
+			telem_unlock();
+		}
 		if (container_ignored(ctr, s))
 			return;
 	}
@@ -1428,7 +1505,7 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 	 */
 	if (e->tgid == self_tgid)
 		return 0;
-	if (scope_kind_event(e->tgid, e->comm, e->nofreeze) == EG_PROC_IGNORE)
+	if (scope_kind_event(e->tgid, e->comm, e->nofreeze, NULL) == EG_PROC_IGNORE)
 		return 0;
 	{
 		struct policy_match pm;
@@ -1621,7 +1698,7 @@ static void usage(const char *argv0)
 		"      --weight-magic N     Points per magic flip, capped at 3/window (default 25)\n"
 		"      --metrics ADDR       Localhost dashboard, Prometheus, and status (default %s)\n"
 		"      --no-metrics         Do not listen\n"
-		"  status [--metrics ADDR]  Print hot tgids from a running daemon\n"
+		"  status [--metrics ADDR]  Print hot tgids (binary, parent, ledger, rule)\n"
 		"  policy [--area NAME...] [FILE]\n"
 		"                           List file rules and/or compiled area presets\n"
 		"  thaw TGID                SIGCONT a tgid this host can see (pidfd + starttime)\n"

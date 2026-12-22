@@ -117,7 +117,7 @@ int main(void)
 	memcpy(e.comm, "dd", 3);
 	telemetry_on_window(&g_snap, &e);
 	telemetry_set_ident(&g_snap, 0, 9, 1, 1000, 42, "/usr/bin/dd", NULL, NULL,
-			    NULL);
+			    NULL, NULL);
 
 	metrics_set_logs(jsonl, ledger);
 	err = -1;
