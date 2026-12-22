@@ -41,7 +41,7 @@ enum lsm_op {
  */
 struct lsm_cfg {
 	__u32 skip_tgid;
-	__u32 deny;	  /* 0 = observe-only (default). 1 = consult deny_tgids. */
+	__u32 deny;	  /* 0 = observe-only (default). 1 = consult deny_tgids and policy. */
 	__u32 deny_tgid;  /* legacy, ignored. Blanket deny is refused. */
 	__u32 log_every;  /* 0 = 1s cooldown on file_permission/open/mmap logs. 1 = every event. */
 };

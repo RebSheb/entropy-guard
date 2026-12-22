@@ -61,10 +61,12 @@ struct eg_policy_rule {
 	__u8 has_cgroup;
 	__u8 has_uid;
 	__u8 has_container;
+	__u8 has_tgid;
 	__u8 binary_prefix;
 	__u8 nino;
-	__u8 _pad[3];
+	__u8 _pad[2];
 	__u32 uid;
+	__u32 tgid;
 	__u64 cgroup_id;
 	char path[EG_POLICY_PATH];
 	char binary[EG_POLICY_BIN];
@@ -117,6 +119,15 @@ int policy_parse_file(struct policy_set *p, const char *path);
 int policy_bind_inos(struct policy_set *p);
 
 int policy_selector_empty(const struct eg_policy_rule *r);
+
+/* 1 if any loaded rule names action. Used to arm scoped deny. */
+int policy_has_action(const struct policy_set *p, __u8 action);
+
+/* 1 if the rule is scoped to one kernel tgid (tgid selector present). */
+int policy_rule_has_tgid(const struct eg_policy_rule *r);
+
+/* Whole-component cgroup path match, same as runtime policy. */
+int policy_cgroup_path_match(const char *rule, const char *event);
 
 /* First matching rule wins. Filters inside one selector AND together.
  * No match: matched=0, effective=EG_ACT_SCORE (today's default).

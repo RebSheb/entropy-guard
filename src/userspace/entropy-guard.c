@@ -459,6 +459,9 @@ static int policy_decide(__u8 hook, __u32 tgid, __u32 uid, __u64 cgroup_id,
 		ev.unique_inodes = unique_inodes;
 		ev.unique_capped = unique_capped ? 1 : 0;
 	}
+	if (g_ctx.lsm && ev.cgroup_id)
+		(void)lsm_policy_note_cgroup(g_ctx.lsm, &g_policy, ev.cgroup_id,
+					     ev.cgroup_path, ev.container_id);
 	return policy_match(&g_policy, &ev, freeze_on, deny_on, out);
 }
 
@@ -517,12 +520,11 @@ static void policy_apply_deny(const struct policy_match *m, __u32 tgid)
 		emit_record(text, json, 4);
 		return;
 	}
-	if (m->effective == EG_ACT_DENY) {
-		__u64 exp = mono_ns() +
-			    (unsigned long long)FREEZE_DENY_SEC * 1000000000ULL;
-
-		(void)lsm_deny_add(g_ctx.lsm, tgid, exp);
-	}
+	/* In-kernel policy maps return -EPERM on the matching write /
+	 * unlink / rename. Do not widen a path, binary, or cgroup rule
+	 * into a tgid-wide deny_tgids entry.
+	 */
+	(void)tgid;
 }
 
 static void fill_parent_from_cache(struct tgid_score *s, __u32 tgid)
@@ -1398,13 +1400,26 @@ static void on_lsm_score(void *user, const struct lsm_event *e)
 				telemetry_set_allow(&g_telem, e->tgid, allow.via,
 						    allow.name, allow.action);
 			telem_unlock();
-			policy_apply_deny(&pm, e->tgid);
-			if (pm.matched && pm.effective == EG_ACT_NOFREEZE) {
-				s = score_get(&g_ctx.table, e->tgid);
+		policy_apply_deny(&pm, e->tgid);
+		if (pm.matched && pm.effective == EG_ACT_NOFREEZE) {
+			s = score_get(&g_ctx.table, e->tgid);
+			if (s)
+				s->nofreeze = 1;
+		}
+		if (pm.matched && pm.effective == EG_ACT_FREEZE &&
+		    g_ctx.freeze.enable) {
+			s = score_get(&g_ctx.table, e->tgid);
+			if (s) {
+				if (note_identity(s, e->tgid)) {
+					s = score_get(&g_ctx.table, e->tgid);
+					if (s)
+						(void)note_identity(s, e->tgid);
+				}
 				if (s)
-					s->nofreeze = 1;
+					act_on_tgid(s, "policy", 0);
 			}
 		}
+	}
 	}
 
 	s = score_get(&g_ctx.table, e->tgid);
@@ -1658,7 +1673,8 @@ static void usage(const char *argv0)
 		"      --sample-all         Shannon every vfs_write (same as --profile detect)\n"
 		"      --no-lsm             Do not attach BPF LSM (vfs_write entropy only)\n"
 		"      --lsm-every          Log every LSM file_permission/open/mmap (default: 1s/tgid)\n"
-		"      --lsm-deny           Return -EPERM (off by default; requires --lsm-deny-tgid)\n"
+		"      --lsm-deny           Return -EPERM (off by default). Needs --lsm-deny-tgid,\n"
+		"                           or a loaded policy that names a scoped deny rule.\n"
 		"      --lsm-deny-tgid PID  Kernel tgid to deny (from logs; blanket deny refused)\n"
 		"      --score-warn N       Rolling-score warn threshold (default 40)\n"
 		"      --score-action N     Rolling-score action threshold (default 80)\n"
@@ -2237,11 +2253,6 @@ int main(int argc, char **argv)
 		}
 	}
 
-	if (lsm_opts.deny && lsm_opts.deny_tgid == 0) {
-		fprintf(stderr,
-			"--lsm-deny requires --lsm-deny-tgid PID (blanket -EPERM is refused)\n");
-		return 1;
-	}
 	if (lsm_opts.deny_tgid && !lsm_opts.deny) {
 		fprintf(stderr,
 			"--lsm-deny-tgid requires --lsm-deny (deny is off by default)\n");
@@ -2315,6 +2326,12 @@ int main(int argc, char **argv)
 			}
 		}
 		fprintf(stderr, "\n");
+	}
+	if (lsm_opts.deny && lsm_opts.deny_tgid == 0 &&
+	    !policy_has_action(&g_policy, EG_ACT_DENY)) {
+		fprintf(stderr,
+			"--lsm-deny requires --lsm-deny-tgid PID or a policy deny rule (blanket -EPERM is refused)\n");
+		return 1;
 	}
 	for (i = 0; i < n_watch; i++) {
 		err = scope_add_path(&g_scope, EG_PATH_WATCH, cli_watch[i]);
@@ -2654,10 +2671,33 @@ int main(int argc, char **argv)
 	lsm_opts.ident_user = NULL;
 	lsm_opts.proc_ident_fd = g_proc.map_fd;
 	lsm_opts.proc_ok = g_proc.proc_fs_ok;
+	if (policy_deny_live())
+		lsm_opts.deny = true;
 	err = lsm_setup(&lsm, &lsm_opts);
 	if (err)
 		goto out;
 	g_ctx.lsm = &lsm;
+	if (lsm.attached && g_policy.nrules) {
+		int armed = policy_deny_live() &&
+			    policy_has_action(&g_policy, EG_ACT_DENY);
+
+		err = lsm_policy_install(&lsm, &g_policy, armed);
+		if (err) {
+			fprintf(stderr, "failed to install policy deny maps: %s\n",
+				strerror(-err));
+			goto out;
+		}
+		if (armed)
+			fprintf(stderr,
+				"entropy-guard: policy deny armed (LSM -EPERM on matching write/unlink/rename)\n");
+		else if (policy_has_action(&g_policy, EG_ACT_DENY))
+			fprintf(stderr,
+				"entropy-guard: policy deny rules loaded but inert (pass --lsm-deny, or --freeze-deny with --freeze)\n");
+	} else if (policy_deny_live() &&
+		   policy_has_action(&g_policy, EG_ACT_DENY)) {
+		fprintf(stderr,
+			"warning: policy deny needs BPF LSM; writes stay allowed\n");
+	}
 	if (lsm.proc_fd >= 0)
 		proc_cache_bind_map2(&g_proc, lsm.proc_fd);
 	(void)proc_cache_seed_proc(&g_proc);

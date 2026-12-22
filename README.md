@@ -40,13 +40,13 @@ CO-RE eBPF program + userspace reader:
 | Userspace rolling score + canary trip + optional freeze | Opening files from userspace on every write |
 | Header type from the existing 256-byte sample; per-inode last type | Shannon on every write; a second buffer copy for magic |
 | Path and process allowlists (opt-in; default still sees every regular file) | Freezing an allowlisted process |
-| Host policy file and area presets (documents, `/etc`, service data, scratch) | Kubernetes CRDs, pod selectors, or default-on deny/freeze |
+| Host policy file and area presets (documents, `/etc`, service data, scratch); scoped deny/freeze from that policy when flags are set | Kubernetes CRDs, pod selectors, or default-on deny/freeze |
 | Localhost dashboard, `/metrics`, and `entropy-guard status` (JSONL/journald stay the log) | Anything that writes the disk on the hot path |
 | Process identity cache (exec/fork/exit): binary, parent, start time | A per-exec log firehose; full ancestor chain to pid 1 |
 | File ledger `{tgid, inode, dev, path, op}` on rewrite, rename, unlink, canary, open, read-then-overwrite, mmap | Snapshot undo, pre-images, or write blocking |
 | Ring buffer: one window summary per tgid interval | Per-write telemetry |
 | journald + JSONL/text under `/var/log/entropy-guard/`; stdout in the foreground | Shannon on mmap stores, io_uring `write_iter`, or splice |
-| Regular files only | Blocking unless `--lsm-deny` / `--freeze-deny` names a tgid |
+| Regular files only | Blocking unless `--lsm-deny` names a tgid or a scoped policy deny rule |
 
 Stack: **C + libbpf** (clang BPF backend + libbpf loader).
 
@@ -56,7 +56,7 @@ Sampling entropy needs the **write buffer**. LSM file hooks (`security_file_perm
 
 - **Entropy (always):** `fentry/vfs_write` — covers `write()` / `pwrite()`. `fentry/vfs_iter_write` covers `writev` / `pwritev` / `pwritev2` (the first iovec is sampled; the whole iter length counts). A per-CPU owner flag skips `vfs_iter_write` while the same task is inside `vfs_write`, so a kernel that nests them is not counted twice. Log-only, never returns `-EPERM`.
 - **Path scope:** `fentry/security_file_permission` walks dentry ancestors by host dev+inode (`bpf_loop`, depth 24). It does not use `bpf_d_path`.
-- **Deny path (attached, observe-only):** BPF LSM `lsm/file_permission` (kernel `security_file_permission`), `lsm/inode_unlink`, `lsm/inode_rename`. Logs deniable events. Does **not** return `-EPERM` unless `--lsm-deny --lsm-deny-tgid PID` (off by default; blanket deny is refused).
+- **Deny path (attached, observe-only):** BPF LSM `lsm/file_permission` (kernel `security_file_permission`), `lsm/inode_unlink`, `lsm/inode_rename`. Logs deniable events. Does **not** return `-EPERM` unless `--lsm-deny` is set. `--lsm-deny --lsm-deny-tgid PID` denies that one tgid. `--lsm-deny` with a loaded policy `deny` rule denies the matching write, unlink, or rename in the kernel. Path deny uses host dev+inode. Blanket deny is refused.
 - **Open and overwrite (observe-only):** BPF LSM `lsm/file_open` records a regular-file open (1s per-tgid cooldown unless `--lsm-every`) and remembers a read of that inode by that tgid and `start_boottime`. A later `MAY_WRITE` or writable shared `mmap` of the same inode within 60s emits `read_overwrite`. Open itself does not score. A reused tgid does not inherit the previous process's read.
 - **mmap (observe-only):** BPF LSM `lsm/mmap_file` logs `PROT_WRITE|MAP_SHARED` maps of regular files. Page-fault hooks are not used. Shannon still needs a write buffer, so mmap stores are identity only.
 
@@ -72,9 +72,11 @@ sudo ./entropy-guard --no-lsm        # disable LSM attach entirely
 sudo ./entropy-guard --lsm-every     # log every file_permission / open / mmap (default: 1s per tgid)
 # off-by-default deny, one kernel tgid only (the tgid= field in logs):
 sudo ./entropy-guard --lsm-deny --lsm-deny-tgid 12345
+# or scoped policy deny (still off unless --lsm-deny):
+sudo ./entropy-guard --policy examples/policy.yaml --lsm-deny
 ```
 
-`--lsm-deny` without `--lsm-deny-tgid` is rejected. Even with both, only that tgid is denied; everyone else stays observe-only. Use the **kernel tgid from entropy-guard logs**, which can differ from `getpid()` in a PID namespace. Denial is a map of tgids (`deny_tgids`), not one slot. `--lsm-deny-tgid` stays until you clear it. `--freeze-deny` inserts the offending tgid with a 60 second expiry. An empty map denies nobody.
+`--lsm-deny` without `--lsm-deny-tgid` is rejected unless the loaded policy names a scoped `deny` rule. `--lsm-deny-tgid` still denies only that tgid. A policy `deny` matches one tgid, binary, cgroup, or path area; the first matching rule wins. Path is the human selector; the LSM hook matches host inode identity so a hard link cannot skip a bound directory by using another name. Use the **kernel tgid from entropy-guard logs**, which can differ from `getpid()` in a PID namespace. `--lsm-deny-tgid` stays until you clear it. `--freeze-deny` with `--freeze` inserts the offending tgid with a 60 second expiry, and also arms policy deny. `--freeze-deny` without `--freeze` stays dry-run. An empty map and an unarmed policy deny nobody.
 
 LSM attach is best-effort. If the kernel lacks BPF LSM, the daemon prints a hint and keeps `vfs_write` entropy:
 
@@ -175,7 +177,7 @@ make test
 | `tests/test_telemetry` | Per-tgid window series, warn/action/magic counts, Prometheus text, same-ktime merge, process-cache and ledger gauges, status identity, JSON path escape | no |
 | `tests/test_proc` | Process cache put/get, exit tombstone, `/proc` seed of self, slot cap | no |
 | `tests/test_ledger` | Ledger ops, top-tgid rank, LSM unlink/open/overwrite/mmap mapping, JSONL durability | no |
-| `tests/test_policy` | Host policy parse, first-match, AND selectors, inode prefix, inert deny/freeze, Kubernetes keys refused, path normalize, whole-component cgroup match, cgroup component prefix (`libpod-`), safe file load, mixed-inode ignore vs deny, overlong fd path, area presets compiled to the same rules as `examples/areas.yaml` | no |
+| `tests/test_policy` | Host policy parse, first-match, AND selectors, inode prefix, inert deny/freeze, tgid selector, inode-only deny, Kubernetes keys refused, path normalize, whole-component cgroup match, cgroup component prefix (`libpod-`), safe file load, mixed-inode ignore vs deny, overlong fd path, area presets compiled to the same rules as `examples/areas.yaml` | no |
 | `tests/test_dashboard` | Dashboard HTML reads `/dashboard.json`, JSONL, and the ledger; bounded file tails; FIFO and symlink refused | no |
 | `tests/test_metrics` | Loopback `/`, `/dashboard.json`, `/metrics`, `/status`, `/events`, `/ledger`; Host must be loopback; Prometheus text unchanged | no |
 | `tests/test_bpf_load` | `bpf_object__load` of the embedded CO-RE object (verifier), including `eg_file_permission`, `eg_file_open`, `eg_mmap_file`, `entropy_vfs_iter_write`, and the exec/fork/exit cache programs. **No fentry attach.** | BTF + privilege; otherwise **SKIP** (exit 0) |
@@ -312,10 +314,10 @@ sudo ./entropy-guard --policy examples/policy.yaml
 | Piece | Meaning |
 |------|---------|
 | Hook | `write`, `lsm.file_permission`, `lsm.inode_rename`, `lsm.inode_unlink`, `canary`, `lsm.file_open`, `lsm.read_overwrite`, `lsm.mmap_file`, or `any` |
-| Selector | `path` (directory prefix, bound to host dev+inode at load), `binary`, `cgroup` (id or path), `uid`, `container` (exact id). Fields in one selector AND together. A relative cgroup selector matches a whole component. One that ends in `-` matches the start of that component (`libpod-` matches `libpod-<id>.scope`, not `notlibpod-`). |
-| Action | `log`, `ignore`, `score`, `nofreeze`. `log` still scores and records that the named rule fired; `score` is the quiet default observe path. `deny` and `freeze` may be named. `freeze` stays inert unless `--freeze`. `deny` stays inert unless `--lsm-deny`, or `--freeze-deny` together with `--freeze`. `--freeze-deny` without `--freeze` logs dry-run and does not deny. A selector-less `ignore`, or a `deny`/`freeze`/`ignore` whose only selector is `path: /`, is refused. |
+| Selector | `path` (directory prefix, bound to host dev+inode at load), `binary`, `cgroup` (id or path), `uid`, `tgid`, `container` (exact id). Fields in one selector AND together. A relative cgroup selector matches a whole component. One that ends in `-` matches the start of that component (`libpod-` matches `libpod-<id>.scope`, not `notlibpod-`). |
+| Action | `log`, `ignore`, `score`, `nofreeze`. `log` still scores and records that the named rule fired; `score` is the quiet default observe path. `deny` and `freeze` may be named. `freeze` stays inert unless `--freeze`; when live it uses the existing dry-run / `SIGSTOP` / optional `cgroup.freeze` path, after deny. `deny` stays inert unless `--lsm-deny`, or `--freeze-deny` together with `--freeze`. Live deny is LSM `-EPERM` on write, unlink, and rename, scoped to the matching selector. `--freeze-deny` without `--freeze` logs dry-run and does not deny. A selector-less `ignore` or `deny`/`freeze`, or a `deny`/`freeze`/`ignore` whose only selector is `path: /`, is refused. |
 
-The first matching rule wins. Path-only rules can be bypassed with hard links; canaries and later deny prefer inode identity. Paths collapse `//`, strip a trailing slash, and reject `.` or `..`. A write window matches a path selector from the last vfs_write inode. `ignore` and `nofreeze` path rules do not apply when that window touched more than one inode, or when `unique_capped` is set. `deny`, `freeze`, `log`, and `score` path rules still apply to that last path. Cgroup selectors match a whole path component or prefix, not a substring. A relative selector that ends in `-` matches the start of one component, which is how a systemd container scope (`libpod-<id>.scope`, `docker-<id>.scope`) is named without a pod or namespace. Host processes use their cgroup path even when they are not in a container. The policy file must be a regular file (no symlink), at most 1 MiB, with no NUL bytes, and at least one rule. At most 64 rules are loaded, counting area presets. A canary still trips under a path-only `ignore`; a binary, cgroup, uid, or container `ignore` still suppresses it. Freeze and deny stay off by default.
+The first matching rule wins. Path-only observe rules can still be bypassed with hard links. Deny prefers host inode identity: the path is bound at load, and a match needs that inode or one of its bound ancestors. An unbound path deny fails open. Paths collapse `//`, strip a trailing slash, and reject `.` or `..`. A write window matches a path selector from the last vfs_write inode. `ignore` and `nofreeze` path rules do not apply when that window touched more than one inode, or when `unique_capped` is set. `deny`, `freeze`, `log`, and `score` path rules still apply to that last path. Cgroup selectors match a whole path component or prefix, not a substring. A relative selector that ends in `-` matches the start of one component, which is how a systemd container scope (`libpod-<id>.scope`, `docker-<id>.scope`) is named without a pod or namespace. Host processes use their cgroup path even when they are not in a container. The policy file must be a regular file (no symlink), at most 1 MiB, with no NUL bytes, and at least one rule. At most 64 rules are loaded, counting area presets. A canary still trips under a path-only `ignore`; a binary, cgroup, uid, or container `ignore` still suppresses it. Freeze and deny stay off by default.
 
 ## Area presets
 
@@ -388,7 +390,7 @@ The daemon skips its own tgid only. `comm=entropy-guard` is not a skip. A proces
 1. **Observe.** `sudo ./entropy-guard` (and optional `--canary-dir`). No freeze. Watch windows vs `kind=score` warn lines on normal work (`dd` urandom will look hot; that is expected). `entropy-guard status` and `http://127.0.0.1:9108/` show the same hot tgids without tailing the log.
 2. **Scope.** When the study is done and the box is a workstation, add `--scope workstation` or `--config examples/workstation.conf`. Confirm `/tmp` drops out of the windows and a canary under `/tmp` still trips. Put browsers on `nofreeze` before you ever pass `--freeze`.
 3. **Thresholds.** Raise `--score-warn` / `--score-action`, or drop `--weight-magic` / other weights, until benign jobs stay below action. A single re-encode should log `kind=magic` and stay under action. Confirm a canary write logs `kind=canary` and a dry-run freeze.
-4. **`--freeze`.** Only after dry-run looks right. Optionally `--cgroup-freeze` and/or `--freeze-deny`. Still never run ransomware samples; benign checks are `dd`, a canary touch, `mv file file.enc` for `rename_ext`, and overwriting a small PDF with high-entropy bytes at offset 0 for a magic flip.
+4. **`--freeze`.** Only after dry-run looks right. Optionally `--cgroup-freeze` and/or `--freeze-deny`. Policy `deny` stays inert until `--lsm-deny` (or `--freeze-deny` with `--freeze`). Trial protection on a throwaway VM, not the workstation. Still never run ransomware samples; benign checks are `dd`, a canary touch, `mv file file.enc` for `rename_ext`, and overwriting a small PDF with high-entropy bytes at offset 0 for a magic flip.
 
 The daemon skips its own kernel `tgid` in both eBPF and userspace, so logging JSONL to a regular file does not recurse. The skip value is the init-namespace tgid from BPF (`getpid()` can differ in a pid namespace). A process that sets its `comm` to `entropy-guard` is not skipped.
 
@@ -430,8 +432,9 @@ src/bpf/shannon.h         # histogram + Q16.16 Shannon (probe + tests)
 src/bpf/magic.h           # header classify + flip decision (probe + tests)
 src/bpf/scope.h           # path/process allowlist match (probe + tests)
 src/bpf/proc.h            # exec/fork/exit identity record
-src/bpf/lsm.bpf.c         # BPF LSM observe-only (future -EPERM; open/mmap never deny)
+src/bpf/lsm.bpf.c         # BPF LSM observe-only unless scoped deny is flagged; open/mmap never deny
 src/bpf/lsm.h             # LSM event / config
+src/bpf/lsm_policy.h      # compiled policy maps for in-kernel deny
 src/bpf/log2_q16.h        # Q16.16 log2 table
 src/userspace/entropy-guard.c
 src/userspace/lsm-attach.c

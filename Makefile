@@ -76,7 +76,8 @@ $(BPF_OBJ): $(BPF_SRC) src/bpf/entropy.h src/bpf/log2_q16.h src/bpf/shannon.h \
 	$(CLANG) $(BPF_CFLAGS) -c $(BPF_SRC) -o $@
 	-@$(LLVM_STRIP) -g $@ 2>/dev/null || true
 
-$(LSM_BPF_OBJ): $(LSM_BPF_SRC) src/bpf/lsm.h src/bpf/proc.h
+$(LSM_BPF_OBJ): $(LSM_BPF_SRC) src/bpf/lsm.h src/bpf/lsm_policy.h src/bpf/proc.h \
+		src/bpf/scope.h src/bpf/entropy.h
 	$(CLANG) $(BPF_CFLAGS) -c $(LSM_BPF_SRC) -o $@
 	-@$(LLVM_STRIP) -g $@ 2>/dev/null || true
 
@@ -93,7 +94,7 @@ $(BIN): $(USER_SRC) $(EMBED_C) $(LSM_EMBED_C) src/bpf/entropy.h src/bpf/lsm.h \
 		src/userspace/telemetry.h src/userspace/metrics.h \
 		src/userspace/scope_parse.h src/userspace/scope_load.h \
 		src/userspace/proc_cache.h src/userspace/ledger.h src/bpf/proc.h \
-		src/userspace/dashboard.h src/userspace/policy.h
+		src/userspace/dashboard.h src/userspace/policy.h src/bpf/lsm_policy.h
 	$(CC) $(CFLAGS) $(SYSTEMD_CFLAGS) -I src/bpf -I src/userspace -o $@ \
 		$(USER_SRC) $(EMBED_C) $(LSM_EMBED_C) $(LDFLAGS)
 
@@ -108,7 +109,8 @@ $(TEST_WINDOW): tests/test_window.c tests/check.h src/userspace/tgid_window.h \
 $(TEST_SAMPLE): tests/test_sample.c tests/check.h src/bpf/sample.h src/bpf/entropy.h
 	$(CC) $(CFLAGS) -I src/bpf -I tests -o $@ tests/test_sample.c
 
-$(TEST_BPF_LOAD): tests/test_bpf_load.c $(EMBED_C) $(LSM_EMBED_C) src/bpf/proc.h
+$(TEST_BPF_LOAD): tests/test_bpf_load.c $(EMBED_C) $(LSM_EMBED_C) src/bpf/proc.h \
+		src/bpf/lsm_policy.h
 	$(CC) $(CFLAGS) -I src/bpf -o $@ tests/test_bpf_load.c $(EMBED_C) $(LSM_EMBED_C) $(LDFLAGS)
 
 $(TEST_SCORE): tests/test_score.c tests/check.h src/userspace/score.h \

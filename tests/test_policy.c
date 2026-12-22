@@ -177,6 +177,71 @@ static void test_inert_deny_freeze(void)
 	CHECK_EQ_U(m.effective, EG_ACT_FREEZE);
 }
 
+static void test_tgid_and_inode_deny(void)
+{
+	struct policy_set p;
+	struct policy_event ev;
+	struct policy_match m;
+	struct eg_ino_key anc[2];
+	const char *yaml =
+		"- name: one-tgid\n"
+		"  hook: lsm.file_permission\n"
+		"  selector:\n"
+		"    tgid: 4242\n"
+		"  action: deny\n"
+		"- name: docs-deny\n"
+		"  hook: lsm.inode_unlink\n"
+		"  selector:\n"
+		"    path: /home/rob/Documents\n"
+		"  action: deny\n";
+	const char *bad =
+		"- name: zero-tgid\n"
+		"  hook: write\n"
+		"  selector:\n"
+		"    tgid: 0\n"
+		"  action: deny\n";
+
+	policy_set_init(&p);
+	CHECK(policy_parse_buffer(&p, bad) != 0, "tgid 0 refused");
+	policy_set_init(&p);
+	CHECK_EQ_U(policy_parse_buffer(&p, yaml), 0);
+	CHECK(p.rules[0].has_tgid && p.rules[0].tgid == 4242, "tgid selector");
+	CHECK(policy_has_action(&p, EG_ACT_DENY), "deny action present");
+
+	memset(&ev, 0, sizeof(ev));
+	ev.hook = EG_HOOK_REWRITE;
+	ev.tgid = 4242;
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 0, &m), 1);
+	CHECK(m.inert, "tgid deny stays inert without flags");
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 1);
+	CHECK_EQ_U(m.effective, EG_ACT_DENY);
+	ev.tgid = 7;
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 0);
+
+	p.rules[1].inos[0].dev = 3;
+	p.rules[1].inos[0].ino = 55;
+	p.rules[1].nino = 1;
+	memset(anc, 0, sizeof(anc));
+	anc[0].dev = 3;
+	anc[0].ino = 90;
+	anc[1].dev = 3;
+	anc[1].ino = 55;
+	memset(&ev, 0, sizeof(ev));
+	ev.hook = EG_HOOK_UNLINK;
+	ev.path = "/tmp/hardlink-outside-docs";
+	ev.anc = anc;
+	ev.nanc = 2;
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 1);
+	CHECK(strcmp(m.name, "docs-deny") == 0,
+	      "deny matches host inode even when the path string is elsewhere");
+
+	ev.anc = NULL;
+	ev.nanc = 0;
+	ev.path = "/home/rob/Documents/notes.pdf";
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 0);
+	CHECK(!m.matched, "path string alone does not deny");
+}
+
 static void test_rejects(void)
 {
 	struct policy_set p;
@@ -361,30 +426,52 @@ static void test_mixed_inode_ignore_vs_deny(void)
 
 	policy_set_init(&p);
 	CHECK_EQ_U(policy_parse_buffer(&p, yaml), 0);
+	p.rules[0].inos[0].dev = 8;
+	p.rules[0].inos[0].ino = 100;
+	p.rules[0].nino = 1;
+	p.rules[1].inos[0].dev = 8;
+	p.rules[1].inos[0].ino = 100;
+	p.rules[1].nino = 1;
 
 	memset(&ev, 0, sizeof(ev));
 	ev.hook = EG_HOOK_WRITE;
 	ev.path = "/home/rob/Documents/a";
-	ev.have_unique = 1;
-	ev.unique_inodes = 1;
-	CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 1);
-	CHECK_EQ_U(m.action, EG_ACT_IGNORE);
-	CHECK(strcmp(m.name, "drop-docs") == 0, "one inode still ignores");
+	ev.have_ino = 1;
+	ev.dev = 8;
+	ev.ino = 101;
+	{
+		struct eg_ino_key anc[2];
 
-	ev.unique_inodes = 2;
-	CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 1);
-	CHECK_EQ_U(m.action, EG_ACT_DENY);
-	CHECK_EQ_U(m.effective, EG_ACT_DENY);
-	CHECK(strcmp(m.name, "deny-docs") == 0,
-	      "mixed window skips ignore and still applies deny");
+		memset(anc, 0, sizeof(anc));
+		anc[0].dev = 8;
+		anc[0].ino = 101;
+		anc[1].dev = 8;
+		anc[1].ino = 100;
+		ev.anc = anc;
+		ev.nanc = 2;
+		ev.have_unique = 1;
+		ev.unique_inodes = 1;
+		CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 1);
+		CHECK_EQ_U(m.action, EG_ACT_IGNORE);
+		CHECK(strcmp(m.name, "drop-docs") == 0, "one inode still ignores");
 
-	ev.unique_inodes = 1;
-	ev.unique_capped = 1;
-	CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 1);
-	CHECK_EQ_U(m.action, EG_ACT_DENY);
-	CHECK(strcmp(m.name, "deny-docs") == 0,
-	      "capped unique map skips ignore and still applies deny");
+		ev.unique_inodes = 2;
+		CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 1);
+		CHECK_EQ_U(m.action, EG_ACT_DENY);
+		CHECK_EQ_U(m.effective, EG_ACT_DENY);
+		CHECK(strcmp(m.name, "deny-docs") == 0,
+		      "mixed window skips ignore and still applies deny");
 
+		ev.unique_inodes = 1;
+		ev.unique_capped = 1;
+		CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 1);
+		CHECK_EQ_U(m.action, EG_ACT_DENY);
+		CHECK(strcmp(m.name, "deny-docs") == 0,
+		      "capped unique map skips ignore and still applies deny");
+	}
+
+	ev.anc = NULL;
+	ev.nanc = 0;
 	ev.path = "/var/lib/data/x";
 	ev.unique_inodes = 3;
 	ev.unique_capped = 0;
@@ -926,6 +1013,7 @@ int main(void)
 	test_parse_and_first_match();
 	test_inode_prefix_and_nofreeze();
 	test_inert_deny_freeze();
+	test_tgid_and_inode_deny();
 	test_rejects();
 	test_no_policy_and_log();
 	test_normalize_and_cgroup();

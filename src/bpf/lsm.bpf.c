@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Dual BSD/GPL
 /*
- * BPF LSM attach: future deny path for write / unlink / rename.
+ * BPF LSM attach: deny path for write / unlink / rename.
  *
  * Default is observe-only (always return 0). LSM file hooks do not receive
  * the user write buffer, so Shannon entropy stays on fentry/vfs_write in
  * entropy.bpf.c. These programs log deniable events and can return -EPERM
- * later for tgids present in deny_tgids when userspace sets deny=1.
+ * for tgids present in deny_tgids, or for a loaded policy deny rule, when
+ * userspace sets deny=1. Policy deny prefers host inode identity.
  *
  * Extra observe-only hooks: file_open (and an in-kernel read-open map),
  * read-then-overwrite when that tgid later writes the same inode, and
@@ -19,7 +20,9 @@
 #include <linux/bpf.h>
 
 #include "lsm.h"
+#include "lsm_policy.h"
 #include "proc.h"
+#include "scope.h"
 
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
@@ -47,6 +50,7 @@ struct qstr___eg {
 struct dentry___eg {
 	struct inode___eg *d_inode;
 	struct qstr___eg d_name;
+	struct dentry___eg *d_parent;
 } __attribute__((preserve_access_index));
 
 struct path___eg {
@@ -195,6 +199,69 @@ struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, 1);
 	__type(key, __u32);
+	__type(value, struct lsm_pol_cfg);
+} lsm_pol_cfg SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, LSM_POL_RULES);
+	__type(key, __u32);
+	__type(value, struct lsm_pol_rule);
+} lsm_pol_rules SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, LSM_POL_RULES * LSM_POL_INOS);
+	__type(key, struct lsm_pol_ino_key);
+	__type(value, __u8);
+} lsm_pol_inos SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct lsm_pol_cg_key);
+	__type(value, __u8);
+} lsm_pol_cgroups SEC(".maps");
+
+/* cgroup id -> container id, filled by userspace as containers are seen. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 256);
+	__type(key, __u64);
+	__type(value, char[LSM_POL_CTR]);
+} lsm_pol_ctr SEC(".maps");
+
+struct lsm_pol_scratch {
+	struct eg_ino_key anc[LSM_POL_ANC];
+	struct eg_walk exe;
+	struct eg_walk root;
+	char name[EG_SCOPE_COMP_LEN];
+	struct dentry___eg *cur;
+	__u32 nanc;
+	__u32 tgid;
+	__u32 uid;
+	__u32 nrules;
+	__u64 cgroup_id;
+	__u8 hook;
+	__u8 have_exe;
+	__u8 walk_ok;
+	__u8 deny;
+	__u8 matched;
+	__u8 fail_open;
+	__u8 _pad[2];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct lsm_pol_scratch);
+} lsm_pol_scratch SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
 	__type(value, __u64);
 } lsm_drops SEC(".maps");
 
@@ -222,7 +289,7 @@ static __always_inline int is_reg(struct inode___eg *inode)
 	return (mode & S_IFMT) == S_IFREG;
 }
 
-static __always_inline int should_deny(const struct lsm_cfg *cfg, __u32 tgid)
+static __always_inline int tgid_denied(const struct lsm_cfg *cfg, __u32 tgid)
 {
 	__u64 *exp, now;
 
@@ -239,6 +306,320 @@ static __always_inline int should_deny(const struct lsm_cfg *cfg, __u32 tgid)
 		return 0;
 	}
 	return 1;
+}
+
+struct lsm_loop_ctx {
+	struct lsm_pol_scratch *s;
+};
+
+static long lsm_anc_step(__u32 idx, void *ctx)
+{
+	struct lsm_loop_ctx *lc = ctx;
+	struct lsm_pol_scratch *s = lc ? lc->s : NULL;
+	struct dentry___eg *cur, *parent;
+	struct inode___eg *inode;
+
+	(void)idx;
+	if (!s || !s->cur)
+		return 1;
+	cur = s->cur;
+	inode = BPF_CORE_READ(cur, d_inode);
+	if (inode && s->nanc < LSM_POL_ANC) {
+		__u32 n = s->nanc;
+		__u32 i;
+		__u64 ino = BPF_CORE_READ(inode, i_ino);
+		__u32 dev = (__u32)BPF_CORE_READ(inode, i_sb, s_dev);
+
+		if (n < LSM_POL_ANC) {
+#pragma unroll
+			for (i = 0; i < LSM_POL_ANC; i++) {
+				if (i != n)
+					continue;
+				s->anc[i].ino = ino;
+				s->anc[i].dev = dev;
+				s->anc[i]._pad = 0;
+			}
+			s->nanc = n + 1;
+		}
+	}
+	parent = BPF_CORE_READ(cur, d_parent);
+	if (!parent || parent == cur) {
+		s->walk_ok = 1;
+		s->cur = NULL;
+		return 1;
+	}
+	s->cur = parent;
+	return 0;
+}
+
+__attribute__((noinline)) static void lsm_fill_exe(struct lsm_pol_scratch *s)
+{
+	struct task_struct___eg *t;
+	struct mm_struct___eg *mm;
+	struct file___eg *exe;
+	struct dentry___eg *cur;
+	struct eg_walk *leaf;
+	__u8 i;
+
+	if (!s)
+		return;
+	s->have_exe = 0;
+	s->exe.n = 0;
+	s->exe.from_root = 0;
+	s->root.n = 0;
+	s->root.from_root = 0;
+	t = (struct task_struct___eg *)bpf_get_current_task_btf();
+	mm = t ? BPF_CORE_READ(t, mm) : NULL;
+	exe = mm ? BPF_CORE_READ(mm, exe_file) : NULL;
+	cur = exe ? BPF_CORE_READ(exe, f_path.dentry) : NULL;
+	if (!cur)
+		return;
+	leaf = &s->exe;
+#pragma unroll
+	for (i = 0; i < EG_SCOPE_DEPTH; i++) {
+		const unsigned char *name_ptr;
+		struct dentry___eg *parent;
+		int nread;
+		__u8 len;
+
+		if (!cur)
+			break;
+		parent = BPF_CORE_READ(cur, d_parent);
+		name_ptr = BPF_CORE_READ(cur, d_name.name);
+		if (!name_ptr || !parent)
+			break;
+		nread = bpf_probe_read_kernel_str(s->name, sizeof(s->name),
+						  name_ptr);
+		if (nread <= 1)
+			break;
+		len = (__u8)(nread - 1);
+		if ((len == 1 && s->name[0] == '/') || parent == cur) {
+			leaf->from_root = 1;
+			break;
+		}
+		if (len > EG_SCOPE_COMP_MAX)
+			break;
+		__builtin_memcpy(leaf->comp[i], s->name, EG_SCOPE_COMP_LEN);
+		leaf->len[i] = len;
+		leaf->n = (__u8)(i + 1);
+		cur = parent;
+	}
+	if (!leaf->from_root && leaf->n == EG_SCOPE_DEPTH && cur) {
+		struct dentry___eg *parent = BPF_CORE_READ(cur, d_parent);
+
+		if (parent && parent == cur)
+			leaf->from_root = 1;
+	}
+	if (!leaf->from_root || leaf->n == 0)
+		return;
+	s->root.n = leaf->n;
+	s->root.from_root = 1;
+#pragma unroll
+	for (i = 0; i < EG_SCOPE_DEPTH; i++) {
+		__u8 j;
+
+#pragma unroll
+		for (j = 0; j < EG_SCOPE_DEPTH; j++) {
+			if ((__u8)(i + j + 1) != leaf->n)
+				continue;
+			__builtin_memcpy(s->root.comp[j], leaf->comp[i],
+					 EG_SCOPE_COMP_LEN);
+			s->root.len[j] = leaf->len[i];
+		}
+	}
+	eg_walk_hash(&s->root);
+	s->exe = s->root;
+	s->have_exe = 1;
+}
+
+static __always_inline int lsm_ino_hit(const struct lsm_pol_scratch *s, __u32 rule)
+{
+	__u32 i;
+
+	if (!s)
+		return 0;
+#pragma unroll
+	for (i = 0; i < LSM_POL_ANC; i++) {
+		struct lsm_pol_ino_key key = {};
+		__u8 *hit;
+
+		if (i >= s->nanc)
+			continue;
+		key.rule = rule;
+		key.dev = s->anc[i].dev;
+		key.ino = s->anc[i].ino;
+		hit = bpf_map_lookup_elem(&lsm_pol_inos, &key);
+		if (hit)
+			return 1;
+	}
+	return 0;
+}
+
+static __always_inline int lsm_bin_hit(const struct lsm_pol_rule *r,
+				      const struct lsm_pol_scratch *s)
+{
+	__u64 got = 0;
+
+	if (!r || !s || !s->have_exe || !r->binary_eval || !r->binary_hash)
+		return 0;
+	if (r->binary_n == 0 || r->binary_n > EG_SCOPE_DEPTH)
+		return 0;
+	if (r->binary_prefix) {
+		if (r->binary_n > s->exe.n)
+			return 0;
+	} else if (r->binary_n != s->exe.n) {
+		return 0;
+	}
+	if (r->binary_n == 1)
+		got = s->exe.prefix_hash[0];
+	else if (r->binary_n == 2)
+		got = s->exe.prefix_hash[1];
+	else if (r->binary_n == 3)
+		got = s->exe.prefix_hash[2];
+	else if (r->binary_n == 4)
+		got = s->exe.prefix_hash[3];
+	else if (r->binary_n == 5)
+		got = s->exe.prefix_hash[4];
+	else if (r->binary_n == 6)
+		got = s->exe.prefix_hash[5];
+	else if (r->binary_n == 7)
+		got = s->exe.prefix_hash[6];
+	else if (r->binary_n == 8)
+		got = s->exe.prefix_hash[7];
+	return got != 0 && got == r->binary_hash;
+}
+
+static __always_inline int lsm_ctr_eq(const char *rule, const char *got)
+{
+	if (!rule || !got || !rule[0] || !got[0])
+		return 0;
+	return rule[0] == got[0] && __builtin_memcmp(rule, got, LSM_POL_CTR) == 0;
+}
+
+/* 1 match, 0 no match, -1 cannot evaluate (fail open for deny). */
+static __always_inline int lsm_rule_eval(const struct lsm_pol_rule *r, __u32 idx,
+					const struct lsm_pol_scratch *s)
+{
+	if (!r || !s)
+		return 0;
+	if (r->hook != LSM_HOOK_ANY && r->hook != s->hook)
+		return 0;
+	if (r->has_uid && s->uid != r->uid)
+		return 0;
+	if (r->has_tgid && s->tgid != r->tgid)
+		return 0;
+	if (r->has_binary) {
+		if (!r->binary_eval || !s->have_exe)
+			return -1;
+		if (!lsm_bin_hit(r, s))
+			return 0;
+	}
+	if (r->has_cgroup) {
+		struct lsm_pol_cg_key ck = {};
+		__u8 *bound;
+
+		ck.rule = idx;
+		ck.cgroup_id = s->cgroup_id;
+		bound = bpf_map_lookup_elem(&lsm_pol_cgroups, &ck);
+		if (!bound) {
+			if (r->cgroup_id && s->cgroup_id == r->cgroup_id)
+				;
+			else if (!r->cgroup_eval)
+				return -1;
+			else
+				return 0;
+		}
+	}
+	if (r->has_container) {
+		char *cid = bpf_map_lookup_elem(&lsm_pol_ctr, &s->cgroup_id);
+
+		if (!cid)
+			return -1;
+		if (!lsm_ctr_eq(r->container, cid))
+			return 0;
+	}
+	if (r->has_path) {
+		if (!r->nino)
+			return -1;
+		if (!lsm_ino_hit(s, idx)) {
+			if (!s->walk_ok)
+				return -1;
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static long lsm_rule_step(__u32 idx, void *ctx)
+{
+	struct lsm_loop_ctx *lc = ctx;
+	struct lsm_pol_scratch *s = lc ? lc->s : NULL;
+	struct lsm_pol_rule *r;
+	int ev;
+
+	if (!s || idx >= s->nrules || idx >= LSM_POL_RULES)
+		return 1;
+	r = bpf_map_lookup_elem(&lsm_pol_rules, &idx);
+	if (!r)
+		return 1;
+	ev = lsm_rule_eval(r, idx, s);
+	if (ev < 0) {
+		s->fail_open = 1;
+		return 1;
+	}
+	if (ev == 0)
+		return 0;
+	s->matched = 1;
+	s->deny = (r->action == LSM_ACT_DENY) ? 1 : 0;
+	return 1;
+}
+
+static __always_inline int policy_denied(const struct lsm_cfg *cfg, __u32 tgid,
+					__u8 hook, struct dentry___eg *d)
+{
+	struct lsm_pol_cfg *pcfg;
+	struct lsm_pol_scratch *s;
+	struct lsm_loop_ctx lc;
+	__u32 zero = 0;
+
+	if (!cfg || !cfg->deny || tgid == 0)
+		return 0;
+	pcfg = bpf_map_lookup_elem(&lsm_pol_cfg, &zero);
+	if (!pcfg || !pcfg->armed || pcfg->nrules == 0)
+		return 0;
+	s = bpf_map_lookup_elem(&lsm_pol_scratch, &zero);
+	if (!s)
+		return 0;
+	s->nanc = 0;
+	s->have_exe = 0;
+	s->walk_ok = 0;
+	s->deny = 0;
+	s->matched = 0;
+	s->fail_open = 0;
+	s->cur = NULL;
+	s->tgid = tgid;
+	s->uid = (__u32)bpf_get_current_uid_gid();
+	s->cgroup_id = bpf_get_current_cgroup_id();
+	s->hook = hook;
+	s->nrules = pcfg->nrules;
+	s->cur = d;
+	lc.s = s;
+	if (pcfg->check_path && d)
+		bpf_loop(LSM_POL_ANC, lsm_anc_step, &lc, 0);
+	if (pcfg->check_binary)
+		lsm_fill_exe(s);
+	bpf_loop(LSM_POL_RULES, lsm_rule_step, &lc, 0);
+	if (s->fail_open)
+		return 0;
+	return s->deny;
+}
+
+static __always_inline int should_deny(const struct lsm_cfg *cfg, __u32 tgid,
+				      __u8 hook, struct dentry___eg *d)
+{
+	if (tgid_denied(cfg, tgid))
+		return 1;
+	return policy_denied(cfg, tgid, hook, d);
 }
 
 static __always_inline void lsm_note_drop(void)
@@ -479,7 +860,8 @@ int BPF_PROG(eg_file_permission, struct file *file, int mask)
 	if (!is_reg(inode))
 		return 0;
 
-	denied = should_deny(cfg, tgid);
+	denied = should_deny(cfg, tgid, 2 /* EG_HOOK_REWRITE */,
+			     BPF_CORE_READ(f, f_path.dentry));
 	log_file_perm(inode, (__u32)mask, cfg, tgid, denied,
 		      BPF_CORE_READ(f, f_path.dentry));
 	maybe_read_overwrite(inode, (__u32)mask, cfg, tgid,
@@ -580,7 +962,7 @@ int BPF_PROG(eg_inode_unlink, struct inode *dir, struct dentry *dentry)
 	if (!is_reg(inode))
 		return 0;
 
-	denied = should_deny(cfg, tgid);
+	denied = should_deny(cfg, tgid, 4 /* EG_HOOK_UNLINK */, d);
 	emit_lsm(inode, NULL, LSM_OP_INODE_UNLINK, 0, denied, d, NULL);
 	return lsm_ret(denied);
 }
@@ -613,7 +995,7 @@ int BPF_PROG(eg_inode_rename, struct inode *old_dir, struct dentry *old_dentry,
 		return 0;
 	inode2 = new_d ? BPF_CORE_READ(new_d, d_inode) : NULL;
 
-	denied = should_deny(cfg, tgid);
+	denied = should_deny(cfg, tgid, 3 /* EG_HOOK_RENAME */, old_d);
 	emit_lsm(inode, inode2, LSM_OP_INODE_RENAME, 0, denied, old_d, new_d);
 	return lsm_ret(denied);
 }

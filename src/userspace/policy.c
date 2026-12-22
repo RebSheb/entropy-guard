@@ -154,7 +154,25 @@ int policy_selector_empty(const struct eg_policy_rule *r)
 	if (!r)
 		return 1;
 	return !r->has_path && !r->has_binary && !r->has_cgroup && !r->has_uid &&
-	       !r->has_container;
+	       !r->has_container && !r->has_tgid;
+}
+
+int policy_has_action(const struct policy_set *p, __u8 action)
+{
+	unsigned i;
+
+	if (!p)
+		return 0;
+	for (i = 0; i < p->nrules; i++) {
+		if (p->rules[i].action == action)
+			return 1;
+	}
+	return 0;
+}
+
+int policy_rule_has_tgid(const struct eg_policy_rule *r)
+{
+	return r && r->has_tgid;
 }
 
 __u8 policy_effective_action(__u8 action, int freeze_on, int deny_on)
@@ -423,6 +441,12 @@ static int apply_selector(struct eg_policy_rule *r, const char *key,
 		if (parse_u32(val, &r->uid) != 0)
 			return -EINVAL;
 		r->has_uid = 1;
+		return 0;
+	}
+	if (strcmp(key, "tgid") == 0) {
+		if (parse_u32(val, &r->tgid) != 0 || r->tgid == 0)
+			return -EINVAL;
+		r->has_tgid = 1;
 		return 0;
 	}
 	if (strcmp(key, "container") == 0 || strcmp(key, "container_id") == 0) {
@@ -825,6 +849,11 @@ static int cgroup_path_prefix(const char *rule, const char *event)
 	return 0;
 }
 
+int policy_cgroup_path_match(const char *rule, const char *event)
+{
+	return cgroup_path_prefix(rule, event);
+}
+
 static int cgroup_matches(const struct eg_policy_rule *r,
 			  const struct policy_event *ev)
 {
@@ -843,11 +872,35 @@ static int cgroup_matches(const struct eg_policy_rule *r,
 	return 0;
 }
 
-static int path_matches(const struct eg_policy_rule *r,
-			const struct policy_event *ev)
+static int path_inode_matches(const struct eg_policy_rule *r,
+			     const struct policy_event *ev)
 {
 	unsigned i, j;
 
+	if (!r->nino)
+		return 0;
+	if (ev->anc && ev->nanc) {
+		for (i = 0; i < ev->nanc; i++) {
+			for (j = 0; j < r->nino; j++) {
+				if (ev->anc[i].dev == r->inos[j].dev &&
+				    ev->anc[i].ino == r->inos[j].ino)
+					return 1;
+			}
+		}
+	}
+	if (ev->have_ino) {
+		for (j = 0; j < r->nino; j++) {
+			if (ev->dev == r->inos[j].dev &&
+			    ev->ino == r->inos[j].ino)
+				return 1;
+		}
+	}
+	return 0;
+}
+
+static int path_matches(const struct eg_policy_rule *r,
+			const struct policy_event *ev)
+{
 	if (!r->has_path)
 		return 1;
 	/* Last inode cannot prove ignore/nofreeze covers every file in a
@@ -857,25 +910,15 @@ static int path_matches(const struct eg_policy_rule *r,
 	if ((r->action == EG_ACT_IGNORE || r->action == EG_ACT_NOFREEZE) &&
 	    ev->have_unique && (ev->unique_inodes > 1 || ev->unique_capped))
 		return 0;
+	/* Deny prefers host inode identity. A path string is the human
+	 * selector; a hard link can sit outside that string. Unbound path
+	 * deny fails open (does not match).
+	 */
+	if (r->action == EG_ACT_DENY)
+		return path_inode_matches(r, ev);
 	if (ev->path && ev->path[0] && eg_dir_prefix(r->path, ev->path))
 		return 1;
-	if (r->nino && ev->anc && ev->nanc) {
-		for (i = 0; i < ev->nanc; i++) {
-			for (j = 0; j < r->nino; j++) {
-				if (ev->anc[i].dev == r->inos[j].dev &&
-				    ev->anc[i].ino == r->inos[j].ino)
-					return 1;
-			}
-		}
-	}
-	if (r->nino && ev->have_ino) {
-		for (j = 0; j < r->nino; j++) {
-			if (ev->dev == r->inos[j].dev &&
-			    ev->ino == r->inos[j].ino)
-				return 1;
-		}
-	}
-	return 0;
+	return path_inode_matches(r, ev);
 }
 
 static int rule_matches(const struct eg_policy_rule *r,
@@ -886,6 +929,8 @@ static int rule_matches(const struct eg_policy_rule *r,
 	if (r->hook != EG_HOOK_ANY && r->hook != ev->hook)
 		return 0;
 	if (r->has_uid && (!ev->have_uid || ev->uid != r->uid))
+		return 0;
+	if (r->has_tgid && ev->tgid != r->tgid)
 		return 0;
 	if (!binary_matches(r, ev->binary))
 		return 0;
@@ -1026,6 +1071,7 @@ int policy_resolve_fd_path(__u32 tgid, __u64 ino, __u32 dev, char *out,
 int policy_format_rule(const struct eg_policy_rule *r, char *out, size_t out_sz)
 {
 	char uidbuf[16];
+	char tgidbuf[16];
 	int n;
 
 	if (!r || !out || out_sz == 0)
@@ -1034,13 +1080,17 @@ int policy_format_rule(const struct eg_policy_rule *r, char *out, size_t out_sz)
 		snprintf(uidbuf, sizeof(uidbuf), "%u", r->uid);
 	else
 		snprintf(uidbuf, sizeof(uidbuf), "-");
+	if (r->has_tgid)
+		snprintf(tgidbuf, sizeof(tgidbuf), "%u", r->tgid);
+	else
+		snprintf(tgidbuf, sizeof(tgidbuf), "-");
 	n = snprintf(out, out_sz,
-		     "name=%s hook=%s action=%s path=%s binary=%s cgroup=%s uid=%s container=%s inos=%u\n",
+		     "name=%s hook=%s action=%s path=%s binary=%s cgroup=%s uid=%s tgid=%s container=%s inos=%u\n",
 		     r->name, policy_hook_name(r->hook),
 		     policy_action_name(r->action),
 		     r->has_path ? r->path : "-",
 		     r->has_binary ? r->binary : "-",
-		     r->has_cgroup ? r->cgroup : "-", uidbuf,
+		     r->has_cgroup ? r->cgroup : "-", uidbuf, tgidbuf,
 		     r->has_container ? r->container : "-", r->nino);
 	if (n < 0 || (size_t)n >= out_sz)
 		return -ENOSPC;

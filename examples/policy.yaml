@@ -6,6 +6,9 @@
 # deny and freeze may be named. freeze stays inert unless --freeze.
 # deny stays inert unless --lsm-deny, or --freeze-deny with --freeze.
 # --freeze-deny without --freeze is dry-run. Blanket deny is refused.
+# --lsm-deny without --lsm-deny-tgid is allowed when a scoped deny rule
+# is loaded. Path deny matches host dev+inode, not the path string.
+# Selectors: path, binary, cgroup, uid, tgid, container.
 # Container processes match by cgroup id/path or exact container id.
 # There is no Kubernetes namespace, pod, or workload selector.
 

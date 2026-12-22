@@ -133,7 +133,10 @@ int main(void)
 		    !bpf_object__find_program_by_name(lsm, "eg_inode_rename") ||
 		    !bpf_object__find_program_by_name(lsm, "eg_file_open") ||
 		    !bpf_object__find_program_by_name(lsm, "eg_mmap_file") ||
-		    !bpf_object__find_map_by_name(lsm, "read_opens")) {
+		    !bpf_object__find_map_by_name(lsm, "read_opens") ||
+		    !bpf_object__find_map_by_name(lsm, "lsm_pol_cfg") ||
+		    !bpf_object__find_map_by_name(lsm, "lsm_pol_rules") ||
+		    !bpf_object__find_map_by_name(lsm, "lsm_pol_inos")) {
 			fprintf(stderr, "FAIL: expected LSM programs or maps missing\n");
 			bpf_object__close(lsm);
 			bpf_object__close(obj);
