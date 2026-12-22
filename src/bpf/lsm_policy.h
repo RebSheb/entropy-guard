@@ -29,7 +29,32 @@ typedef unsigned long long __u64;
 
 /* Same numbers as enum eg_policy_hook / eg_policy_action. */
 #define LSM_HOOK_ANY 0
+#define LSM_HOOK_WRITE 1
+#define LSM_HOOK_REWRITE 2
+#define LSM_HOOK_RENAME 3
+#define LSM_HOOK_UNLINK 4
 #define LSM_ACT_DENY 5
+
+/* Host / non-container sentinel stored in lsm_pol_ctr. */
+#define LSM_POL_HOST_CTR "-"
+
+/* hook: write also applies to LSM file_permission (rewrite). */
+static inline int lsm_hook_matches(__u8 rule_hook, __u8 event_hook)
+{
+	if (rule_hook == LSM_HOOK_ANY || rule_hook == event_hook)
+		return 1;
+	if (event_hook == LSM_HOOK_REWRITE && rule_hook == LSM_HOOK_WRITE)
+		return 1;
+	return 0;
+}
+
+/* 1 if an unevaluable rule must abort the rest of the first-match loop.
+ * Deny fails open for that rule only so a later deny can still fire.
+ */
+static inline int lsm_uneval_aborts(__u8 action)
+{
+	return action != LSM_ACT_DENY;
+}
 
 struct lsm_pol_cfg {
 	__u32 nrules;

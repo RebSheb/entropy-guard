@@ -175,6 +175,18 @@ int policy_rule_has_tgid(const struct eg_policy_rule *r)
 	return r && r->has_tgid;
 }
 
+int policy_selector_hard(const struct policy_set *p,
+			 const struct policy_match *m)
+{
+	const struct eg_policy_rule *r;
+
+	if (!p || !m || !m->matched || m->index >= p->nrules)
+		return 0;
+	r = &p->rules[m->index];
+	return r->has_binary || r->has_cgroup || r->has_uid || r->has_tgid ||
+	       r->has_container;
+}
+
 __u8 policy_effective_action(__u8 action, int freeze_on, int deny_on)
 {
 	if (action == EG_ACT_FREEZE && !freeze_on)
@@ -383,7 +395,7 @@ static int finish_rule(struct policy_set *p, struct eg_policy_rule *r)
 	if ((r->action == EG_ACT_DENY || r->action == EG_ACT_FREEZE ||
 	     r->action == EG_ACT_IGNORE) &&
 	    r->has_path && strcmp(r->path, "/") == 0 && !r->has_binary &&
-	    !r->has_cgroup && !r->has_uid && !r->has_container)
+	    !r->has_cgroup && !r->has_uid && !r->has_container && !r->has_tgid)
 		return -EPERM; /* path:/ is a blanket selector */
 	err = bind_cgroup_spec(r);
 	if (err)
@@ -926,7 +938,8 @@ static int rule_matches(const struct eg_policy_rule *r,
 {
 	if (!r || !ev)
 		return 0;
-	if (r->hook != EG_HOOK_ANY && r->hook != ev->hook)
+	if (r->hook != EG_HOOK_ANY && r->hook != ev->hook &&
+	    !(ev->hook == EG_HOOK_REWRITE && r->hook == EG_HOOK_WRITE))
 		return 0;
 	if (r->has_uid && (!ev->have_uid || ev->uid != r->uid))
 		return 0;

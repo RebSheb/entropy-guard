@@ -375,7 +375,7 @@ int lsm_setup(struct lsm_state *st, const struct lsm_opts *opts)
 			opts->deny_tgid);
 	} else if (opts->deny) {
 		fprintf(stderr,
-			"entropy-guard LSM: attached file_permission, inode_unlink, inode_rename, file_open, mmap_file; policy -EPERM armed\n");
+			"entropy-guard LSM: attached file_permission, inode_unlink, inode_rename, file_open, mmap_file; scoped -EPERM armed\n");
 	} else {
 		fprintf(stderr,
 			"entropy-guard LSM: attached file_permission, inode_unlink, inode_rename, file_open, mmap_file (observe-only, no -EPERM)\n");
@@ -577,7 +577,7 @@ int lsm_policy_install(struct lsm_state *st, const struct policy_set *p,
 		}
 		if (src->has_path)
 			cfg.check_path = 1;
-		if (src->has_cgroup && src->cgroup_id)
+		if (src->has_cgroup)
 			dst.cgroup_eval = 1;
 		if (bpf_map_update_elem(st->pol_rules_fd, &key, &dst, BPF_ANY) != 0)
 			return -errno;
@@ -594,11 +594,9 @@ int lsm_policy_install(struct lsm_state *st, const struct policy_set *p,
 						  BPF_ANY);
 		}
 		if (src->has_cgroup && st->pol_cgroups_fd >= 0) {
-			int n = bind_cgroup_ids(st->pol_cgroups_fd, i, src->cgroup,
-						"/sys/fs/cgroup", 0);
-
-			if (n > 0 || src->cgroup_id)
-				dst.cgroup_eval = 1;
+			(void)bind_cgroup_ids(st->pol_cgroups_fd, i, src->cgroup,
+					      "/sys/fs/cgroup", 0);
+			dst.cgroup_eval = 1;
 			(void)bpf_map_update_elem(st->pol_rules_fd, &key, &dst,
 						  BPF_ANY);
 		}
@@ -626,11 +624,14 @@ int lsm_policy_note_cgroup(struct lsm_state *st, const struct policy_set *p,
 
 	if (!st || !st->attached || !p || !cgroup_id)
 		return 0;
-	if (container_id && container_id[0] && st->pol_ctr_fd >= 0) {
+	if (st->pol_ctr_fd >= 0) {
 		char val[LSM_POL_CTR];
 
 		memset(val, 0, sizeof(val));
-		snprintf(val, sizeof(val), "%s", container_id);
+		if (container_id && container_id[0])
+			snprintf(val, sizeof(val), "%s", container_id);
+		else
+			snprintf(val, sizeof(val), "%s", LSM_POL_HOST_CTR);
 		(void)bpf_map_update_elem(st->pol_ctr_fd, &cgroup_id, val, BPF_ANY);
 	}
 	if (!cgroup_path || !cgroup_path[0] || st->pol_cgroups_fd < 0)

@@ -465,15 +465,6 @@ static int policy_decide(__u8 hook, __u32 tgid, __u32 uid, __u64 cgroup_id,
 	return policy_match(&g_policy, &ev, freeze_on, deny_on, out);
 }
 
-static int policy_selector_hard(const struct policy_match *m)
-{
-	const struct eg_policy_rule *r;
-
-	if (!m || !m->matched || m->index >= g_policy.nrules)
-		return 0;
-	r = &g_policy.rules[m->index];
-	return r->has_binary || r->has_cgroup || r->has_uid || r->has_container;
-}
 
 static void emit_policy(const struct policy_match *m, __u8 hook, __u32 tgid)
 {
@@ -1265,7 +1256,7 @@ static void trip_canary(struct canary *c, __u32 tgid, const char *comm,
 			policy_decide(EG_HOOK_CANARY, id, uid, cg, c->ino, c->dev,
 				      c->path, 0, 0, 0, &pm);
 			if (pm.matched && pm.effective == EG_ACT_IGNORE &&
-			    policy_selector_hard(&pm)) {
+			    policy_selector_hard(&g_policy, &pm)) {
 				emit_policy(&pm, EG_HOOK_CANARY, id);
 				return;
 			}
@@ -2671,7 +2662,7 @@ int main(int argc, char **argv)
 	lsm_opts.ident_user = NULL;
 	lsm_opts.proc_ident_fd = g_proc.map_fd;
 	lsm_opts.proc_ok = g_proc.proc_fs_ok;
-	if (policy_deny_live())
+	if (policy_deny_live() && policy_has_action(&g_policy, EG_ACT_DENY))
 		lsm_opts.deny = true;
 	err = lsm_setup(&lsm, &lsm_opts);
 	if (err)

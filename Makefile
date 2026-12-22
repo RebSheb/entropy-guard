@@ -171,7 +171,8 @@ $(TEST_METRICS): tests/test_metrics.c tests/check.h src/userspace/metrics.c \
 
 $(TEST_POLICY): tests/test_policy.c tests/check.h src/userspace/policy.c \
 		src/userspace/policy.h src/userspace/scope_parse.h \
-		src/bpf/scope.h src/bpf/magic.h src/bpf/entropy.h
+		src/bpf/scope.h src/bpf/magic.h src/bpf/entropy.h \
+		src/bpf/lsm_policy.h
 	$(CC) $(CFLAGS) -I src/bpf -I src/userspace -I tests -o $@ \
 		tests/test_policy.c src/userspace/policy.c
 

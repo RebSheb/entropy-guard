@@ -235,7 +235,7 @@ struct lsm_pol_scratch {
 	struct eg_ino_key anc[LSM_POL_ANC];
 	struct eg_walk exe;
 	struct eg_walk root;
-	char name[EG_SCOPE_COMP_LEN];
+	char name[EG_SCOPE_COMP_LEN + 1];
 	struct dentry___eg *cur;
 	__u32 nanc;
 	__u32 tgid;
@@ -502,7 +502,7 @@ static __always_inline int lsm_rule_eval(const struct lsm_pol_rule *r, __u32 idx
 {
 	if (!r || !s)
 		return 0;
-	if (r->hook != LSM_HOOK_ANY && r->hook != s->hook)
+	if (!lsm_hook_matches(r->hook, s->hook))
 		return 0;
 	if (r->has_uid && s->uid != r->uid)
 		return 0;
@@ -533,17 +533,25 @@ static __always_inline int lsm_rule_eval(const struct lsm_pol_rule *r, __u32 idx
 	if (r->has_container) {
 		char *cid = bpf_map_lookup_elem(&lsm_pol_ctr, &s->cgroup_id);
 
+		/* Missing map: host until userspace notes the cgroup.
+		 * Deny treats that as a non-match so a container: rule
+		 * cannot disable a later deny for every host process.
+		 * Other actions stay unevaluable (fail open the loop).
+		 */
 		if (!cid)
-			return -1;
+			return r->action == LSM_ACT_DENY ? 0 : -1;
+		if (cid[0] == LSM_POL_HOST_CTR[0] && cid[1] == '\0')
+			return 0;
 		if (!lsm_ctr_eq(r->container, cid))
 			return 0;
 	}
 	if (r->has_path) {
+		/* Unbound path at load is a non-match, not a loop abort. */
 		if (!r->nino)
-			return -1;
+			return 0;
 		if (!lsm_ino_hit(s, idx)) {
 			if (!s->walk_ok)
-				return -1;
+				return r->action == LSM_ACT_DENY ? 0 : -1;
 			return 0;
 		}
 	}
@@ -564,8 +572,11 @@ static long lsm_rule_step(__u32 idx, void *ctx)
 		return 1;
 	ev = lsm_rule_eval(r, idx, s);
 	if (ev < 0) {
-		s->fail_open = 1;
-		return 1;
+		if (lsm_uneval_aborts(r->action)) {
+			s->fail_open = 1;
+			return 1;
+		}
+		return 0;
 	}
 	if (ev == 0)
 		return 0;
@@ -860,7 +871,7 @@ int BPF_PROG(eg_file_permission, struct file *file, int mask)
 	if (!is_reg(inode))
 		return 0;
 
-	denied = should_deny(cfg, tgid, 2 /* EG_HOOK_REWRITE */,
+	denied = should_deny(cfg, tgid, LSM_HOOK_REWRITE,
 			     BPF_CORE_READ(f, f_path.dentry));
 	log_file_perm(inode, (__u32)mask, cfg, tgid, denied,
 		      BPF_CORE_READ(f, f_path.dentry));
@@ -962,7 +973,7 @@ int BPF_PROG(eg_inode_unlink, struct inode *dir, struct dentry *dentry)
 	if (!is_reg(inode))
 		return 0;
 
-	denied = should_deny(cfg, tgid, 4 /* EG_HOOK_UNLINK */, d);
+	denied = should_deny(cfg, tgid, LSM_HOOK_UNLINK, d);
 	emit_lsm(inode, NULL, LSM_OP_INODE_UNLINK, 0, denied, d, NULL);
 	return lsm_ret(denied);
 }
@@ -995,7 +1006,9 @@ int BPF_PROG(eg_inode_rename, struct inode *old_dir, struct dentry *old_dentry,
 		return 0;
 	inode2 = new_d ? BPF_CORE_READ(new_d, d_inode) : NULL;
 
-	denied = should_deny(cfg, tgid, 3 /* EG_HOOK_RENAME */, old_d);
+	denied = should_deny(cfg, tgid, LSM_HOOK_RENAME, old_d);
+	if (!denied && new_d)
+		denied = should_deny(cfg, tgid, LSM_HOOK_RENAME, new_d);
 	emit_lsm(inode, inode2, LSM_OP_INODE_RENAME, 0, denied, old_d, new_d);
 	return lsm_ret(denied);
 }

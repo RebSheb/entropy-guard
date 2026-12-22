@@ -126,6 +126,12 @@ int policy_has_action(const struct policy_set *p, __u8 action);
 /* 1 if the rule is scoped to one kernel tgid (tgid selector present). */
 int policy_rule_has_tgid(const struct eg_policy_rule *r);
 
+/* 1 if the matched rule names a hard selector (binary, cgroup, uid,
+ * tgid, or container). Path-only ignore does not hide a canary.
+ */
+int policy_selector_hard(const struct policy_set *p,
+			 const struct policy_match *m);
+
 /* Whole-component cgroup path match, same as runtime policy. */
 int policy_cgroup_path_match(const char *rule, const char *event);
 
