@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: MIT
  *
  * Tiny assert helpers for the foundation suite. No extra test framework.
  */

@@ -1,11 +1,12 @@
-// SPDX-License-Identifier: Dual BSD/GPL
+// SPDX-License-Identifier: Dual MIT/GPL
 /*
  * Log-only CO-RE probe: count every vfs_write, Shannon-sample a
  * configurable subset (default: first 2 writes, new inodes, every 16th),
  * escalate that tgid after a hot sample, emit one ring-buffer event per
  * tgid window (and immediately on first escalate).
  *
- * No deny path. LSM hooks are reserved for a later optional -EPERM.
+ * This object never returns -EPERM. Optional scoped deny lives in the
+ * separate LSM object and stays off unless userspace arms it.
  */
 
 #include <linux/types.h>
@@ -23,7 +24,7 @@
 #include "scope.h"
 #include "proc.h"
 
-char LICENSE[] SEC("license") = "Dual BSD/GPL";
+char LICENSE[] SEC("license") = "Dual MIT/GPL";
 
 static __always_inline void eg_proc_ensure(void);
 

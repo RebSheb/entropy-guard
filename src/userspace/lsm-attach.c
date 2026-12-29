@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Dual BSD/GPL
+// SPDX-License-Identifier: MIT
 /*
  * Userspace loader for the BPF LSM object.
  * Attach is best-effort: vfs_write entropy still runs if LSM is missing.

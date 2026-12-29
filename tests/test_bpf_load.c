@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: MIT
  *
  * Load the embedded CO-RE object (no fentry attach). Skips when the kernel
  * has no BTF or the process lacks BPF privilege. Full attach is scripts/smoke.sh.

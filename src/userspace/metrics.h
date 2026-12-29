@@ -1,8 +1,8 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: MIT
  *
  * Localhost-only HTTP for the dashboard, Prometheus text, and status.
  *
- * Copyright (c) 2026. All rights reserved. Personal project; not open source.
+ * Copyright (c) 2026 RebSheb
  */
 
 #ifndef ENTROPY_GUARD_METRICS_H

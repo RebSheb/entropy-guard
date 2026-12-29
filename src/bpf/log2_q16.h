@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: Dual MIT/GPL
  *
  * log2(i) in Q16.16 for i = 0..256. Index 0 is unused (log2(0) undefined).
  * Generated with round(log2(i) * 65536).

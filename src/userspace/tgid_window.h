@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: MIT
  *
  * Per-tgid window math: write count, byte total, mean and max sample entropy.
  * Userspace reference used by tests. The probe aggregates the same fields in

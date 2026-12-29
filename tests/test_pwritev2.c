@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: MIT
  *
  * pwritev2 writes both segments. The sampler keeps the first segment only.
  */

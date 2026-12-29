@@ -1,9 +1,9 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: Dual MIT/GPL
  *
  * Process identity recorded at exec/fork/exit. Shared by the probe and
  * userspace. Keep this header free of kernel-only types.
  *
- * Copyright (c) 2026. All rights reserved. Personal project; not open source.
+ * Copyright (c) 2026 RebSheb
  */
 
 #ifndef ENTROPY_GUARD_PROC_H

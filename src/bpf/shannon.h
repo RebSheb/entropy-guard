@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: Dual MIT/GPL
  *
  * Byte-histogram Shannon entropy of a sample, in millibits/byte (Q16.16).
  * Shared by the CO-RE probe and userspace tests so the sketch cannot drift.

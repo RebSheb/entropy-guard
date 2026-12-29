@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Dual BSD/GPL */
+/* SPDX-License-Identifier: MIT */
 
 #include <string.h>
 
@@ -23,7 +23,7 @@ static void test_prefix_and_canary(void)
 	CHECK_EQ_U(scope_add_path(&s, EG_PATH_IGNORE, "/tmp"), 0);
 	CHECK_EQ_U(scope_add_path(&s, EG_PATH_CANARY, "/tmp/canaries"), 0);
 
-	home = walk_of("/home/rob/notes.pdf");
+	home = walk_of("/home/alice/notes.pdf");
 	tmp = walk_of("/tmp/eg-high");
 	tmp2 = walk_of("/tmp2/file");
 	canary = walk_of("/tmp/canaries/a.egcanary");
@@ -49,7 +49,7 @@ static void test_ignore_only_keeps_rest(void)
 	scope_set_init(&s);
 	CHECK_EQ_U(scope_add_path(&s, EG_PATH_IGNORE, "/var/log"), 0);
 	CHECK_EQ_U(scope_add_path(&s, EG_PATH_IGNORE, "/tmp"), 0);
-	home = walk_of("/home/rob/a");
+	home = walk_of("/home/alice/a");
 	log = walk_of("/var/log/syslog");
 	tmp = walk_of("/tmp/x");
 	tmp2 = walk_of("/tmp2/file");
@@ -104,7 +104,7 @@ static void test_workstation_and_config(void)
 
 	scope_set_init(&s);
 	CHECK_EQ_U(scope_apply_workstation(&s), 0);
-	home = walk_of("/home/rob/doc");
+	home = walk_of("/home/alice/doc");
 	tmp = walk_of("/tmp/x");
 	cache = walk_of("/var/cache/apt");
 	CHECK(scope_path_keep(&s, &home), "preset watches home");

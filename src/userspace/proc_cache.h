@@ -1,10 +1,10 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: MIT
  *
  * Userspace view of the exec/fork/exit process cache.
  * BPF fills identity at lifecycle events. Userspace seeds /proc at start
  * and uses /proc only on a cache miss while the process is still alive.
  *
- * Copyright (c) 2026. All rights reserved. Personal project; not open source.
+ * Copyright (c) 2026 RebSheb
  */
 
 #ifndef ENTROPY_GUARD_PROC_CACHE_H

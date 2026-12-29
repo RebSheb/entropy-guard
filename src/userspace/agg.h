@@ -1,10 +1,10 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: MIT
  *
  * Rolling score for a group of tgids that would each stay under warn:
  * one writer per file, same container cgroup, or the same parent/session.
  * Userspace only.
  *
- * Copyright (c) 2026. All rights reserved. Personal project; not open source.
+ * Copyright (c) 2026 RebSheb
  */
 
 #ifndef ENTROPY_GUARD_AGG_H

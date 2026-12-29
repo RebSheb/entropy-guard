@@ -1,9 +1,9 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: MIT
  *
  * Userspace behaviour score: fold entropy windows + LSM events into a
  * per-tgid rolling integer. Nothing here runs in eBPF.
  *
- * Copyright (c) 2026. All rights reserved. Personal project; not open source.
+ * Copyright (c) 2026 RebSheb
  */
 
 #ifndef ENTROPY_GUARD_SCORE_H

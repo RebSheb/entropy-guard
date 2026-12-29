@@ -1,11 +1,11 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: MIT
  *
  * First-segment sample of a vectored write. The probe copies at most the
  * remainder of the first iovec (never the next segment) and still counts
  * the full iter length toward the window. A NULL base accounts bytes
  * and skips Shannon.
  *
- * Copyright (c) 2026. All rights reserved. Personal project; not open source.
+ * Copyright (c) 2026 RebSheb
  */
 
 #ifndef ENTROPY_GUARD_IOV_SAMPLE_H

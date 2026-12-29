@@ -1,11 +1,11 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: Dual MIT/GPL
  *
  * Compiled host-policy layout for in-kernel LSM deny.
  * Shared by the LSM object and userspace. Deny stays off until
  * userspace sets armed=1 (explicit --lsm-deny, or --freeze-deny
  * together with --freeze).
  *
- * Copyright (c) 2026. All rights reserved. Personal project; not open source.
+ * Copyright (c) 2026 RebSheb
  */
 
 #ifndef ENTROPY_GUARD_LSM_POLICY_H

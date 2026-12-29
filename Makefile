@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Dual BSD/GPL
+# SPDX-License-Identifier: MIT
 # entropy-guard: CO-RE eBPF probe + libbpf userspace reader
 
 CLANG ?= clang

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: MIT
  *
  * Canary name + inode matching. Creates files under /tmp; no BPF.
  */
@@ -20,14 +20,14 @@ static void test_name_mark(void)
 	      "canonical decoy name");
 	CHECK(canary_name_is_ours("eg-canary-aa-DO-NOT-TOUCH.egcanary"),
 	      "basename without leading dot still matches mark+suffix");
-	CHECK(!canary_name_is_ours("/home/rob/photos/vacation.jpg"),
+	CHECK(!canary_name_is_ours("/home/alice/photos/vacation.jpg"),
 	      "ordinary file");
 	CHECK(!canary_name_is_ours("/tmp/.eg-canary-x"), "missing suffix");
-	CHECK(canary_name_is_ours("/home/rob/Invoice-deadbeef.pdf"), "invoice decoy");
+	CHECK(canary_name_is_ours("/home/alice/Invoice-deadbeef.pdf"), "invoice decoy");
 	CHECK(canary_name_is_ours("Meeting-notes-0123456789abcdef.docx"),
 	      "notes decoy");
 	CHECK(canary_name_is_ours("IMG_aabbccdd.jpg"), "image decoy");
-	CHECK(!canary_name_is_ours("/home/rob/Invoice-2024.pdf"),
+	CHECK(!canary_name_is_ours("/home/alice/Invoice-2024.pdf"),
 	      "non-hex invoice is not a decoy");
 	CHECK(!canary_name_is_ours("vacation.jpg"), "short image name");
 }

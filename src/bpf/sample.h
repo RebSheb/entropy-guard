@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: Dual MIT/GPL
  *
  * Decide whether this vfs_write should run the 256-byte Shannon sketch.
  * Shared by the CO-RE probe and userspace tests.
