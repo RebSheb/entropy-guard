@@ -4,16 +4,20 @@
  * Attach is best-effort: vfs_write entropy still runs if LSM is missing.
  */
 
+#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
 
 #include "lsm-attach.h"
+#include "lsm_policy.h"
 #include "container.h"
+#include "scope_parse.h"
 #include "uidns.h"
 
 static struct eg_container_cache lsm_ctr;
@@ -207,6 +211,11 @@ int lsm_setup(struct lsm_state *st, const struct lsm_opts *opts)
 	st->deny_fd = -1;
 	st->drops_fd = -1;
 	st->proc_fd = -1;
+	st->pol_cfg_fd = -1;
+	st->pol_rules_fd = -1;
+	st->pol_inos_fd = -1;
+	st->pol_cgroups_fd = -1;
+	st->pol_ctr_fd = -1;
 	if (!opts->enable)
 		return 0;
 
@@ -331,9 +340,25 @@ int lsm_setup(struct lsm_state *st, const struct lsm_opts *opts)
 		{
 			struct bpf_map *proc_map =
 				bpf_object__find_map_by_name(st->obj, "proc_ident");
+			struct bpf_map *m;
 
 			if (proc_map)
 				st->proc_fd = bpf_map__fd(proc_map);
+			m = bpf_object__find_map_by_name(st->obj, "lsm_pol_cfg");
+			if (m)
+				st->pol_cfg_fd = bpf_map__fd(m);
+			m = bpf_object__find_map_by_name(st->obj, "lsm_pol_rules");
+			if (m)
+				st->pol_rules_fd = bpf_map__fd(m);
+			m = bpf_object__find_map_by_name(st->obj, "lsm_pol_inos");
+			if (m)
+				st->pol_inos_fd = bpf_map__fd(m);
+			m = bpf_object__find_map_by_name(st->obj, "lsm_pol_cgroups");
+			if (m)
+				st->pol_cgroups_fd = bpf_map__fd(m);
+			m = bpf_object__find_map_by_name(st->obj, "lsm_pol_ctr");
+			if (m)
+				st->pol_ctr_fd = bpf_map__fd(m);
 		}
 	}
 
@@ -348,6 +373,9 @@ int lsm_setup(struct lsm_state *st, const struct lsm_opts *opts)
 		fprintf(stderr,
 			"entropy-guard LSM: attached file_permission, inode_unlink, inode_rename, file_open, mmap_file; -EPERM for tgid %u until cleared\n",
 			opts->deny_tgid);
+	} else if (opts->deny) {
+		fprintf(stderr,
+			"entropy-guard LSM: attached file_permission, inode_unlink, inode_rename, file_open, mmap_file; scoped -EPERM armed\n");
 	} else {
 		fprintf(stderr,
 			"entropy-guard LSM: attached file_permission, inode_unlink, inode_rename, file_open, mmap_file (observe-only, no -EPERM)\n");
@@ -452,4 +480,173 @@ void lsm_teardown(struct lsm_state *st)
 	st->attached = 0;
 	st->cfg_fd = -1;
 	st->proc_fd = -1;
+	st->pol_cfg_fd = -1;
+	st->pol_rules_fd = -1;
+	st->pol_inos_fd = -1;
+	st->pol_cgroups_fd = -1;
+	st->pol_ctr_fd = -1;
+}
+
+static int bind_cgroup_ids(int fd, __u32 rule, const char *sel, const char *dir,
+			   int depth)
+{
+	DIR *d;
+	struct dirent *de;
+	int added = 0;
+
+	if (fd < 0 || !sel || !dir || depth > 24)
+		return 0;
+	d = opendir(dir);
+	if (!d)
+		return 0;
+	while ((de = readdir(d)) != NULL) {
+		char child[512];
+		struct stat st;
+		struct lsm_pol_cg_key key = {};
+		__u8 one = 1;
+		const char *rel;
+
+		if (de->d_name[0] == '.')
+			continue;
+		if (snprintf(child, sizeof(child), "%s/%s", dir, de->d_name) >=
+		    (int)sizeof(child))
+			continue;
+		if (stat(child, &st) != 0 || !S_ISDIR(st.st_mode))
+			continue;
+		rel = child;
+		if (strncmp(rel, "/sys/fs/cgroup", 14) == 0)
+			rel += 14;
+		if (rel[0] == '\0')
+			rel = "/";
+		if (policy_cgroup_path_match(sel, rel) && st.st_ino) {
+			key.rule = rule;
+			key.cgroup_id = (__u64)st.st_ino;
+			if (bpf_map_update_elem(fd, &key, &one, BPF_ANY) == 0)
+				added++;
+		}
+		added += bind_cgroup_ids(fd, rule, sel, child, depth + 1);
+	}
+	closedir(d);
+	return added;
+}
+
+int lsm_policy_install(struct lsm_state *st, const struct policy_set *p,
+		       int armed)
+{
+	struct lsm_pol_cfg cfg = { 0 };
+	__u32 zero = 0;
+	unsigned i;
+
+	if (!st || !st->attached || st->pol_cfg_fd < 0 || st->pol_rules_fd < 0)
+		return -ENODEV;
+	if (!p)
+		return 0;
+	for (i = 0; i < p->nrules && i < LSM_POL_RULES; i++) {
+		const struct eg_policy_rule *src = &p->rules[i];
+		struct lsm_pol_rule dst = { 0 };
+		__u32 key = i;
+		unsigned j;
+
+		dst.hook = src->hook;
+		dst.action = src->action;
+		dst.has_path = src->has_path;
+		dst.has_binary = src->has_binary;
+		dst.has_cgroup = src->has_cgroup;
+		dst.has_uid = src->has_uid;
+		dst.has_container = src->has_container;
+		dst.has_tgid = src->has_tgid;
+		dst.binary_prefix = src->binary_prefix;
+		dst.nino = src->nino;
+		dst.uid = src->uid;
+		dst.tgid = src->tgid;
+		dst.cgroup_id = src->cgroup_id;
+		if (src->has_cgroup)
+			snprintf(dst.cgroup, sizeof(dst.cgroup), "%s", src->cgroup);
+		if (src->has_container)
+			snprintf(dst.container, sizeof(dst.container), "%s",
+				 src->container);
+		if (src->has_binary) {
+			struct eg_walk w;
+
+			if (eg_walk_from_path(src->binary, &w) == 0 && w.n) {
+				dst.binary_n = w.n;
+				dst.binary_hash = w.prefix_hash[w.n - 1];
+				dst.binary_eval = 1;
+			}
+			cfg.check_binary = 1;
+		}
+		if (src->has_path)
+			cfg.check_path = 1;
+		if (src->has_cgroup)
+			dst.cgroup_eval = 1;
+		if (bpf_map_update_elem(st->pol_rules_fd, &key, &dst, BPF_ANY) != 0)
+			return -errno;
+		for (j = 0; j < src->nino && j < LSM_POL_INOS; j++) {
+			struct lsm_pol_ino_key ik = {};
+			__u8 one = 1;
+
+			if (st->pol_inos_fd < 0)
+				break;
+			ik.rule = i;
+			ik.dev = src->inos[j].dev;
+			ik.ino = src->inos[j].ino;
+			(void)bpf_map_update_elem(st->pol_inos_fd, &ik, &one,
+						  BPF_ANY);
+		}
+		if (src->has_cgroup && st->pol_cgroups_fd >= 0) {
+			(void)bind_cgroup_ids(st->pol_cgroups_fd, i, src->cgroup,
+					      "/sys/fs/cgroup", 0);
+			dst.cgroup_eval = 1;
+			(void)bpf_map_update_elem(st->pol_rules_fd, &key, &dst,
+						  BPF_ANY);
+		}
+	}
+	cfg.nrules = p->nrules > LSM_POL_RULES ? LSM_POL_RULES : p->nrules;
+	cfg.armed = armed ? 1 : 0;
+	if (bpf_map_update_elem(st->pol_cfg_fd, &zero, &cfg, BPF_ANY) != 0)
+		return -errno;
+	if (armed && st->cfg_fd >= 0) {
+		struct lsm_cfg lcfg = { 0 };
+
+		if (bpf_map_lookup_elem(st->cfg_fd, &zero, &lcfg) == 0) {
+			lcfg.deny = 1;
+			(void)bpf_map_update_elem(st->cfg_fd, &zero, &lcfg, BPF_ANY);
+		}
+	}
+	return 0;
+}
+
+int lsm_policy_note_cgroup(struct lsm_state *st, const struct policy_set *p,
+			   __u64 cgroup_id, const char *cgroup_path,
+			   const char *container_id)
+{
+	unsigned i;
+
+	if (!st || !st->attached || !p || !cgroup_id)
+		return 0;
+	if (st->pol_ctr_fd >= 0) {
+		char val[LSM_POL_CTR];
+
+		memset(val, 0, sizeof(val));
+		if (container_id && container_id[0])
+			snprintf(val, sizeof(val), "%s", container_id);
+		else
+			snprintf(val, sizeof(val), "%s", LSM_POL_HOST_CTR);
+		(void)bpf_map_update_elem(st->pol_ctr_fd, &cgroup_id, val, BPF_ANY);
+	}
+	if (!cgroup_path || !cgroup_path[0] || st->pol_cgroups_fd < 0)
+		return 0;
+	for (i = 0; i < p->nrules; i++) {
+		struct lsm_pol_cg_key key = {};
+		__u8 one = 1;
+
+		if (!p->rules[i].has_cgroup)
+			continue;
+		if (!policy_cgroup_path_match(p->rules[i].cgroup, cgroup_path))
+			continue;
+		key.rule = i;
+		key.cgroup_id = cgroup_id;
+		(void)bpf_map_update_elem(st->pol_cgroups_fd, &key, &one, BPF_ANY);
+	}
+	return 0;
 }

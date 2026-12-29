@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 #include "lsm.h"
+#include "policy.h"
 
 struct bpf_object;
 struct bpf_link;
@@ -26,8 +27,8 @@ typedef void (*lsm_ident_fn)(void *user, __u32 tgid, char *exe, size_t exe_sz,
 struct lsm_opts {
 	__u32 skip_tgid;
 	bool enable;	 /* false = --no-lsm */
-	bool deny;	 /* --lsm-deny (off by default) */
-	__u32 deny_tgid; /* --lsm-deny-tgid; required if deny */
+	bool deny;	 /* --lsm-deny, or policy deny armed by freeze-deny */
+	__u32 deny_tgid; /* --lsm-deny-tgid; optional when policy names deny */
 	bool log_every;	 /* --lsm-every */
 	bool text_out;
 	FILE *jsonl_fp;
@@ -51,6 +52,11 @@ struct lsm_state {
 	int deny_fd;
 	int drops_fd;
 	int proc_fd;
+	int pol_cfg_fd;
+	int pol_rules_fd;
+	int pol_inos_fd;
+	int pol_cgroups_fd;
+	int pol_ctr_fd;
 	__u32 skip_tgid;
 	lsm_event_fn on_event;
 	void *on_event_user;
@@ -67,6 +73,13 @@ void lsm_teardown(struct lsm_state *st);
  */
 int lsm_deny_add(struct lsm_state *st, __u32 tgid, __u64 expiry_ns);
 int lsm_deny_del(struct lsm_state *st, __u32 tgid);
+/* Copy loaded policy into LSM maps. armed=0 leaves deny inert. */
+int lsm_policy_install(struct lsm_state *st, const struct policy_set *p,
+		       int armed);
+/* Remember a live cgroup id for prefix selectors and container ids. */
+int lsm_policy_note_cgroup(struct lsm_state *st, const struct policy_set *p,
+			   __u64 cgroup_id, const char *cgroup_path,
+			   const char *container_id);
 /* Cumulative ringbuf reserves that failed. */
 int lsm_drops_read(struct lsm_state *st, __u64 *out);
 

@@ -10,6 +10,7 @@
 
 #include "policy.h"
 #include "scope_parse.h"
+#include "lsm_policy.h"
 #include "check.h"
 
 static const char *sample_yaml =
@@ -175,6 +176,242 @@ static void test_inert_deny_freeze(void)
 	CHECK(m.inert, "freeze stays inert without --freeze");
 	CHECK_EQ_U(policy_match(&p, &ev, 1, 0, &m), 1);
 	CHECK_EQ_U(m.effective, EG_ACT_FREEZE);
+}
+
+static void test_tgid_and_inode_deny(void)
+{
+	struct policy_set p;
+	struct policy_event ev;
+	struct policy_match m;
+	struct eg_ino_key anc[2];
+	const char *yaml =
+		"- name: one-tgid\n"
+		"  hook: lsm.file_permission\n"
+		"  selector:\n"
+		"    tgid: 4242\n"
+		"  action: deny\n"
+		"- name: docs-deny\n"
+		"  hook: lsm.inode_unlink\n"
+		"  selector:\n"
+		"    path: /home/rob/Documents\n"
+		"  action: deny\n";
+	const char *bad =
+		"- name: zero-tgid\n"
+		"  hook: write\n"
+		"  selector:\n"
+		"    tgid: 0\n"
+		"  action: deny\n";
+
+	policy_set_init(&p);
+	CHECK(policy_parse_buffer(&p, bad) != 0, "tgid 0 refused");
+	policy_set_init(&p);
+	CHECK_EQ_U(policy_parse_buffer(&p, yaml), 0);
+	CHECK(p.rules[0].has_tgid && p.rules[0].tgid == 4242, "tgid selector");
+	CHECK(policy_has_action(&p, EG_ACT_DENY), "deny action present");
+
+	memset(&ev, 0, sizeof(ev));
+	ev.hook = EG_HOOK_REWRITE;
+	ev.tgid = 4242;
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 0, &m), 1);
+	CHECK(m.inert, "tgid deny stays inert without flags");
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 1);
+	CHECK_EQ_U(m.effective, EG_ACT_DENY);
+	ev.tgid = 7;
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 0);
+
+	p.rules[1].inos[0].dev = 3;
+	p.rules[1].inos[0].ino = 55;
+	p.rules[1].nino = 1;
+	memset(anc, 0, sizeof(anc));
+	anc[0].dev = 3;
+	anc[0].ino = 90;
+	anc[1].dev = 3;
+	anc[1].ino = 55;
+	memset(&ev, 0, sizeof(ev));
+	ev.hook = EG_HOOK_UNLINK;
+	ev.path = "/tmp/hardlink-outside-docs";
+	ev.anc = anc;
+	ev.nanc = 2;
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 1);
+	CHECK(strcmp(m.name, "docs-deny") == 0,
+	      "deny matches host inode even when the path string is elsewhere");
+
+	ev.anc = NULL;
+	ev.nanc = 0;
+	ev.path = "/home/rob/Documents/notes.pdf";
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 0);
+	CHECK(!m.matched, "path string alone does not deny");
+}
+
+static void test_review_regressions(void)
+{
+	struct policy_set p;
+	struct policy_event ev;
+	struct policy_match m;
+	const char *root_tgid =
+		"- name: one-root-tgid\n"
+		"  hook: write\n"
+		"  selector:\n"
+		"    path: /\n"
+		"    tgid: 99\n"
+		"  action: deny\n";
+	const char *write_then_deny =
+		"- name: postgres-data\n"
+		"  hook: write\n"
+		"  selector:\n"
+		"    path: /var/lib/postgresql\n"
+		"    binary: /usr/lib/postgresql/16/bin/postgres\n"
+		"  action: ignore\n"
+		"- name: docs-deny\n"
+		"  hook: any\n"
+		"  selector:\n"
+		"    path: /home/rob/Documents\n"
+		"  action: deny\n";
+	const char *tgid_ignore =
+		"- name: skip-canary\n"
+		"  hook: canary\n"
+		"  selector:\n"
+		"    tgid: 77\n"
+		"  action: ignore\n";
+
+	policy_set_init(&p);
+	CHECK_EQ_U(policy_parse_buffer(&p, root_tgid), 0);
+	CHECK(p.rules[0].has_tgid && p.rules[0].has_path,
+	      "path:/ + tgid deny is scoped, not blanket");
+
+	policy_set_init(&p);
+	CHECK_EQ_U(policy_parse_buffer(&p, write_then_deny), 0);
+	memset(&ev, 0, sizeof(ev));
+	ev.hook = EG_HOOK_REWRITE;
+	ev.path = "/var/lib/postgresql/16/main/base";
+	ev.binary = "/usr/lib/postgresql/16/bin/postgres";
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 1);
+	CHECK(strcmp(m.name, "postgres-data") == 0,
+	      "hook: write matches LSM rewrite so ignore is not skipped");
+
+	policy_set_init(&p);
+	CHECK_EQ_U(policy_parse_buffer(&p, tgid_ignore), 0);
+	memset(&ev, 0, sizeof(ev));
+	ev.hook = EG_HOOK_CANARY;
+	ev.tgid = 77;
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 0, &m), 1);
+	CHECK(policy_selector_hard(&p, &m), "tgid ignore is a hard selector");
+
+	CHECK(lsm_hook_matches(LSM_HOOK_WRITE, LSM_HOOK_REWRITE),
+	      "kernel hook: write matches rewrite");
+	CHECK(!lsm_hook_matches(LSM_HOOK_WRITE, LSM_HOOK_UNLINK),
+	      "kernel hook: write does not match unlink");
+	CHECK(lsm_uneval_aborts(EG_ACT_IGNORE) && !lsm_uneval_aborts(LSM_ACT_DENY),
+	      "unevaluable deny does not abort later rules");
+	CHECK(EG_SCOPE_COMP_LEN + 1 == 33, "exe name buffer holds 32 chars plus NUL");
+	CHECK(strcmp(LSM_POL_HOST_CTR, "-") == 0, "host container sentinel");
+
+	policy_set_init(&p);
+	CHECK_EQ_U(policy_parse_buffer(&p, root_tgid), 0);
+	memset(&ev, 0, sizeof(ev));
+	ev.hook = EG_HOOK_REWRITE;
+	ev.path = "/tmp/x";
+	ev.tgid = 99;
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 0);
+	CHECK(!m.matched, "unbound path:/ + tgid deny does not match without inodes");
+
+	policy_set_init(&p);
+	CHECK_EQ_U(policy_parse_buffer(&p, tgid_ignore), 0);
+	memset(&ev, 0, sizeof(ev));
+	ev.hook = EG_HOOK_CANARY;
+	ev.path = "/tmp/canary";
+	CHECK_EQ_U(policy_match(&p, &ev, 0, 0, &m), 0);
+	CHECK(!policy_selector_hard(&p, &m), "unmatched canary is not a hard selector");
+
+	{
+		const char *path_only_ignore =
+			"- name: path-canary\n"
+			"  hook: canary\n"
+			"  selector:\n"
+			"    path: /tmp\n"
+			"  action: ignore\n";
+
+		policy_set_init(&p);
+		CHECK_EQ_U(policy_parse_buffer(&p, path_only_ignore), 0);
+		memset(&ev, 0, sizeof(ev));
+		ev.hook = EG_HOOK_CANARY;
+		ev.path = "/tmp/canary";
+		CHECK_EQ_U(policy_match(&p, &ev, 0, 0, &m), 1);
+		CHECK(!policy_selector_hard(&p, &m),
+		      "path-only ignore is not a hard selector");
+	}
+
+	{
+		/* Kernel first-match loop: unevaluable deny continues. */
+		int evs[] = { -1, 1 };
+		unsigned char acts[] = { LSM_ACT_DENY, LSM_ACT_DENY };
+		int fail_open = 0;
+		int denied = 0;
+		unsigned i;
+
+		for (i = 0; i < 2; i++) {
+			if (evs[i] < 0) {
+				if (lsm_uneval_aborts(acts[i])) {
+					fail_open = 1;
+					break;
+				}
+				continue;
+			}
+			if (evs[i] == 0)
+				continue;
+			denied = acts[i] == LSM_ACT_DENY;
+			break;
+		}
+		CHECK(!fail_open && denied,
+		      "unevaluable deny does not hide a later deny");
+	}
+
+	{
+		int evs[] = { -1, 1 };
+		unsigned char acts[] = { EG_ACT_IGNORE, LSM_ACT_DENY };
+		int fail_open = 0;
+		int denied = 0;
+		unsigned i;
+
+		for (i = 0; i < 2; i++) {
+			if (evs[i] < 0) {
+				if (lsm_uneval_aborts(acts[i])) {
+					fail_open = 1;
+					break;
+				}
+				continue;
+			}
+			if (evs[i] == 0)
+				continue;
+			denied = acts[i] == LSM_ACT_DENY;
+			break;
+		}
+		CHECK(fail_open && !denied,
+		      "unevaluable ignore still fails open before later deny");
+	}
+
+	{
+		const char *container_then_deny =
+			"- name: only-container\n"
+			"  hook: any\n"
+			"  selector:\n"
+			"    container: abcdef0123456789\n"
+			"  action: deny\n"
+			"- name: docs-deny\n"
+			"  hook: any\n"
+			"  selector:\n"
+			"    tgid: 5\n"
+			"  action: deny\n";
+
+		policy_set_init(&p);
+		CHECK_EQ_U(policy_parse_buffer(&p, container_then_deny), 0);
+		memset(&ev, 0, sizeof(ev));
+		ev.hook = EG_HOOK_REWRITE;
+		ev.tgid = 5;
+		CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 1);
+		CHECK(strcmp(m.name, "docs-deny") == 0,
+		      "host process skips container deny and hits later tgid deny");
+	}
 }
 
 static void test_rejects(void)
@@ -361,30 +598,52 @@ static void test_mixed_inode_ignore_vs_deny(void)
 
 	policy_set_init(&p);
 	CHECK_EQ_U(policy_parse_buffer(&p, yaml), 0);
+	p.rules[0].inos[0].dev = 8;
+	p.rules[0].inos[0].ino = 100;
+	p.rules[0].nino = 1;
+	p.rules[1].inos[0].dev = 8;
+	p.rules[1].inos[0].ino = 100;
+	p.rules[1].nino = 1;
 
 	memset(&ev, 0, sizeof(ev));
 	ev.hook = EG_HOOK_WRITE;
 	ev.path = "/home/rob/Documents/a";
-	ev.have_unique = 1;
-	ev.unique_inodes = 1;
-	CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 1);
-	CHECK_EQ_U(m.action, EG_ACT_IGNORE);
-	CHECK(strcmp(m.name, "drop-docs") == 0, "one inode still ignores");
+	ev.have_ino = 1;
+	ev.dev = 8;
+	ev.ino = 101;
+	{
+		struct eg_ino_key anc[2];
 
-	ev.unique_inodes = 2;
-	CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 1);
-	CHECK_EQ_U(m.action, EG_ACT_DENY);
-	CHECK_EQ_U(m.effective, EG_ACT_DENY);
-	CHECK(strcmp(m.name, "deny-docs") == 0,
-	      "mixed window skips ignore and still applies deny");
+		memset(anc, 0, sizeof(anc));
+		anc[0].dev = 8;
+		anc[0].ino = 101;
+		anc[1].dev = 8;
+		anc[1].ino = 100;
+		ev.anc = anc;
+		ev.nanc = 2;
+		ev.have_unique = 1;
+		ev.unique_inodes = 1;
+		CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 1);
+		CHECK_EQ_U(m.action, EG_ACT_IGNORE);
+		CHECK(strcmp(m.name, "drop-docs") == 0, "one inode still ignores");
 
-	ev.unique_inodes = 1;
-	ev.unique_capped = 1;
-	CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 1);
-	CHECK_EQ_U(m.action, EG_ACT_DENY);
-	CHECK(strcmp(m.name, "deny-docs") == 0,
-	      "capped unique map skips ignore and still applies deny");
+		ev.unique_inodes = 2;
+		CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 1);
+		CHECK_EQ_U(m.action, EG_ACT_DENY);
+		CHECK_EQ_U(m.effective, EG_ACT_DENY);
+		CHECK(strcmp(m.name, "deny-docs") == 0,
+		      "mixed window skips ignore and still applies deny");
 
+		ev.unique_inodes = 1;
+		ev.unique_capped = 1;
+		CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 1);
+		CHECK_EQ_U(m.action, EG_ACT_DENY);
+		CHECK(strcmp(m.name, "deny-docs") == 0,
+		      "capped unique map skips ignore and still applies deny");
+	}
+
+	ev.anc = NULL;
+	ev.nanc = 0;
 	ev.path = "/var/lib/data/x";
 	ev.unique_inodes = 3;
 	ev.unique_capped = 0;
@@ -926,6 +1185,8 @@ int main(void)
 	test_parse_and_first_match();
 	test_inode_prefix_and_nofreeze();
 	test_inert_deny_freeze();
+	test_tgid_and_inode_deny();
+	test_review_regressions();
 	test_rejects();
 	test_no_policy_and_log();
 	test_normalize_and_cgroup();
