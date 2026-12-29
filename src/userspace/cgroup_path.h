@@ -1,9 +1,9 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: MIT
  *
  * cgroup v2 path parsing for container identity and freeze refusal.
  * Pure string work; no BPF.
  *
- * Copyright (c) 2026. All rights reserved. Personal project; not open source.
+ * Copyright (c) 2026 RebSheb
  */
 
 #ifndef ENTROPY_GUARD_CGROUP_PATH_H

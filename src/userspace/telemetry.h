@@ -1,10 +1,10 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: MIT
  *
  * In-memory telemetry for /metrics and `entropy-guard status`.
  * JSONL and journald stay the durable record; this is a bounded view of
  * recent windows per tgid (a series, not only the latest sample).
  *
- * Copyright (c) 2026. All rights reserved. Personal project; not open source.
+ * Copyright (c) 2026 RebSheb
  */
 
 #ifndef ENTROPY_GUARD_TELEMETRY_H

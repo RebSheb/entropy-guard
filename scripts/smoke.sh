@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Benign attach smoke: high-entropy (/dev/urandom) vs low-entropy (/dev/zero).
 # Full attach needs BTF (/sys/kernel/btf/vmlinux) and root (or CAP_BPF + CAP_PERFMON).
 # Unit tests do not attach: make test. Never run ransomware samples.

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: MIT
  *
  * Optional freeze of a kernel tgid: pidfd SIGSTOP plus, when asked, the
  * container's own cgroup.freeze. Off unless callers pass enable (--freeze).
@@ -6,7 +6,7 @@
  * Refuses to run outside the init PID namespace. Refuses to freeze the root
  * cgroup, user@.service, a session scope, or a system slice.
  *
- * Copyright (c) 2026. All rights reserved. Personal project; not open source.
+ * Copyright (c) 2026 RebSheb
  */
 
 #ifndef ENTROPY_GUARD_FREEZE_H

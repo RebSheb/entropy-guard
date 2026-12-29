@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
 # Dry-run container smoke. Dummy files only. Does not pass --freeze.
 # Exits 0 when podman is not installed so CI without a container runtime
 # still passes; the checks below run only when podman works.

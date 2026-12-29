@@ -1,10 +1,10 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: MIT
  *
  * Observe-only file ledger: {tgid, inode, dev, path, op} on rewrite,
  * rename, unlink, canary, open, read-then-overwrite, and mmap.
  * Nothing here restores files or blocks writes.
  *
- * Copyright (c) 2026. All rights reserved. Personal project; not open source.
+ * Copyright (c) 2026 RebSheb
  */
 
 #ifndef ENTROPY_GUARD_LEDGER_H

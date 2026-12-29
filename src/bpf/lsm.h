@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: Dual MIT/GPL
  *
  * Shared LSM event / config layout (eBPF + userspace).
  * LSM hooks have no write buffer; entropy stays on VFS fentry.

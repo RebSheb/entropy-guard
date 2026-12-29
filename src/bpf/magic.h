@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: Dual MIT/GPL
  *
  * File-type guess from the first bytes of a buffer the Shannon path
  * already copied. No extra read. Shared by the probe and userspace tests.

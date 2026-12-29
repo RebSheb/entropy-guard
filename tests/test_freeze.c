@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: MIT
  *
  * Freeze planner: self-skip and dry-run. Does not SIGSTOP other processes.
  */

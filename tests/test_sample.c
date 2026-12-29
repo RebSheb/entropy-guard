@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: MIT
  *
  * Shannon sampling policy: balanced / detect / perf, and per-write decide.
  * Does not attach a probe.

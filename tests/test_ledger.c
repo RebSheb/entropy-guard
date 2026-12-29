@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Dual BSD/GPL */
+/* SPDX-License-Identifier: MIT */
 
 #include <stdio.h>
 #include <string.h>

@@ -15,7 +15,7 @@
 - name: documents-rewrite
   hook: lsm.file_permission
   selector:
-    path: /home/rob/Documents
+    path: /home/alice/Documents
     binary: /usr/bin/unknown-writer
   action: score
 

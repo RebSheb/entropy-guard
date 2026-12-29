@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Dual BSD/GPL */
+/* SPDX-License-Identifier: MIT */
 
 #include <string.h>
 
@@ -219,7 +219,7 @@ static void test_window_interest_and_rule(void)
 
 	telemetry_set_rule(&t, 9, "policy", "documents-home", "score", 0);
 	telemetry_set_allow(&t, 9, "allow-comm", "firefox", "nofreeze");
-	telemetry_on_ledger(&t, 9, 99, 1, 5, "/home/rob/notes.txt");
+	telemetry_on_ledger(&t, 9, 99, 1, 5, "/home/alice/notes.txt");
 	telemetry_on_ledger(&t, 9, 100, 1, 6, "doc.pdf");
 	telemetry_set_ident(&t, 0, 9, 1, 1000, 42, "/usr/bin/dd",
 			    "/usr/lib/systemd/systemd", "abc", "web", "nginx");
@@ -271,7 +271,7 @@ static void test_window_interest_and_rule(void)
 	CHECK(strstr(json, "\"allow\":\"allow-comm:firefox\"") != NULL, "json allow");
 	CHECK(strstr(json, "\"path\":\"notes.txt\"") != NULL, "json basename");
 	CHECK(strstr(json, "\"inert\":1") != NULL, "json inert");
-	CHECK(strstr(json, "/home/rob/notes.txt") != NULL, "example keeps the path");
+	CHECK(strstr(json, "/home/alice/notes.txt") != NULL, "example keeps the path");
 	CHECK(strstr(metrics, "entropy_guard_tgid_series_opens{") != NULL, "opens gauge");
 	CHECK(strstr(metrics, "entropy_guard_tgid_series_reads{") != NULL, "reads gauge");
 	CHECK(strstr(metrics, "tgid=\"9\"") != NULL, "gauge stays on tgid");

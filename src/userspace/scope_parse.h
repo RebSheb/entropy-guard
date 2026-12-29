@@ -1,9 +1,9 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: MIT
  *
  * Build a scope_set from flags, a config buffer, or the workstation preset.
  * Userspace only.
  *
- * Copyright (c) 2026. All rights reserved. Personal project; not open source.
+ * Copyright (c) 2026 RebSheb
  */
 
 #ifndef ENTROPY_GUARD_SCOPE_PARSE_H
@@ -120,7 +120,7 @@ static inline __u32 eg_kdev(unsigned long long dev)
 	return ((__u32)maj << 20) | (__u32)min;
 }
 
-/* Paths the 8-component string rule cannot hold. Bound by dev+inode later. */
+/* Paths the 8-component string rule cannot hold. Bound by dev+inode at load. */
 static inline int scope_add_deep(struct scope_set *s, __u8 kind, const char *path)
 {
 	size_t n;

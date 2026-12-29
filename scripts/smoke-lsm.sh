@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Benign LSM smoke: observe-only attach, then a scoped --lsm-deny tgid.
 # Never run ransomware samples.
 set -euo pipefail

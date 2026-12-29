@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: MIT
  *
  * Per-tgid window aggregation from fake per-write samples.
  * Does not attach a probe; this is the userspace arithmetic contract.

@@ -1,9 +1,10 @@
+// SPDX-License-Identifier: MIT
 /*
- * Userspace reader for the log-only entropy-guard probe.
+ * Userspace reader for the entropy-guard probe.
  * Loads the embedded CO-RE object, attaches fentry/vfs_write, logs windows.
  * BPF LSM is a separate object: observe-only unless --lsm-deny.
  *
- * Copyright (c) 2026. All rights reserved. Personal project; not open source.
+ * Copyright (c) 2026 RebSheb
  */
 
 #include <errno.h>

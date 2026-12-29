@@ -1,10 +1,10 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: MIT
  *
  * Resolve a cgroup id to a container id, name, and image.
  * Docker, podman (rootful and rootless user@UID.service/libpod-*.scope),
  * and containerd. Results are cached by cgroup id.
  *
- * Copyright (c) 2026. All rights reserved. Personal project; not open source.
+ * Copyright (c) 2026 RebSheb
  */
 
 #ifndef ENTROPY_GUARD_CONTAINER_H

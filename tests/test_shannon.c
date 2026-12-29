@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: MIT
  *
  * Userspace Shannon sketch vs known buffers. Independent float check on a
  * high-entropy fixture; Q16.16 millibits is the probe's contract.

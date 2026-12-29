@@ -1,9 +1,9 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: MIT
  *
  * pidfd SIGSTOP plus optional cgroup v2 freeze. Best-effort; no extra
  * libraries. A comm match is not used to skip the daemon itself.
  *
- * Copyright (c) 2026. All rights reserved. Personal project; not open source.
+ * Copyright (c) 2026 RebSheb
  */
 
 #define _GNU_SOURCE

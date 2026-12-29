@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: Dual MIT/GPL
  *
  * Shared ring-buffer event layout (eBPF + userspace).
  * Keep this header free of kernel-only types so both sides can include it.

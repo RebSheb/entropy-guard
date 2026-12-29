@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Dual BSD/GPL */
+/* SPDX-License-Identifier: MIT */
 
 #include <errno.h>
 #include <fcntl.h>
@@ -18,7 +18,7 @@ static const char *sample_yaml =
 	"- name: documents-rewrite\n"
 	"  hook: lsm.file_permission\n"
 	"  selector:\n"
-	"    path: /home/rob/Documents\n"
+	"    path: /home/alice/Documents\n"
 	"    binary: /usr/bin/unknown-writer\n"
 	"  action: score\n"
 	"\n"
@@ -62,7 +62,7 @@ static void test_parse_and_first_match(void)
 
 	memset(&ev, 0, sizeof(ev));
 	ev.hook = EG_HOOK_REWRITE;
-	ev.path = "/home/rob/Documents/notes.pdf";
+	ev.path = "/home/alice/Documents/notes.pdf";
 	ev.binary = "/usr/bin/unknown-writer";
 	CHECK_EQ_U(policy_match(&p, &ev, 0, 0, &m), 1);
 	CHECK(m.matched && strcmp(m.name, "documents-rewrite") == 0,
@@ -193,7 +193,7 @@ static void test_tgid_and_inode_deny(void)
 		"- name: docs-deny\n"
 		"  hook: lsm.inode_unlink\n"
 		"  selector:\n"
-		"    path: /home/rob/Documents\n"
+		"    path: /home/alice/Documents\n"
 		"  action: deny\n";
 	const char *bad =
 		"- name: zero-tgid\n"
@@ -238,7 +238,7 @@ static void test_tgid_and_inode_deny(void)
 
 	ev.anc = NULL;
 	ev.nanc = 0;
-	ev.path = "/home/rob/Documents/notes.pdf";
+	ev.path = "/home/alice/Documents/notes.pdf";
 	CHECK_EQ_U(policy_match(&p, &ev, 0, 1, &m), 0);
 	CHECK(!m.matched, "path string alone does not deny");
 }
@@ -265,7 +265,7 @@ static void test_review_regressions(void)
 		"- name: docs-deny\n"
 		"  hook: any\n"
 		"  selector:\n"
-		"    path: /home/rob/Documents\n"
+		"    path: /home/alice/Documents\n"
 		"  action: deny\n";
 	const char *tgid_ignore =
 		"- name: skip-canary\n"
@@ -434,7 +434,7 @@ static void test_rejects(void)
 		"- name: relative\n"
 		"  hook: write\n"
 		"  selector:\n"
-		"    path: home/rob\n"
+		"    path: home/alice\n"
 		"  action: ignore\n";
 	const char *ignore_all =
 		"- name: drop-everything\n"
@@ -536,24 +536,24 @@ static void test_normalize_and_cgroup(void)
 		"  hook: write\n"
 		"  selector:\n"
 		"    cgroup: user.slice\n"
-		"    path: /home//rob/Documents/\n"
+		"    path: /home//alice/Documents/\n"
 		"  action: score\n";
 
 	CHECK_EQ_U(policy_normalize_path(norm, sizeof(norm),
-					 "/home//rob/Documents/"),
+					 "/home//alice/Documents/"),
 		   0);
-	CHECK(strcmp(norm, "/home/rob/Documents") == 0, "collapse and strip");
+	CHECK(strcmp(norm, "/home/alice/Documents") == 0, "collapse and strip");
 	CHECK(policy_normalize_path(norm, sizeof(norm), "/home/./x") != 0,
 	      "dot component refused");
 
 	policy_set_init(&p);
 	CHECK_EQ_U(policy_parse_buffer(&p, yaml), 0);
-	CHECK(strcmp(p.rules[0].path, "/home/rob/Documents") == 0,
+	CHECK(strcmp(p.rules[0].path, "/home/alice/Documents") == 0,
 	      "parsed path is normalized");
 
 	memset(&ev, 0, sizeof(ev));
 	ev.hook = EG_HOOK_WRITE;
-	ev.path = "/home/rob/Documents/a";
+	ev.path = "/home/alice/Documents/a";
 	ev.cgroup_path = "/user.slice/user-1000.slice";
 	CHECK_EQ_U(policy_match(&p, &ev, 0, 0, &m), 1);
 
@@ -578,12 +578,12 @@ static void test_mixed_inode_ignore_vs_deny(void)
 		"- name: drop-docs\n"
 		"  hook: write\n"
 		"  selector:\n"
-		"    path: /home/rob/Documents\n"
+		"    path: /home/alice/Documents\n"
 		"  action: ignore\n"
 		"- name: deny-docs\n"
 		"  hook: write\n"
 		"  selector:\n"
-		"    path: /home/rob/Documents\n"
+		"    path: /home/alice/Documents\n"
 		"  action: deny\n"
 		"- name: quiet-data\n"
 		"  hook: write\n"
@@ -607,7 +607,7 @@ static void test_mixed_inode_ignore_vs_deny(void)
 
 	memset(&ev, 0, sizeof(ev));
 	ev.hook = EG_HOOK_WRITE;
-	ev.path = "/home/rob/Documents/a";
+	ev.path = "/home/alice/Documents/a";
 	ev.have_ino = 1;
 	ev.dev = 8;
 	ev.ino = 101;
@@ -1015,7 +1015,7 @@ static void test_area_presets(void)
 
 	memset(&ev, 0, sizeof(ev));
 	ev.hook = EG_HOOK_REWRITE;
-	ev.path = "/home/rob/Documents/notes.pdf";
+	ev.path = "/home/alice/Documents/notes.pdf";
 	ev.binary = "/usr/bin/unknown-writer";
 	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 1);
 	CHECK(strcmp(m.name, "documents-home") == 0, "documents scores a rewrite");
@@ -1024,7 +1024,7 @@ static void test_area_presets(void)
 	CHECK(!m.inert, "score is live without freeze or deny flags");
 
 	ev.hook = EG_HOOK_WRITE;
-	ev.path = "/home/rob/Desktop/photo.jpg";
+	ev.path = "/home/alice/Desktop/photo.jpg";
 	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 1);
 	CHECK(strcmp(m.name, "documents-home") == 0,
 	      "desktop files under /home score, which is where magic flips are counted");
@@ -1034,7 +1034,7 @@ static void test_area_presets(void)
 	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 1);
 	CHECK(strcmp(m.name, "documents-root") == 0, "root documents score canaries");
 
-	ev.path = "/home2/rob/notes";
+	ev.path = "/home2/alice/notes";
 	CHECK_EQ_U(policy_match(&compiled, &ev, 0, 0, &m), 0);
 	CHECK(!m.matched, "/home is not a prefix of /home2");
 

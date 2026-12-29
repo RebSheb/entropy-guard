@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Dual BSD/GPL */
+/* SPDX-License-Identifier: MIT */
 
 #ifndef ENTROPY_GUARD_SCOPE_LOAD_H
 #define ENTROPY_GUARD_SCOPE_LOAD_H

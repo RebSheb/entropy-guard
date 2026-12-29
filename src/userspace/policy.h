@@ -1,9 +1,9 @@
-/* SPDX-License-Identifier: Dual BSD/GPL
+/* SPDX-License-Identifier: MIT
  *
  * Host-first policy: Tetragon TracingPolicy shape (hook, selector, action)
  * without Kubernetes CRDs, pod selectors, or a cluster control plane.
  *
- * Copyright (c) 2026. All rights reserved. Personal project; not open source.
+ * Copyright (c) 2026 RebSheb
  */
 
 #ifndef ENTROPY_GUARD_POLICY_H
